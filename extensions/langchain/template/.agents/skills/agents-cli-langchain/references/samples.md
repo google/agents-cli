@@ -6,7 +6,7 @@ collected in one monorepo, so each entry below names its own repo.
 **Reading this page is not studying an example.** Clone the repo and read its `README.md` (and
 `AGENTS.md`, where there is one) before you write code.
 
-**Study and adapt — don't scaffold from one.** Your project already has its scaffold: the example's
+**Study and adapt; don't scaffold from one.** Your project already has its scaffold: the example's
 graph belongs in `app/agent.py` as `root_agent`, and `app/fast_api_app.py` stays as it is. Copy the
 graph, tools and prompts; leave the repo's own serving, config and deploy layers behind.
 
@@ -30,11 +30,11 @@ cat /tmp/<repo>/README.md
 | Retrieval over your own documents | [knowledge base](https://docs.langchain.com/oss/python/langchain/knowledge-base) · `rag-from-scratch` for technique | |
 | Running untrusted code, a per-user sandbox | `deepagents` filesystem backends | |
 | Moderating what the agent says | [middleware](https://docs.langchain.com/oss/python/langchain/middleware) | |
-| Speaking A2A to other agents | `references/langchain.md` — your scaffold already serves A2A | |
+| Speaking A2A to other agents | `references/langchain.md`: your scaffold already serves A2A | |
 
 Capabilities with no LangChain example: OAuth user consent, per-user credentials the model
 must not see, event or schedule triggers, image and video generation. Those are application code
-or infrastructure in a LangChain project — design them yourself.
+or infrastructure in a LangChain project: design them yourself.
 
 Gemini models: your scaffold already wires up `ChatGoogleGenerativeAI` from `langchain-google-genai`,
 which talks to Gemini platform with your ADC when `GOOGLE_GENAI_USE_VERTEXAI=True` is set (`app/agent.py`

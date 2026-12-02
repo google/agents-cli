@@ -11,6 +11,8 @@
     "run": "tsc && npx @google/adk-devtools run dist/{{cookiecutter.app_name}}/agent.js",
     "test": "tsc && vitest run",
     "lint": "eslint .",
+    "format": "prettier --write \"**/*.ts\"",
+    "format:check": "prettier --check \"**/*.ts\"",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
@@ -18,6 +20,8 @@
     "@types/node": "^25.0.3",
     "dotenv": "^17.2.3",
     "eslint": "^10.1.0",
+    "eslint-config-prettier": "^10.1.9",
+    "prettier": "^3.10.1",
     "tsx": "^4.21.0",
     "typescript": "^5.9.0",
     "typescript-eslint": "^8.57.2",

@@ -27,7 +27,7 @@ const sections = nav.map((top) => {
 
 const body = `# agents-cli
 
-> CLI commands and coding-agent skills to create, evaluate, deploy and observe agents on Google Cloud. Supports ADK (Python and Go), LangChain, the Claude Agent SDK and your own templates.
+> CLI commands and coding-agent skills to create, evaluate, deploy and observe agents on Google Cloud. Supports ADK (Python, Go, and experimental Java, Kotlin and TypeScript), LangChain, the Claude Agent SDK and your own templates.
 
 Every page has a Markdown version at <page URL>index.md, listed below. All page URLs: ${SITE_URL}sitemap.xml
 

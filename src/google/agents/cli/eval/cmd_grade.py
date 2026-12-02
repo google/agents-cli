@@ -211,9 +211,13 @@ def cmd_grade(
     load_eval_dotenv(project_root or Path.cwd())
 
     if not traces_path or not output_path or not config_path:
+        if not project_root:
+            raise click.ClickException(
+                f"{_project.NO_MANIFEST_FOUND}\n"
+                "  Run this command from your project root, or pass --traces, "
+                "--output and --config."
+            )
         try:
-            if not project_root:
-                raise FileNotFoundError("No pyproject.toml found.")
             cfg = _project.read_project_config(str(project_root))
             _project.require_agent_directory(cfg)
         except Exception as e:

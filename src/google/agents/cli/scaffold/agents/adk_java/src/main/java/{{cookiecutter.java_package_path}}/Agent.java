@@ -26,9 +26,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ComponentScan;
 import org.springframework.context.annotation.Configuration;
 
-/**
- * Agent configuration class that defines the root LLM agent and its tools.
- */
+/** Agent configuration class that defines the root LLM agent and its tools. */
 @Configuration
 @ComponentScan(basePackages = "{{cookiecutter.java_package}}")
 public class Agent {
@@ -36,8 +34,8 @@ public class Agent {
   private static final String MODEL = "{{cookiecutter.default_model}}";
 
   /**
-   * The {app_name} in /apps/{app_name}/... and /list-apps. It must match
-   * create_params.app_name in agents-cli-manifest.yaml.
+   * The {app_name} in /apps/{app_name}/... and /list-apps. It must match create_params.app_name in
+   * agents-cli-manifest.yaml.
    */
   public static final String APP_NAME = "{{cookiecutter.app_name}}";
 
@@ -52,8 +50,8 @@ public class Agent {
           .description("A helpful AI assistant that can provide weather information.")
           .instruction(
               "You are a helpful assistant that can provide weather information. "
-              + "When asked about weather, use the getWeather tool. "
-              + "Be friendly and concise in your responses.")
+                  + "When asked about weather, use the getWeather tool. "
+                  + "Be friendly and concise in your responses.")
           .tools(FunctionTool.create(Agent.class, "getWeather"))
           .build();
 
@@ -87,10 +85,8 @@ public class Agent {
   // The method-level @Schema description is the tool description the model and agent card see.
   @Schema(description = "Get the current weather for a city.")
   public static Map<String, String> getWeather(
-      @Schema(name = "city", description = "The city to get weather for")
-      String city) {
+      @Schema(name = "city", description = "The city to get weather for") String city) {
     return Map.of(
-        "status", "success",
-        "report", "The weather in " + city + " is sunny with a high of 75°F.");
+        "status", "success", "report", "The weather in " + city + " is sunny with a high of 75°F.");
   }
 }

@@ -440,13 +440,17 @@ def cmd_run(
     except (
         requests.ConnectionError,
         requests.Timeout,
+        requests.exceptions.ChunkedEncodingError,
         httpx.TransportError,
     ) as exc:
         if not url:
             # The local server is unreachable or wedged — stop it (even one we
             # reused) so a later retry starts a fresh one.
             should_stop_server = True
-            raise
+            raise click.ClickException(
+                f"Lost the connection to the local server ({type(exc).__name__}). "
+                f"Check {SERVER_LOG_PATH}; the next run starts a fresh server."
+            ) from exc
         raise click.ClickException(
             f"Could not reach remote agent at: {url}\n"
             f"  {exc}\n"
@@ -543,6 +547,7 @@ def _dispatch_query(
                 app_name=app_name,
                 session_id=session_id,
                 verbose=verbose,
+                local_server=local_server,
                 resume_flags=resume_flags,
                 keep_server=keep_server,
             )
@@ -725,7 +730,7 @@ def _print_sse_event(
 def _create_adk_session(base_url: str, app_name: str, headers: dict) -> str:
     """Create an ADK session, turning HTTP errors into actionable messages."""
     try:
-        return create_session(base_url, app_name, _CLI_USER_ID, headers=headers)
+        return create_session(base_url, app_name, _CLI_USER_ID, headers=headers)["id"]
     except requests.HTTPError as exc:
         response = exc.response
         status = response.status_code if response is not None else "unknown"
@@ -846,6 +851,7 @@ def _query_adk_sse(
     app_name: str,
     session_id: str | None = None,
     verbose: bool = False,
+    local_server: bool = False,
     resume_flags: str = "",
     keep_server: bool = True,
 ) -> None:
@@ -904,8 +910,10 @@ def _query_adk_sse(
                 "  Start a fresh run without --session-id, or use "
                 "--start-server to keep sessions alive across runs."
             ) from exc
+        # Only our own server writes that log; a --url one logs elsewhere.
+        hint = f"\n  The cause is in {SERVER_LOG_PATH}." if local_server else ""
         raise click.ClickException(
-            f"Failed to run agent (HTTP {status}):\n  {body}"
+            f"Failed to run agent (HTTP {status}):\n  {body}{hint}"
         ) from exc
 
     click.echo()

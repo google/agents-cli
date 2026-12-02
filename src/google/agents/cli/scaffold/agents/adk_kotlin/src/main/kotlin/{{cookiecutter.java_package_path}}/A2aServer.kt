@@ -16,11 +16,16 @@ package {{cookiecutter.java_package}}
 
 import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.LoopAgent
+import com.google.adk.kt.agents.ParallelAgent
+import com.google.adk.kt.agents.SequentialAgent
+import com.google.adk.kt.events.Event
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
+import com.google.gson.JsonParser
 import io.ktor.http.ContentType
 import io.ktor.server.application.Application
 import io.ktor.server.request.receiveText
@@ -32,6 +37,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.a2aproject.sdk.common.A2AHeaders
+import org.a2aproject.sdk.compat03.conversion.Convert_v0_3_To10RequestHandler
+import org.a2aproject.sdk.compat03.json.JsonUtil_v0_3
+import org.a2aproject.sdk.compat03.spec.AgentCapabilities_v0_3
+import org.a2aproject.sdk.compat03.spec.AgentCard_v0_3
+import org.a2aproject.sdk.compat03.spec.GetTaskRequest_v0_3
+import org.a2aproject.sdk.compat03.spec.InternalError_v0_3
+import org.a2aproject.sdk.compat03.spec.JSONRPCErrorResponse_v0_3
+import org.a2aproject.sdk.compat03.spec.SendMessageRequest_v0_3
+import org.a2aproject.sdk.compat03.transport.jsonrpc.handler.JSONRPCHandler_v0_3
 import org.a2aproject.sdk.grpc.utils.JSONRPCUtils
 import org.a2aproject.sdk.grpc.utils.ProtoUtils
 import org.a2aproject.sdk.jsonrpc.common.json.JsonUtil
@@ -69,7 +83,7 @@ private const val RPC_PATH = "/a2a/remote/v1/message:send"
 
 /**
  * Serves [agent] over A2A next to the ADK API: the agent card at [DEFAULT_AGENT_CARD_PATH] and
- * blocking JSON-RPC `message/send` at [RPC_PATH].
+ * blocking JSON-RPC at [RPC_PATH], as A2A 1.0 `SendMessage` or A2A 0.3 `message/send`.
  *
  * ADK Kotlin ships an A2A client but no server, so this wires the A2A Java SDK's request handler
  * by hand, as its CDI-based reference servers would. Each A2A context id maps to one ADK session.
@@ -90,6 +104,7 @@ class A2aServer(
             .build()
     val agentCard: AgentCard = agentCard(appUrl)
     private val handler: JSONRPCHandler
+    private val handler03: JSONRPCHandler_v0_3
 
     init {
         val taskStore = InMemoryTaskStore()
@@ -116,6 +131,20 @@ class A2aServer(
         // are the JSON-RPC transport, so there is nothing registered to check it against.
         System.setProperty(AgentCardValidator.SKIP_JSONRPC_PROPERTY, "true")
         handler = JSONRPCHandler(agentCard, requestHandler, executor)
+        // The 0.3 handler reads only the capabilities from its card; the served card stays the 1.0 one.
+        val card03 =
+            AgentCard_v0_3
+                .Builder()
+                .name(agent.name)
+                .description(agent.description)
+                .url(appUrl.removeSuffix("/") + RPC_PATH)
+                .version("1.0.0")
+                .capabilities(AgentCapabilities_v0_3.Builder().streaming(false).build())
+                .defaultInputModes(listOf("text/plain"))
+                .defaultOutputModes(listOf("text/plain"))
+                .skills(listOf())
+                .build()
+        handler03 = JSONRPCHandler_v0_3(card03, executor, Convert_v0_3_To10RequestHandler(requestHandler))
     }
 
     /** Adds the agent card and JSON-RPC routes to [application]. */
@@ -134,12 +163,17 @@ class A2aServer(
         }
     }
 
-    private fun handle(
+    internal fun handle(
         body: String,
         protocolVersion: String?,
     ): String {
-        val context =
-            ServerCallContext(UnauthenticatedUser.INSTANCE, mutableMapOf(), setOf(), protocolVersion)
+        // A2A 0.3 requests carry no version header; their method names tell them apart.
+        val method = methodOf(body)
+        if (method == SendMessageRequest_v0_3.METHOD || method == GetTaskRequest_v0_3.METHOD) {
+            return handle03(method, body, callContext(protocolVersion))
+        }
+        // The SDK reads a missing header as 0.3, but the methods left exist only in 1.0.
+        val context = callContext(protocolVersion ?: AgentInterface.CURRENT_PROTOCOL_VERSION)
         val response: A2AResponse<*> =
             try {
                 when (val request = JSONRPCUtils.parseRequestBody(body, "")) {
@@ -161,6 +195,36 @@ class A2aServer(
             }
         return JSONRPCUtils.toJsonRPCResultResponse(response.id, result)
     }
+
+    private fun methodOf(body: String): String? =
+        runCatching {
+            JsonParser
+                .parseString(body)
+                .asJsonObject
+                .get("method")
+                ?.asString
+        }.getOrNull()
+
+    private fun callContext(protocolVersion: String?) =
+        ServerCallContext(UnauthenticatedUser.INSTANCE, mutableMapOf(), setOf(), protocolVersion)
+
+    /** Answers an A2A 0.3 request in the 0.3 wire format. */
+    private fun handle03(
+        method: String,
+        body: String,
+        context: ServerCallContext,
+    ): String =
+        try {
+            val response =
+                if (method == SendMessageRequest_v0_3.METHOD) {
+                    handler03.onMessageSend(JsonUtil_v0_3.fromJson(body, SendMessageRequest_v0_3::class.java), context)
+                } else {
+                    handler03.onGetTask(JsonUtil_v0_3.fromJson(body, GetTaskRequest_v0_3::class.java), context)
+                }
+            JsonUtil_v0_3.toJson(response)
+        } catch (e: Exception) {
+            JsonUtil_v0_3.toJson(JSONRPCErrorResponse_v0_3(InternalError_v0_3(e.message)))
+        }
 
     /**
      * Runs the agent on the message's text and completes the task with the final reply.
@@ -184,13 +248,7 @@ class A2aServer(
                         // Create the session under the context id, so follow-ups continue the conversation.
                         sessionService.getSession(key, null) ?: sessionService.createSession(key, emptyMap())
                     }
-                    runner
-                        .run(userId, sessionId, message)
-                        .asSequence()
-                        .filter { it.isFinalResponse && !it.partial }
-                        .flatMap { it.content?.parts.orEmpty() }
-                        .mapNotNull { part -> part.text?.takeUnless { part.thought == true } }
-                        .joinToString("")
+                    finalReply(runner.run(userId, sessionId, message).asSequence())
                 } catch (e: Exception) {
                     // A failed task with the reason, rather than a bare JSON-RPC internal error.
                     val reason = e.message ?: e::class.simpleName.orEmpty()
@@ -209,9 +267,8 @@ class A2aServer(
         }
     }
 
-    private fun agentCard(appUrl: String): AgentCard {
-        val tools = (agent as? LlmAgent)?.tools.orEmpty()
-        return AgentCard
+    private fun agentCard(appUrl: String): AgentCard =
+        AgentCard
             .builder()
             .name(agent.name)
             .description(agent.description)
@@ -221,16 +278,81 @@ class A2aServer(
             ).capabilities(AgentCapabilities.builder().streaming(false).build())
             .defaultInputModes(listOf("text/plain"))
             .defaultOutputModes(listOf("text/plain"))
-            .skills(
-                tools.map { tool ->
-                    AgentSkill
-                        .builder()
-                        .id("${agent.name}-${tool.name}")
-                        .name(tool.name)
-                        .description(tool.description)
-                        .tags(listOf())
-                        .build()
-                },
-            ).build()
-    }
+            .skills(skills(agent))
+            .build()
 }
+
+/** The text of the final responses, with a blank line between events. */
+internal fun finalReply(events: Sequence<Event>): String =
+    events
+        .filter { it.isFinalResponse && !it.partial }
+        .map { event ->
+            event.content
+                ?.parts
+                .orEmpty()
+                .mapNotNull { part -> part.text?.takeUnless { part.thought == true } }
+                .joinToString("")
+        }.filter { it.isNotEmpty() }
+        .joinToString("\n\n")
+
+/** The skill tag ADK Python and Go give each workflow agent; other non-LLM agents are custom. */
+private val WORKFLOW_TYPES =
+    mapOf(
+        SequentialAgent::class to "sequential_workflow",
+        ParallelAgent::class to "parallel_workflow",
+        LoopAgent::class to "loop_workflow",
+    )
+
+/** The agent's own skills, then each direct sub-agent's, so a workflow or toolless agent still lists its work. */
+private fun skills(agent: BaseAgent): List<AgentSkill> =
+    primarySkills(agent) +
+        agent.subAgents.flatMap { sub ->
+            primarySkills(sub).map { skill ->
+                newSkill(
+                    "${sub.name}_${skill.id()}",
+                    "${sub.name}: ${skill.name()}",
+                    skill.description(),
+                    listOf("sub_agent:${sub.name}") + skill.tags(),
+                )
+            }
+        }
+
+private fun primarySkills(agent: BaseAgent): List<AgentSkill> = if (agent is LlmAgent) llmSkills(agent) else orchestratorSkills(agent)
+
+private fun llmSkills(agent: LlmAgent): List<AgentSkill> =
+    listOf(newSkill(agent.name, "model", describe(agent), listOf("llm"))) +
+        agent.tools.map { tool ->
+            newSkill(
+                "${agent.name}-${tool.name}",
+                tool.name,
+                tool.description.ifBlank { "Tool: ${tool.name}" },
+                listOf("llm", "tools"),
+            )
+        }
+
+private fun orchestratorSkills(agent: BaseAgent): List<AgentSkill> {
+    val workflowType = WORKFLOW_TYPES[agent::class]
+    val type = workflowType ?: "custom_agent"
+    val skills = mutableListOf(newSkill(agent.name, if (workflowType != null) "workflow" else "custom", describe(agent), listOf(type)))
+    if (agent.subAgents.isNotEmpty()) {
+        val orchestrates = agent.subAgents.joinToString("; ") { "${it.name}: ${describe(it)}" }
+        skills += newSkill("${agent.name}-sub-agents", "sub-agents", "Orchestrates: $orchestrates", listOf(type, "orchestration"))
+    }
+    return skills
+}
+
+private fun describe(agent: BaseAgent): String = agent.description.ifBlank { "An ADK agent" }
+
+private fun newSkill(
+    id: String,
+    name: String,
+    description: String,
+    tags: List<String>,
+): AgentSkill =
+    AgentSkill
+        .builder()
+        .id(id)
+        .name(name)
+        .description(description)
+        .tags(tags)
+        .build()

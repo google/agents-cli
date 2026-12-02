@@ -29,22 +29,30 @@ from typing import Any
 
 import yaml
 from filelock import FileLock, Timeout
-from packaging.version import Version
+from packaging.specifiers import SpecifierSet
+from packaging.version import InvalidVersion, Version
 
+from google.agents.cli.__init__ import __version__
 from google.agents.cli._fs import delete_folder, first_copy_error, make_folders_writable
-from google.agents.cli._git import is_commit_sha, is_option_like
-from google.agents.cli._runner import run_resolved
+from google.agents.cli._git import (
+    BRANCH_AND_TAG_REFSPECS,
+    is_commit_on_branch_or_tag,
+    is_commit_sha,
+    is_option_like,
+    run_git,
+)
 from google.agents.cli._symlinks import (
     ScaffoldSymlinkSecurityError,
     find_repo_boundary,
     follow_symlink,
     vet_symlinks,
 )
+from google.agents.cli._tools import ToolNotExecutableError, ToolNotFoundError
 from google.agents.cli.extension._paths import git_cache_dir_name, git_cache_root
 from google.agents.cli.extension._pypi import (
     PypiError,
     extension_from_wheel,
-    latest_wheel_version,
+    latest_wheel_release,
     resolve_wheel_sha256,
 )
 from google.agents.cli.extension._refs import (
@@ -52,6 +60,7 @@ from google.agents.cli.extension._refs import (
     ExtensionRef,
     is_release_tag,
     pypi_source,
+    tracks_cli_releases,
 )
 from google.agents.cli.extension._spec import EXTENSION_FILE, TEMPLATE_DIR
 from google.agents.cli.scaffold.utils.fs import source_ignore_patterns
@@ -74,12 +83,6 @@ def validate_extension_name(name: str) -> str:
         )
     return name
 
-
-# Only branches and tags vouch for a pinned commit: GitHub also advertises
-# refs/pull/*, which anyone can point at a commit in their fork. The prefixes
-# are where the refspecs store them.
-_TRUSTED_REFSPECS = ("+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*")
-_TRUSTED_REF_PREFIXES = ("refs/remotes/origin", "refs/tags")
 
 # Seconds to wait for the shared git-cache lock before giving up.
 _CACHE_LOCK_TIMEOUT_SECONDS = 120
@@ -113,7 +116,7 @@ def _git_ignored(root: Path) -> frozenset[str]:
     hard dependency on it here would be a regression, not a feature.
     """
     try:
-        result = _git(
+        result = run_git(
             "-C",
             str(root),
             "ls-files",
@@ -125,7 +128,7 @@ def _git_ignored(root: Path) -> frozenset[str]:
             "--directory",
             "-z",
         )
-    except OSError as e:
+    except (OSError, ToolNotFoundError, ToolNotExecutableError) as e:
         logging.debug("Could not ask git what %s ignores: %s", root, e)
         return frozenset()
     if result.returncode != 0:
@@ -369,16 +372,6 @@ def _clone_url(ref: ExtensionRef) -> str:
     return _https_url(ref.upstream)
 
 
-def _git(*args: str) -> subprocess.CompletedProcess:
-    """Run a git command with output captured (no shell, no PATH resolution)."""
-    return run_resolved(
-        ["git", *args],
-        resolve_executable=False,
-        capture_output=True,
-        text=True,
-    )
-
-
 def resolve_sha(ref: ExtensionRef) -> str:
     """Resolve an ExtensionRef to the exact revision to pin.
 
@@ -393,8 +386,11 @@ def resolve_sha(ref: ExtensionRef) -> str:
 
 
 def _resolve_pypi_sha(ref: ExtensionRef) -> str:
+    newest_allowed = (
+        _running_release() if ref.ref is None and tracks_cli_releases(ref) else None
+    )
     try:
-        return resolve_wheel_sha256(ref.upstream, ref.ref)
+        return resolve_wheel_sha256(ref.upstream, ref.ref, newest_allowed=newest_allowed)
     except PypiError as e:
         raise ResolverError(str(e)) from e
 
@@ -411,14 +407,29 @@ def _resolve_commit_sha(ref: ExtensionRef) -> str:
             "which cannot start with '-'."
         )
     # git lists an annotated tag's `^{}` commit only when asked for it by name.
-    result = _git("ls-remote", "--", _clone_url(ref), target, f"{target}^{{}}")
+    try:
+        result = run_git("ls-remote", "--", _clone_url(ref), target, f"{target}^{{}}")
+    except (ToolNotFoundError, ToolNotExecutableError) as e:
+        raise ResolverError(str(e)) from e
     if result.returncode != 0 or not result.stdout.strip():
         raise ResolverError(
             f"could not resolve {target!r} in {ref.upstream!r}{_git_reason(result)}; "
             "check the repo and ref."
         )
-    lines = [line.partition("\t") for line in result.stdout.splitlines() if line]
-    sha = next((s for s, _, name in lines if name.endswith("^{}")), lines[0][0])
+    # ls-remote matches the end of a ref name, so `1.13` also lists `release/1.13`.
+    names = _exact_ref_names(target)
+    lines = [
+        (sha, name)
+        for sha, _, name in (line.partition("\t") for line in result.stdout.splitlines())
+        if name in names
+    ]
+    if not lines:
+        raise ResolverError(
+            f"no tag or branch of {ref.upstream!r} is named {target!r}; check the ref."
+        )
+    # An annotated tag's `^{}` line is its commit; otherwise git's listing order
+    # puts a branch before a lightweight tag of the same name.
+    sha = next((s for s, name in lines if name.endswith("^{}")), lines[0][0])
     if not is_commit_sha(sha):
         raise ResolverError(
             f"git ls-remote returned {sha!r} for {target!r} in {ref.upstream!r}, "
@@ -427,36 +438,88 @@ def _resolve_commit_sha(ref: ExtensionRef) -> str:
     return sha
 
 
+def _exact_ref_names(target: str) -> frozenset[str]:
+    names = (target, f"refs/{target}", f"refs/heads/{target}", f"refs/tags/{target}")
+    return frozenset(suffixed for name in names for suffixed in (name, f"{name}^{{}}"))
+
+
 def pin_ref(ref: ExtensionRef) -> ExtensionRef:
-    """Pin an unversioned pypi ref, or ``LATEST``, to its newest release.
+    """Pin ``LATEST``, a version range, or an unversioned pypi ref to a release.
 
-    A pypi ref is recorded as ``==<version>``, a git ref as its newest
-    ``vX.Y.Z`` tag. Other refs are returned unchanged.
+    Caps git and PyPI sources released with agents-cli at the running CLI version;
+    warns when ``LATEST`` with a range skips a newer release outside it.
     """
+    newest_allowed = _running_release() if tracks_cli_releases(ref) else None
     if ref.kind == "pypi":
-        return _pin_pypi_release(ref)
-    if ref.ref != LATEST:
+        if ref.ref not in (None, LATEST):
+            return ref
+        pinned = _pin_pypi_release(ref, newest_allowed)
+    elif ref.version_range is not None:
+        pinned = _pin_newest_in_range(ref, ref.version_range, newest_allowed)
+    elif ref.ref == LATEST:
+        pinned = replace(
+            ref, ref=_pick_release(_list_release_tags(ref), ref, None, newest_allowed)
+        )
+    else:
         return ref
-    # add and update refuse a ref for a local@ extension before this. The
-    # extension's `requires.agents_cli` range, checked on install, says whether
-    # the release runs on this CLI.
-    tag = _newest_release(_list_release_tags(ref))
-    logging.info("Using %s, the latest release of %s.", tag, ref.upstream)
-    return replace(ref, ref=tag)
+    _log_pinned_release(pinned, newest_allowed)
+    return pinned
 
 
-def _pin_pypi_release(ref: ExtensionRef) -> ExtensionRef:
-    if ref.ref not in (None, LATEST):
-        return ref
+def _running_release() -> Version | None:
+    # A source build has no release to match, so it gets the newest one.
     try:
-        version = latest_wheel_version(ref.upstream)
+        running = Version(__version__)
+    except InvalidVersion:
+        return None
+    return None if running.is_devrelease else running
+
+
+def _pin_pypi_release(ref: ExtensionRef, newest_allowed: Version | None) -> ExtensionRef:
+    try:
+        release = latest_wheel_release(
+            ref.upstream, ref.version_range, newest_allowed=newest_allowed
+        )
     except PypiError as e:
         raise ResolverError(str(e)) from e
+    version = str(release.version)
+    if ref.version_range is not None:
+        # `source` keeps the range, so `extension update` moves within it.
+        if ref.ref == LATEST:
+            _warn_if_newer_outside_range(
+                ref.upstream, ref.version_range, release.version, release.newest_overall
+            )
+        return replace(ref, ref=version)
     return replace(ref, ref=version, raw=pypi_source(ref.upstream, version, ref.selector))
 
 
+def _pin_newest_in_range(
+    ref: ExtensionRef, version_range: str, newest_allowed: Version | None
+) -> ExtensionRef:
+    wanted = SpecifierSet(version_range)
+    tags = _list_release_tags(ref)
+    in_range = [tag for tag in tags if Version(tag) in wanted]
+    if not in_range:
+        raise ResolverError(
+            f"{ref.upstream!r} has no release in {version_range}; widen the range, "
+            "or pin a branch, tag, or SHA instead."
+        )
+    tag = _pick_release(in_range, ref, version_range, newest_allowed)
+    if ref.ref == LATEST:
+        _warn_if_newer_outside_range(
+            ref.upstream,
+            version_range,
+            Version(tag),
+            Version(_pick_release(tags, ref, None, newest_allowed)),
+        )
+    return replace(ref, ref=tag)
+
+
 def _list_release_tags(ref: ExtensionRef) -> list[str]:
-    result = _git("ls-remote", "--tags", "--", _clone_url(ref), "v*")
+    try:
+        result = run_git("ls-remote", "--tags", "--", _clone_url(ref), "v*")
+    except (ToolNotFoundError, ToolNotExecutableError) as e:
+        raise ResolverError(str(e)) from e
     if result.returncode != 0:
         raise ResolverError(
             f"could not list the release tags of {ref.upstream!r}{_git_reason(result)}; "
@@ -474,12 +537,59 @@ def _list_release_tags(ref: ExtensionRef) -> list[str]:
     return tags
 
 
+def _pick_release(
+    tags: Sequence[str],
+    ref: ExtensionRef,
+    version_range: str | None,
+    newest_allowed: Version | None,
+) -> str:
+    # A release newer than the running CLI may need commands it doesn't have yet.
+    eligible = [
+        tag for tag in tags if newest_allowed is None or Version(tag) <= newest_allowed
+    ]
+    if not eligible:
+        in_range = f" in {version_range}" if version_range is not None else ""
+        widen = "widen the range, " if version_range is not None else ""
+        raise ResolverError(
+            f"{ref.upstream!r} has no release{in_range} at or below "
+            f"agents-cli {__version__}; upgrade agents-cli, {widen}or pin "
+            "a branch, tag, or SHA instead."
+        )
+    return _newest_release(eligible)
+
+
 def _newest_release(tags: Sequence[str]) -> str:
     """The highest of ``vX.Y.Z`` tags, compared as versions.
 
     Compared as strings, ``v1.9.0`` would beat ``v1.10.0``.
     """
     return sorted(tags, key=Version)[-1]
+
+
+def _warn_if_newer_outside_range(
+    upstream: str, version_range: str, picked: Version, newest: Version | None
+) -> None:
+    if newest is not None and newest > picked:
+        logging.warning(
+            "Using %s of %s: %s is newer but outside %s. To move to it, pass --to "
+            "a version range that includes it.",
+            picked,
+            upstream,
+            newest,
+            version_range,
+        )
+
+
+def _log_pinned_release(ref: ExtensionRef, newest_allowed: Version | None) -> None:
+    in_range = f" in {ref.version_range}" if ref.version_range is not None else ""
+    for_cli = f" for agents-cli {__version__}" if newest_allowed is not None else ""
+    logging.info(
+        "Using %s, the newest release of %s%s%s.",
+        ref.ref,
+        ref.upstream,
+        in_range,
+        for_cli,
+    )
 
 
 def _git_reason(result: subprocess.CompletedProcess) -> str:
@@ -656,6 +766,8 @@ def _checkout(ref: ExtensionRef, sha: str) -> Path:
             f"timed out waiting for the extension cache lock for {ref.upstream}; "
             "another agents-cli process may be resolving extensions."
         ) from e
+    except (ToolNotFoundError, ToolNotExecutableError) as e:
+        raise ResolverError(str(e)) from e
 
 
 def _clone(repo_dir: Path, url: str, repo: str) -> None:
@@ -670,7 +782,7 @@ def _clone(repo_dir: Path, url: str, repo: str) -> None:
     in the history of a branch or tag, which a shallow clone does not hold.
     """
     base = ["clone", "--quiet", "--no-checkout"]
-    res = _git(*base, "--filter=blob:none", "--", url, str(repo_dir))
+    res = run_git(*base, "--filter=blob:none", "--", url, str(repo_dir))
     if res.returncode == 0:
         return
 
@@ -681,7 +793,7 @@ def _clone(repo_dir: Path, url: str, repo: str) -> None:
     # option — so retry without it rather than breaking `extension add` outright.
     logging.debug("Blobless clone of %s failed, retrying in full: %s", repo, res.stderr)
     shutil.rmtree(repo_dir, ignore_errors=True)
-    res = _git(*base, "--", url, str(repo_dir))
+    res = run_git(*base, "--", url, str(repo_dir))
     if res.returncode != 0:
         raise ResolverError(f"git clone failed for {repo}: {res.stderr.strip()}")
 
@@ -691,7 +803,7 @@ def _checkout_locked(repo_dir: Path, url: str, repo: str, sha: str) -> Path:
         _clone(repo_dir, url, repo)
     # A failed fetch leaves the refs of the last one, which still came from the
     # repo, so a pin already in the cache syncs offline.
-    fetch = _git(
+    fetch = run_git(
         "-C",
         str(repo_dir),
         "fetch",
@@ -699,11 +811,11 @@ def _checkout_locked(repo_dir: Path, url: str, repo: str, sha: str) -> Path:
         "--prune",
         "--",
         "origin",
-        *_TRUSTED_REFSPECS,
+        *BRANCH_AND_TAG_REFSPECS,
     )
     # GitHub serves any commit in a repo's fork network from that repo's URL,
     # so a SHA that fetches and checks out is no proof the repo contains it.
-    if not _is_on_branch_or_tag(repo_dir, sha):
+    if not is_commit_on_branch_or_tag(repo_dir, sha):
         if fetch.returncode != 0:
             raise ResolverError(
                 f"could not fetch {repo}{_git_reason(fetch)}, and commit {sha} is not "
@@ -713,26 +825,10 @@ def _checkout_locked(repo_dir: Path, url: str, repo: str, sha: str) -> Path:
             f"commit {sha} is not on any branch or tag of {repo}, so it may come "
             "from a fork. Pin a branch, a tag, or a commit on one of them."
         )
-    checkout = _git("-C", str(repo_dir), "checkout", "--quiet", sha)
+    checkout = run_git("-C", str(repo_dir), "checkout", "--quiet", sha)
     if checkout.returncode != 0:
         raise ResolverError(f"git checkout {sha} failed: {checkout.stderr.strip()}")
     return repo_dir
-
-
-def _is_on_branch_or_tag(repo_dir: Path, sha: str) -> bool:
-    result = _git(
-        "-C",
-        str(repo_dir),
-        "for-each-ref",
-        "--count=1",
-        "--format=%(refname)",
-        "--contains",
-        sha,
-        "--",
-        *_TRUSTED_REF_PREFIXES,
-    )
-    # git exits non-zero for a commit the cache doesn't hold.
-    return result.returncode == 0 and bool(result.stdout.strip())
 
 
 def _first_party_source(checkout: Path, ref: ExtensionRef, sha: str) -> Path:

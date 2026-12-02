@@ -42,9 +42,12 @@ class ExtensionListError(Exception):
 class ExtensionEntry:
     name: str
     source: str
-    # A git entry sets `ref`; a pypi@ entry sets `version`, also the == pin in `source`.
+    # A git entry sets `ref`; a pypi@ entry sets `version`, the == pin or a pick from
+    # the version range in `source`.
     ref: str | None
     version: str | None
+    # Its own key, not part of `source`, so older CLIs still read `source`.
+    version_range: str | None
     sha: str
     scope: str
 
@@ -55,13 +58,20 @@ class ExtensionEntry:
         """Return the entry recording ``ref``, resolved by ``pin_ref``, pinned at ``sha``."""
         if ref.kind == "pypi":
             return cls(
-                name=name, source=ref.raw, ref=None, version=ref.ref, sha=sha, scope=scope
+                name=name,
+                source=ref.raw,
+                ref=None,
+                version=ref.ref,
+                version_range=None,
+                sha=sha,
+                scope=scope,
             )
         return cls(
             name=name,
             source=ref.raw,
             ref=ref.ref or UNPINNED_REF,
             version=None,
+            version_range=ref.version_range,
             sha=sha,
             scope=scope,
         )
@@ -148,6 +158,9 @@ def _parse_extension_entries(
                 source=str(item.get("source") or ""),
                 ref=str(item["ref"]) if item.get("ref") else None,
                 version=str(item["version"]) if item.get("version") else None,
+                version_range=str(item["version_range"])
+                if item.get("version_range")
+                else None,
                 sha=str(item.get("sha") or ""),
                 scope=str(item.get("scope") or ""),
             )
@@ -222,6 +235,8 @@ def upsert_extension_entry(manifest_path: Path, entry: ExtensionEntry) -> None:
         item["ref"] = entry.ref
     if entry.version is not None:
         item["version"] = entry.version
+    if entry.version_range is not None:
+        item["version_range"] = entry.version_range
     extensions.append({**item, "sha": entry.sha, "scope": entry.scope})
     data["extensions"] = extensions
     _write_manifest(manifest_path, data)

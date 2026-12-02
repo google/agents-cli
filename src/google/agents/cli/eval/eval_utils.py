@@ -398,8 +398,15 @@ def prepare_eval_metrics(
     default_config_path: str | None = None,
     default_metrics: list[str] | None = None,
     console: Console | None = None,
+    *,
+    resolve_builtin_versions: bool = True,
 ) -> PreparedMetrics:
-    """Loads configuration and resolves/validates metrics to evaluate."""
+    """Loads configuration and resolves/validates metrics to evaluate.
+
+    With ``resolve_builtin_versions`` off, a bare built-in name requested
+    without a ``custom_metrics`` entry is passed on as written, and the SDK
+    picks its version (v1 for most).
+    """
     custom_metrics_pool = {}
     metrics_to_run_list = []
     thresholds: dict[str, float] = {}
@@ -506,6 +513,10 @@ def prepare_eval_metrics(
                 raise click.ClickException(
                     f"Failed to validate custom metric '{m_name}': {e}"
                 ) from e
+        elif resolve_builtin_versions:
+            # The SDK pins a bare built-in name to an older version (v1 for
+            # most); the versioned name the service registers gets the latest.
+            metrics.append(_resolve_predefined_metric_name(m_name) or m_name)
         else:
             metrics.append(m_name)
 

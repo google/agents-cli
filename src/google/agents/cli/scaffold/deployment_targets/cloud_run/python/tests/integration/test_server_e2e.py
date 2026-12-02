@@ -248,7 +248,7 @@ def test_agent_card(server_fixture: subprocess.Popen[str]) -> None:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def cleanup_agent_runtime_sessions() -> None:
+def cleanup_agent_runtime_sessions() -> Iterator[None]:
     """Cleanup Agent Runtime sessions created during tests."""
     yield  # Run tests first
 

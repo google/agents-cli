@@ -1,6 +1,6 @@
 # Development guide
 
-This guide covers the full development workflow, from defining what you're building to monitoring it in production. It follows the same phases your coding agent uses through the `google-agents-cli-workflow` skill. Agents CLI has two built-in templates: `adk_python` (Python, the default) and `adk_go` (Go). Other frameworks, such as LangChain and the Claude Agent SDK, ship as templates you scaffold from; see [First-party frameworks](extensions/first-party.md). Where the steps differ by language, this guide says so.
+This guide covers the full development workflow, from defining what you're building to monitoring it in production. It follows the same phases your coding agent uses through the `google-agents-cli-workflow` skill. Agents CLI has built-in templates for `adk_python` (Python, the default) and `adk_go` (Go), plus experimental templates for Java (`adk_java`), Kotlin (`adk_kotlin`) and TypeScript (`adk_ts`). Other frameworks, such as LangChain and the Claude Agent SDK, ship as templates you scaffold from; see [First-party frameworks](extensions/first-party.md). Where the steps differ by language, this guide says so.
 
 ---
 
@@ -31,7 +31,7 @@ Create a new project from a template:
 agents-cli create my-agent -i
 ```
 
-Choose a template and a deployment target during creation. The default template is `adk_python` (`adk` still works as an alias). For a Go project, pass `--agent adk_go`. For another framework, pass a template path ([First-party frameworks](extensions/first-party.md)) or your own ([Authoring](extensions/authoring.md)). For fast prototyping without infrastructure decisions:
+Choose a template and a deployment target during creation. The default template is `adk_python` (`adk` still works as an alias). For a Go project, pass `--agent adk_go`; for the experimental templates, pass `adk_java`, `adk_kotlin`, or `adk_ts`. For another framework, pass a template path ([First-party frameworks](extensions/first-party.md)) or your own ([Authoring](extensions/authoring.md)). For fast prototyping without infrastructure decisions:
 
 ```bash
 agents-cli create my-agent --prototype --yes
@@ -78,7 +78,7 @@ Describe what you want to build. Your coding agent uses the installed skills to 
 
 ### Build manually
 
-Edit your agent logic in `app/agent.py` (Python) or `app/agent.go` (Go), then try it:
+Edit your agent logic in `app/agent.py` (Python), `app/agent.go` (Go), `Agent.java` / `Agent.kt` (Java/Kotlin), or `app/agent.ts` (TypeScript), then try it:
 
 - Run `agents-cli playground` to open the ADK web playground at `localhost:8080` (ADK templates). In a Python project, it reloads when your agent code changes. The Go playground (`go run . web`) doesn't reload, so restart it after you edit. The LangChain template starts `langgraph dev`. The Claude template has no playground, so use `agents-cli run`.
 - Run `agents-cli run "your prompt"` for a quick smoke test from the terminal.
@@ -93,7 +93,7 @@ agents-cli lint                                # Ruff checks and formatting
 uv run pytest tests/unit tests/integration     # Run unit and integration tests
 ```
 
-In a Python project, `agents-cli lint` runs Ruff, ty, and codespell. In a Go project, it runs `golangci-lint`, and you run tests with `go test ./...`. Tests check code correctness. Check agent behavior with evaluations instead, because LLM output isn't deterministic.
+In a Python project, `agents-cli lint` runs Ruff, ty, and codespell. In a Go project, it runs `golangci-lint`, and you run tests with `go test ./...`. For the experimental templates, `agents-cli lint` runs Spotless (Java), ktlint (Kotlin), or ESLint, Prettier, and `tsc` (TypeScript), and tests run with `./gradlew test` or `npm test`. Tests check code correctness. Check agent behavior with evaluations instead, because LLM output isn't deterministic.
 
 <a id="package-management"></a>
 
@@ -104,7 +104,7 @@ In a Python project, add and remove dependencies with [uv](https://docs.astral.s
 - `uv add <package>`
 - `uv remove <package>`
 
-In a Go project, dependencies live in `go.mod`. The `agents-cli install` command runs `go mod tidy`.
+In a Go project, dependencies live in `go.mod`, and `agents-cli install` runs `go mod tidy`. In Java and Kotlin projects, dependencies live in `build.gradle.kts` (`agents-cli install` runs `./gradlew testClasses`); in TypeScript projects, they live in `package.json` (`agents-cli install` runs `npm install`).
 
 ---
 

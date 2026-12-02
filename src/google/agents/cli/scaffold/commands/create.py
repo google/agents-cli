@@ -192,7 +192,7 @@ def _handle_create_errors(f: Callable) -> Callable:
 @click.option(
     "--agent",
     "-a",
-    help="Template identifier to use. Can be a local agent name (e.g., `chat_agent`), a local path (`local@/path/to/template`), or a remote Git URL. Both shorthand (e.g., `github.com/org/repo/path@main`) and full URLs from your browser (e.g., `https://github.com/org/repo/tree/main/path`) are supported. A remote template whose `manifest.yaml` declares `language: go` renders on adk_go. Lists available local templates if omitted.",
+    help="Template identifier to use. Can be a local agent name (e.g., `chat_agent`), a local path (`local@/path/to/template`), or a remote Git URL. Both shorthand (e.g., `github.com/org/repo/path@main`) and full URLs from your browser (e.g., `https://github.com/org/repo/tree/main/path`) are supported. A remote template whose `manifest.yaml` declares `language: go` renders on adk_go. When omitted, built-in templates are listed for selection in interactive mode, and the programmatic-mode error lists them. With --auto-approve, the first built-in template is used.",
 )
 @click.option(
     "--output-dir",
@@ -390,9 +390,11 @@ def _resolve_project_name(
                 project_name,
             )
         else:
+            names = ", ".join(a["name"] for a in template.get_available_agents().values())
             raise programmatic_mode_error(
                 "PROJECT_NAME is required",
                 ("<project-name>", "name the project as the first argument"),
+                ("", f"then pick a built-in template with --agent: {names}"),
                 INTERACTIVE_FIX,
                 auto_approve_fix(f"project name: {DEFAULT_PROJECT_NAME}"),
             )

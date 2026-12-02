@@ -35,6 +35,7 @@ from ..utils import adk_shortcut
 from ..utils.backup import make_backup_pre_apply_hook
 from ..utils.cli_options import InteractionMode
 from ..utils.eval_migration import migrate_legacy_evalsets, warn_legacy_eval_config
+from ..utils.file_categories import FILE_CATEGORIES, categorize_file
 from ..utils.generation_metadata import metadata_to_cli_args
 from ..utils.language import get_language_config
 from ..utils.merge import (
@@ -50,12 +51,10 @@ from ..utils.merge import (
 )
 from ..utils.template import resolve_agent_alias
 from ..utils.upgrade import (
-    FILE_CATEGORIES,
     UNION_DEPENDENCY_HANDLERS,
     WRITE_DEPENDENCY_HANDLERS,
     DependencyReadError,
     DependencyResolution,
-    categorize_file,
     collect_all_files,
     migrate_legacy_python_config,
     update_acli_metadata,

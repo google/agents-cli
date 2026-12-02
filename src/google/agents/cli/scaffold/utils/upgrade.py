@@ -14,7 +14,6 @@
 
 """3-way file comparison and dependency merging for upgrade command."""
 
-import fnmatch
 import hashlib
 import json
 import logging
@@ -30,61 +29,7 @@ import yaml
 from google.agents.cli._project import NESTED_CREATE_PARAMS
 
 from .eval_migration import NEW_DATASETS_DIR
-
-# Patterns use {agent_directory} placeholder replaced at runtime
-FILE_CATEGORIES = {
-    "agent_code": [  # Never modified
-        # Python agent code
-        "{agent_directory}/agent.py",
-        "{agent_directory}/tools/**/*.py",
-        "{agent_directory}/prompts/**/*.py",
-        # Go agent code
-        "{agent_directory}/agent.go",
-        "{agent_directory}/**/*.go",
-        # Java agent code
-        "{agent_directory}/**/*.java",
-        # TypeScript agent code
-        "{agent_directory}/agent.ts",
-        "{agent_directory}/**/*.ts",
-    ],
-    "config_files": [  # Never overwritten
-        "deployment/**/*.tfvars",
-        ".env",
-        "*.env",
-    ],
-    "user_content": [  # Owned by the user, not the template
-        "tests/eval/datasets/*.json",
-        "tests/eval/eval_config.yaml",
-        "tests/eval/*.py",
-        "eval/**",
-        "tests/unit/**",
-        "tests/integration/**",
-        "deployment_metadata.json",
-        ".gitignore",
-        ".gitattributes",
-        "**/README.md",
-        "GEMINI.md",
-        "AGENTS.md",
-        "CLAUDE.md",
-    ],
-    "dependencies": [  # Special merge handling
-        # ACLI config
-        "agents-cli-manifest.yaml",
-        "agents-cli-extensions.yaml",
-        # Python dependencies
-        "pyproject.toml",
-        # Go dependencies
-        "go.mod",
-        "go.sum",
-        # Java and Kotlin dependencies
-        "build.gradle.kts",
-        # TypeScript dependencies
-        "package.json",
-        "package-lock.json",
-    ],
-    # Everything else is "scaffolding" (3-way compare)
-}
-
+from .file_categories import categorize_file, matches_any_pattern
 
 # Preserve type literals for type-safe reason matching
 PreserveType = Literal["acli_unchanged", "already_current", "unchanged_both", None]
@@ -143,41 +88,6 @@ class DependencyResolution:
         Valid for every status except "removed" (which has no new version).
         """
         return f"{self.name}{self.new_version or ''}"
-
-
-def _expand_patterns(patterns: list[str], agent_directory: str) -> list[str]:
-    """Expand {agent_directory} placeholder in patterns."""
-    return [p.replace("{agent_directory}", agent_directory) for p in patterns]
-
-
-def _matches_any_pattern(path: str, patterns: list[str]) -> bool:
-    """Check if path matches any glob pattern, including ** recursive patterns."""
-    path = path.replace("\\", "/")
-
-    for pattern in patterns:
-        pattern = pattern.replace("\\", "/")
-
-        if fnmatch.fnmatch(path, pattern):
-            return True
-
-        if "**" in pattern:
-            regex = re.escape(pattern)
-            regex = regex.replace(r"\*\*/", "(?:.*/)?")  # **/ = zero or more dirs
-            regex = regex.replace(r"\*\*", ".*")
-            regex = regex.replace(r"\*", "[^/]*")
-            if re.match(f"^{regex}$", path):
-                return True
-
-    return False
-
-
-def categorize_file(path: str, agent_directory: str = "app") -> str:
-    """Return the FILE_CATEGORIES key that matches path, or "scaffolding"."""
-    for category, patterns in FILE_CATEGORIES.items():
-        expanded = _expand_patterns(patterns, agent_directory)
-        if _matches_any_pattern(path, expanded):
-            return category
-    return "scaffolding"
 
 
 def _file_hash(file_path: pathlib.Path) -> str | None:
@@ -399,8 +309,8 @@ def collect_all_files(
         for file_path in base_dir.rglob("*"):
             if file_path.is_file():
                 relative = str(file_path.relative_to(base_dir))
-                # Check exclusions using _matches_any_pattern for ** support
-                if not _matches_any_pattern(relative, exclude_patterns):
+                # Check exclusions using matches_any_pattern for ** support
+                if not matches_any_pattern(relative, exclude_patterns):
                     all_files.add(relative)
 
     return all_files

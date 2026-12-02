@@ -70,8 +70,8 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * Serves the root agent over A2A: the agent card, and the JSON-RPC endpoint it points to.
  *
- * <p>The A2A Java SDK wires its server with CDI, so this wires it by hand for Spring. ADK's
- * Quarkus sample wires the same pieces with CDI: compare against it after an ADK or SDK bump.
+ * <p>The A2A Java SDK wires its server with CDI, so this wires it by hand for Spring. ADK's Quarkus
+ * sample wires the same pieces with CDI: compare against it after an ADK or SDK bump.
  * https://github.com/google/adk-java/tree/main/examples/a2a_server
  */
 @RestController
@@ -81,10 +81,11 @@ public class A2AController implements DisposableBean {
 
   // The skill tag ADK Python and Go give each workflow agent; other non-LLM agents are custom.
   // The workflow classes can't be subclassed, so an exact class lookup is enough.
-  private static final Map<Class<? extends BaseAgent>, String> WORKFLOW_TYPES = Map.of(
-      SequentialAgent.class, "sequential_workflow",
-      ParallelAgent.class, "parallel_workflow",
-      LoopAgent.class, "loop_workflow");
+  private static final Map<Class<? extends BaseAgent>, String> WORKFLOW_TYPES =
+      Map.of(
+          SequentialAgent.class, "sequential_workflow",
+          ParallelAgent.class, "parallel_workflow",
+          LoopAgent.class, "loop_workflow");
 
   private final ExecutorService executor = Executors.newCachedThreadPool();
   private final AgentCard agentCard;
@@ -98,21 +99,24 @@ public class A2AController implements DisposableBean {
       @Value("${a2a.blocking.agent.timeout.seconds:30}") int agentTimeoutSeconds,
       @Value("${a2a.blocking.consumption.timeout.seconds:5}") int consumptionTimeoutSeconds) {
     agentCard = agentCard(appUrl);
-    AgentExecutor agentExecutor = new AgentExecutor.Builder()
-        .agent(Agent.ROOT_AGENT)
-        .appName(Agent.APP_NAME)
-        .sessionService(sessionService)
-        .artifactService(artifactService)
-        .memoryService(memoryService)
-        .agentExecutorConfig(AgentExecutorConfig.builder()
-            .beforeExecuteCallback(
-                ctx -> createSessionIfMissing(sessionService, ctx).toSingleDefault(false))
-            .build())
-        .build();
+    AgentExecutor agentExecutor =
+        new AgentExecutor.Builder()
+            .agent(Agent.ROOT_AGENT)
+            .appName(Agent.APP_NAME)
+            .sessionService(sessionService)
+            .artifactService(artifactService)
+            .memoryService(memoryService)
+            .agentExecutorConfig(
+                AgentExecutorConfig.builder()
+                    .beforeExecuteCallback(
+                        ctx -> createSessionIfMissing(sessionService, ctx).toSingleDefault(false))
+                    .build())
+            .build();
     InMemoryTaskStore taskStore = new InMemoryTaskStore();
     // No push notification store or sender: the card doesn't offer push notifications.
-    DefaultRequestHandler requestHandler = new DefaultRequestHandler(
-        agentExecutor, taskStore, new InMemoryQueueManager(taskStore), null, null, executor);
+    DefaultRequestHandler requestHandler =
+        new DefaultRequestHandler(
+            agentExecutor, taskStore, new InMemoryQueueManager(taskStore), null, null, executor);
     setTimeout(requestHandler, "agentCompletionTimeoutSeconds", agentTimeoutSeconds);
     setTimeout(requestHandler, "consumptionCompletionTimeoutSeconds", consumptionTimeoutSeconds);
     // The SDK checks the card against the transports its CDI servers register. This controller
@@ -196,8 +200,12 @@ public class A2AController implements DisposableBean {
       for (AgentSkill skill : primarySkills(sub)) {
         List<String> tags = new ArrayList<>(List.of("sub_agent:" + sub.name()));
         tags.addAll(skill.tags());
-        skills.add(skill(sub.name() + "_" + skill.id(), sub.name() + ": " + skill.name(),
-            skill.description(), tags));
+        skills.add(
+            skill(
+                sub.name() + "_" + skill.id(),
+                sub.name() + ": " + skill.name(),
+                skill.description(),
+                tags));
       }
     }
     return skills;
@@ -211,8 +219,12 @@ public class A2AController implements DisposableBean {
     List<AgentSkill> skills = new ArrayList<>();
     skills.add(skill(agent.name(), "model", describe(agent), List.of("llm")));
     for (BaseTool tool : agent.tools().blockingGet()) {
-      skills.add(skill(agent.name() + "-" + tool.name(), tool.name(),
-          textOr(tool.description(), "Tool: " + tool.name()), List.of("llm", "tools")));
+      skills.add(
+          skill(
+              agent.name() + "-" + tool.name(),
+              tool.name(),
+              textOr(tool.description(), "Tool: " + tool.name()),
+              List.of("llm", "tools")));
     }
     return skills;
   }
@@ -223,11 +235,16 @@ public class A2AController implements DisposableBean {
     List<AgentSkill> skills = new ArrayList<>();
     skills.add(skill(agent.name(), name, describe(agent), List.of(type)));
     if (!agent.subAgents().isEmpty()) {
-      String orchestrates = agent.subAgents().stream()
-          .map(sub -> sub.name() + ": " + describe(sub))
-          .collect(Collectors.joining("; "));
-      skills.add(skill(agent.name() + "-sub-agents", "sub-agents", "Orchestrates: " + orchestrates,
-          List.of(type, "orchestration")));
+      String orchestrates =
+          agent.subAgents().stream()
+              .map(sub -> sub.name() + ": " + describe(sub))
+              .collect(Collectors.joining("; "));
+      skills.add(
+          skill(
+              agent.name() + "-sub-agents",
+              "sub-agents",
+              "Orchestrates: " + orchestrates,
+              List.of(type, "orchestration")));
     }
     return skills;
   }
@@ -252,9 +269,12 @@ public class A2AController implements DisposableBean {
     String userId = "A2A_USER_" + ctx.getContextId(); // AgentExecutor's user id for a context.
     return sessionService
         .getSession(Agent.APP_NAME, userId, ctx.getContextId(), Optional.empty())
-        .switchIfEmpty(Maybe.defer(() -> sessionService
-            .createSession(Agent.APP_NAME, userId, Map.of(), ctx.getContextId())
-            .toMaybe()))
+        .switchIfEmpty(
+            Maybe.defer(
+                () ->
+                    sessionService
+                        .createSession(Agent.APP_NAME, userId, Map.of(), ctx.getContextId())
+                        .toMaybe()))
         .ignoreElement();
   }
 

@@ -103,7 +103,7 @@ name = "my-agent"
 version = "0.1.0"
 requires-python = ">=3.11,<3.14"
 dependencies = [
-    "google-adk[gcp,otel-gcp,bigquery-analytics]>=2.12.0,<3.0.0",
+    "google-adk[gcp,otel-gcp,bigquery-analytics]>=2.14.1,<3.0.0",
     # ... other dependencies
 ]
 ```

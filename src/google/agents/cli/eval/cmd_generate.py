@@ -37,9 +37,9 @@ from google.agents.cli._modes import MODE_ADK, MODE_ADK_LIVE
 from google.agents.cli._output import Console
 from google.agents.cli._project import (
     ProjectConfig,
-    find_project_root,
     read_project_config,
     require_agent_directory,
+    require_project_root,
 )
 from google.agents.cli._remote import build_remote_headers, resolve_agent_endpoints
 from google.agents.cli.eval import _live, _paths
@@ -186,15 +186,27 @@ def run_case(
         return case, str(exc)
 
     try:
-        session_id = create_session(
+        session = create_session(
             base_url,
             app_name,
             user_id,
             headers=headers,
             prior_events=[to_adk_event_payload(e) for e in prior_events] or None,
         )
+        session_id = session["id"]
     except Exception as exc:
         return case, f"Session create failed: {type(exc).__name__}: {exc}"
+    # Some servers answer 200 and drop the seeded events. Only an empty list
+    # counts as dropped: a response without one can't be checked, and a
+    # content-less state delta may be applied without being listed.
+    n_seeded_messages = sum(1 for e in prior_events if e.content)
+    if n_seeded_messages and session.get("events") == []:
+        return case, (
+            f"The server stored none of the {n_seeded_messages} seeded messages, "
+            "so the agent would answer without the earlier turns. Some ADK "
+            "servers ignore seeded events. Use single-turn cases (a `prompt`, "
+            "no earlier `agent_data.turns`) with this agent."
+        )
 
     raw_events: list[dict] = []
     try:
@@ -371,7 +383,7 @@ def _run_cases(
             "Live eval ignores pre-authored agent replies: the agent generates "
             "every turn over the live session, and they are not seeded as "
             "history. Author user-only turns for live datasets "
-            "(see /google-agents-cli-eval)."
+            "(see references/adk-eval.md in /google-agents-cli-adk-code)."
         )
 
     successes, failures = _dispatch_cases(
@@ -535,7 +547,7 @@ def cmd_generate(
 
     For Live (bidi) agents, pass `--mode adk_live` to run each case over ADK's
     `/run_live` WebSocket. Author user-only turns: the agent generates every
-    reply. See `/google-agents-cli-eval` for details.
+    reply. See `references/adk-eval.md` in `/google-agents-cli-adk-code` for details.
 
     \b
     Example:
@@ -546,12 +558,7 @@ def cmd_generate(
     """
     console = Console()
     live = mode == MODE_ADK_LIVE
-    project_root = find_project_root()
-    if not project_root:
-        raise click.ClickException(
-            "Could not find project root: no pyproject.toml found in the "
-            "current directory or any parent."
-        )
+    project_root = require_project_root()
     cfg = read_project_config(str(project_root))
     require_agent_directory(cfg)
 

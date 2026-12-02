@@ -1480,7 +1480,9 @@ def process_template(
 
             if deployment_target and deployment_target not in available_targets:
                 raise ValueError(
-                    f"Invalid deployment target '{deployment_target}'. Available targets: {available_targets}"
+                    f"Invalid deployment target '{deployment_target}' for template "
+                    f"'{base_template_name}'. Available targets: "
+                    f"{', '.join(available_targets)}"
                 )
 
             # Process frontend files (after config is properly loaded with CLI overrides)
@@ -2092,7 +2094,13 @@ def _record_template_extension(
 
     manifest = project_dir / EXTENSIONS_FILE
     entry = ExtensionEntry(
-        name=spec.name, source=source, ref=ref, version=None, sha=sha, scope="project"
+        name=spec.name,
+        source=source,
+        ref=ref,
+        version=None,
+        version_range=None,
+        sha=sha,
+        scope="project",
     )
     try:
         upsert_extension_entry(manifest, entry)

@@ -23,7 +23,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -38,12 +37,13 @@ import org.junit.jupiter.api.Test;
  * Load tests for the A2A server using concurrent users.
  *
  * <p>Configuration via system properties or environment variables:
+ *
  * <ul>
- *   <li>staging.url or _STAGING_URL: Target server URL (required)</li>
- *   <li>load.duration: Test duration in seconds (default: 30)</li>
- *   <li>load.users: Number of concurrent users (default: 10)</li>
- *   <li>load.ramp: Ramp-up rate in users per second (default: 2.0)</li>
- *   <li>_ID_TOKEN: Bearer token for authentication (optional)</li>
+ *   <li>staging.url or _STAGING_URL: Target server URL (required)
+ *   <li>load.duration: Test duration in seconds (default: 30)
+ *   <li>load.users: Number of concurrent users (default: 10)
+ *   <li>load.ramp: Ramp-up rate in users per second (default: 2.0)
+ *   <li>_ID_TOKEN: Bearer token for authentication (optional)
  * </ul>
  *
  * <p>Run with: ./gradlew loadTest -Pstaging.url=http://localhost:8080
@@ -90,9 +90,8 @@ class LoadTest {
     ExecutorService executor = Executors.newFixedThreadPool(users);
 
     // Schedule test end
-    Executors.newSingleThreadScheduledExecutor().schedule(
-        doneLatch::countDown, durationSeconds, TimeUnit.SECONDS
-    );
+    Executors.newSingleThreadScheduledExecutor()
+        .schedule(doneLatch::countDown, durationSeconds, TimeUnit.SECONDS);
 
     // Ramp up users
     long rampIntervalMs = (long) (1000.0 / ramp);
@@ -113,16 +112,12 @@ class LoadTest {
     // Fail if too many failures
     double failureRate = (double) failureCount.get() / totalRequests.get();
     if (failureRate > 0.1) {
-      throw new AssertionError(
-          String.format("Failure rate too high: %.2f%%", failureRate * 100)
-      );
+      throw new AssertionError(String.format("Failure rate too high: %.2f%%", failureRate * 100));
     }
   }
 
   private void runUser(String baseUrl, String idToken, CountDownLatch done, int userNum) {
-    HttpClient client = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(10))
-        .build();
+    HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
     while (done.getCount() > 0) {
       try {
@@ -138,10 +133,11 @@ class LoadTest {
     }
   }
 
-  private void sendA2AMessage(HttpClient client, String baseUrl, String idToken)
-      throws Exception {
+  private void sendA2AMessage(HttpClient client, String baseUrl, String idToken) throws Exception {
     String messageId = UUID.randomUUID().toString();
-    String requestBody = String.format("""
+    String requestBody =
+        String.format(
+            """
         {
             "jsonrpc": "2.0",
             "id": "%s",
@@ -155,23 +151,23 @@ class LoadTest {
                 }
             }
         }
-        """, messageId, messageId);
+        """,
+            messageId, messageId);
 
-    HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
-        .uri(URI.create(baseUrl + A2A_ENDPOINT))
-        .header("Content-Type", "application/json")
-        .timeout(Duration.ofSeconds(60))
-        .POST(HttpRequest.BodyPublishers.ofString(requestBody));
+    HttpRequest.Builder requestBuilder =
+        HttpRequest.newBuilder()
+            .uri(URI.create(baseUrl + A2A_ENDPOINT))
+            .header("Content-Type", "application/json")
+            .timeout(Duration.ofSeconds(60))
+            .POST(HttpRequest.BodyPublishers.ofString(requestBody));
 
     if (idToken != null && !idToken.isEmpty()) {
       requestBuilder.header("Authorization", "Bearer " + idToken);
     }
 
     Instant start = Instant.now();
-    HttpResponse<String> response = client.send(
-        requestBuilder.build(),
-        HttpResponse.BodyHandlers.ofString()
-    );
+    HttpResponse<String> response =
+        client.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
     long latencyMs = Duration.between(start, Instant.now()).toMillis();
 
     totalRequests.incrementAndGet();
@@ -229,9 +225,8 @@ class LoadTest {
     }
 
     double rps = totalRequests.get() / (totalDuration.toMillis() / 1000.0);
-    double successRate = totalRequests.get() > 0
-        ? (double) successCount.get() / totalRequests.get() * 100
-        : 0;
+    double successRate =
+        totalRequests.get() > 0 ? (double) successCount.get() / totalRequests.get() * 100 : 0;
 
     System.out.println();
     System.out.println("═══════════════════════════════════════════════════════════════");

@@ -3,6 +3,36 @@
 All notable changes to this project will be documented in this file.
 
 
+## [1.17.0] - 2026-12-02
+
+- **Experimental support for ADK Java (`adk_java`), ADK Kotlin (`adk_kotlin`), and ADK TypeScript (`adk_ts`) templates has been introduced.**
+  - Experimental templates offer early support and may change between releases; work toward full support will continue.
+  - Currently supported: local development, testing, evaluation, A2A, and Cloud Run deployment (with in-memory sessions and CI/CD).
+  - Known limitations: no Agent Runtime or GKE deployment, persistent sessions, Cloud Trace export, BigQuery analytics, Memory Bank, Live mode (`--mode adk_live`), `eval optimize`, `eval dataset synthesize`, or (on Java and TypeScript) multi-turn eval cases. Work on implementing these features is in progress.
+  - https://github.com/google/agents-cli/issues/9
+- **Bundled skills are rewritten to be 54% shorter and framework-neutral.**
+  - Skills now route ADK projects to the ADK skill and extension frameworks (such as LangChain) to their own skill, with updated descriptions for better task routing.
+  - Coding agents interview you in short rounds before picking a stack, ask before applying Terraform, approving prod builds, or deleting resources, and include observability quality loops and eval cost/quality tuning.
+  - Run `agents-cli update` to get the new skills (names are unchanged).
+- **New ADK Python projects on Cloud Run and GKE now trace every request and drop the `fastapi<0.142.0` cap.**
+  - `app/fast_api_app.py` sets `OTEL_TRACES_SAMPLER=always_on` unless already set (set your own value to reduce trace volume), and templates now require `google-adk>=2.14.1` with FastAPI request spans included in traces.
+  - Existing projects are unchanged; add `os.environ.setdefault("OTEL_TRACES_SAMPLER", "always_on")` before `get_fast_api_app(...)` or run `agents-cli scaffold upgrade`.
+  - Action needed: `agents-cli scaffold upgrade` fails with a `uv add` error on 1.14.0 to 1.16.0 Cloud Run and GKE projects. Remove `"fastapi<0.142.0"` from `pyproject.toml` and rerun the upgrade.
+- Generated Dockerfiles now run as a non-root user.
+- `adk_python` projects with `--agent-gateway` now route `aiohttp` traffic through the egress proxy (keeping metadata server and localhost direct).
+  - https://github.com/google/agents-cli/issues/102
+- Fix `agents-cli lint` failing under `ty 0.0.114+` on newly created ADK Python projects.
+- `agents-cli create --agent <repo>@<40-char-sha>` and `/tree/<sha>/...` URLs now check out exact commits after verifying they are reachable from a branch or tag.
+- `agents-cli scaffold create` (missing project name) and invalid deployment target errors now name the template and list valid built-in templates or targets cleanly.
+- `agents-cli extension add` and `extension update --to` now support version specs and ranges
+- `agents-cli eval submit` adds `--experiment` and `--display-name`, and tags runs with the agent from your last Agent Runtime deploy.
+  - https://github.com/google/agents-cli/issues/54
+- Fix `agents-cli eval run` and `eval grade` failing with 404 on built-in metrics such as `final_response_quality`.
+  - https://github.com/google/agents-cli/issues/103
+- `agents-cli eval generate` and `eval run` now fail multi-turn cases when the server drops earlier turns (affects ADK Java and TypeScript servers).
+- `agents-cli eval` commands now report a missing `agents-cli-manifest.yaml` (instead of `pyproject.toml`) outside a project, and `eval dataset synthesize` fails fast on non-Python projects.
+- `agents-cli run` now reports lost local server connections in one line (no traceback) and points to the server log on connection loss and HTTP errors.
+
 ## [1.16.0] - 2026-11-24
 
 - **First-party extensions and templates under `google/agents-cli/extensions/` now resolve from `google/agents-cli-extensions`.**

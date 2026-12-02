@@ -38,7 +38,7 @@ Patterns are framework-neutral. The examples assume the default `adk_python` tem
 
 !!! note "Not yet supported"
 
-    - **Languages other than Python and Go**: The built-in templates are `adk_python` (Python, the default) and `adk_go` (Go). Java and TypeScript have no built-in template. Other frameworks and languages can ship as templates; see [Authoring](extensions/authoring.md).
+    - **Other languages and frameworks**: `adk_python` (Python, the default) and `adk_go` (Go) are the full built-in templates. The experimental templates for Java (`adk_java`), Kotlin (`adk_kotlin`), and TypeScript (`adk_ts`) do not yet support Agent Runtime, GKE, or persistent sessions (Cloud Run with in-memory sessions only). Other frameworks and languages can ship as templates; see [Authoring](extensions/authoring.md).
     - **Multi-cloud deployments**: Agents CLI focuses on Google Cloud, so working with other clouds may require custom infrastructure and skills.
 
 ---
@@ -179,7 +179,7 @@ Run specialist agents in parallel during an outage: one bisects recent changes, 
 Build an A2A multi-agent system for incident response. Specialists for bisection, error correlation, past-incident lookup, and customer comms, coordinated in parallel.
 ```
 
-The `adk_python` and `adk_go` templates expose the A2A protocol out of the box. Each specialist runs as a service, and the coordinator orchestrates execution.
+All built-in ADK templates (`adk_python`, `adk_go`, and the experimental `adk_java`, `adk_kotlin`, and `adk_ts` templates) expose the A2A protocol out of the box. Each specialist runs as a service, and the coordinator orchestrates execution.
 
 ### Distributed code migration
 

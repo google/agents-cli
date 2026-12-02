@@ -17,10 +17,12 @@
 package {{cookiecutter.java_package}}
 
 import com.google.adk.kt.apps.App
-import com.google.adk.kt.webserver.AdkApiServer
 import com.google.adk.kt.webserver.AdkServerConfig
+import com.google.adk.kt.webserver.adkApiModule
 import com.google.adk.kt.webserver.dev.adkDevModule
-import io.ktor.server.application.Application
+import io.ktor.server.engine.connector
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.netty.Netty
 
 /**
  * The {app_name} in /apps/{app_name}/... and /list-apps. It must match
@@ -37,17 +39,20 @@ fun main(args: Array<String>) {
     // The URL the agent card advertises; deployments set APP_URL to the public URL.
     val appUrl = System.getenv("APP_URL") ?: "http://localhost:${config.port}"
     val a2a = A2aServer(APP_NAME, Agent.rootAgent, config.sessionService, appUrl)
-    Server(config, dev = "--dev" in args, a2a).start(wait = true)
-}
-
-/** The ADK API server, or with [dev] the development server, plus the A2A routes. */
-private class Server(
-    config: AdkServerConfig,
-    private val dev: Boolean,
-    private val a2a: A2aServer,
-) : AdkApiServer(config) {
-    override fun configure(application: Application) {
-        if (dev) application.adkDevModule(config) else super.configure(application)
-        a2a.install(application)
-    }
+    val dev = "--dev" in args
+    // Started here rather than with AdkApiServer, whose Netty engine keeps Ktor's 10 s response
+    // write timeout: it closes a /run_sse stream whose first event takes longer than that.
+    embeddedServer(
+        Netty,
+        configure = {
+            connector {
+                host = config.host
+                port = config.port
+            }
+            responseWriteTimeoutSeconds = 600
+        },
+    ) {
+        if (dev) adkDevModule(config) else adkApiModule(config)
+        a2a.install(this)
+    }.start(wait = true)
 }

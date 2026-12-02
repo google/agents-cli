@@ -16,8 +16,6 @@ import logging
 import os
 import pathlib
 import re
-import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,10 +26,12 @@ from typing import Any, NamedTuple, TypedDict
 
 import click
 
-from google.agents.cli._git import is_option_like
+from google.agents.cli._fs import delete_folder
+from google.agents.cli._git import is_commit_sha, is_option_like, run_git
 from google.agents.cli._output import Console
 from google.agents.cli._project import DEFAULT_BASE_TEMPLATE
 
+from ._remote_git import clone_branch_or_tag, clone_pinned_sha
 from .fs import walk_source_tree
 from .language import get_language_config
 
@@ -102,12 +102,14 @@ class FetchedTemplate(NamedTuple):
         temp_dir: Top-level temporary directory that should be cleaned up.
         repo_root: Root of the cloned repository.
         spec: The spec that was fetched.
+        commit_sha: Verified 40-char commit SHA checked out in ``repo_root``.
     """
 
     template_dir: pathlib.Path
     temp_dir: pathlib.Path
     repo_root: pathlib.Path
     spec: RemoteTemplateSpec
+    commit_sha: str = ""
 
 
 class _ProjectFallbacks(TypedDict, total=False):
@@ -239,33 +241,26 @@ def check_and_execute_with_version_lock(
     return False
 
 
+def resolve_remote_spec(spec: RemoteTemplateSpec) -> RemoteTemplateSpec:
+    """Resolve ``tree_path`` or nested repo URLs against the remote repository."""
+    if spec.tree_path:
+        git_ref, template_path = _split_tree_path(spec.repo_url, spec.tree_path)
+        return replace(spec, git_ref=git_ref, template_path=template_path, tree_path=None)
+    if spec.template_path and not _is_github_url(spec.repo_url):
+        repo_url, template_path = _resolve_repo_url(spec.repo_url, spec.template_path)
+        return replace(spec, repo_url=repo_url, template_path=template_path)
+    return spec
+
+
 def fetch_remote_template(
     spec: RemoteTemplateSpec,
     original_agent_spec: str | None = None,
     locked: bool = False,
     project_name: str | None = None,
+    pinned_sha: str | None = None,
 ) -> FetchedTemplate:
-    """Fetch remote template and return path to template directory.
-
-    Uses Git to clone the remote repository. If the template contains a uv.lock
-    with agents-cli version constraint, will execute nested uvx command.
-
-    Args:
-        spec: Remote template specification
-        original_agent_spec: Original agent spec string (used to prevent recursion)
-        locked: Whether this is already a locked execution (prevents recursion)
-        project_name: Project name (may have been entered interactively)
-
-    Returns:
-        A ``FetchedTemplate`` with the fetched template directory, the top-level
-        temporary directory to clean up, and the cloned repository root.
-    """
-    if spec.tree_path:
-        git_ref, template_path = _split_tree_path(spec.repo_url, spec.tree_path)
-        spec = replace(spec, git_ref=git_ref, template_path=template_path)
-    elif spec.template_path and not _is_github_url(spec.repo_url):
-        repo_url, template_path = _resolve_repo_url(spec.repo_url, spec.template_path)
-        spec = replace(spec, repo_url=repo_url, template_path=template_path)
+    """Clone ``spec`` and verify ``pinned_sha`` or a SHA ``git_ref`` against branches and tags."""
+    spec = resolve_remote_spec(spec)
     if is_option_like(spec.git_ref):
         raise RuntimeError(
             f"Invalid git ref {spec.git_ref!r}: pass a branch, tag, or commit, "
@@ -275,76 +270,24 @@ def fetch_remote_template(
     temp_path = pathlib.Path(temp_dir)
     repo_path = temp_path / "repo"
 
-    # Attempt Git Clone
+    target_sha = (
+        pinned_sha
+        if pinned_sha is not None
+        else (spec.git_ref if is_commit_sha(spec.git_ref) else None)
+    )
     try:
-        clone_url = spec.repo_url
-
-        # Build clone command with --single-branch (optimized for branches)
-        clone_cmd = [
-            "git",
-            "clone",
-            "--depth",
-            "1",
-            "--single-branch",
-            "--branch",
-            spec.git_ref,
-            "--",
-            clone_url,
-            str(repo_path),
-        ]
-
-        from google.agents.cli._runner import run_resolved
-
-        logging.debug(
-            "Attempting to clone remote template with Git: %s", shlex.join(clone_cmd)
-        )
-        # GIT_TERMINAL_PROMPT=0 prevents git from prompting for credentials
-        result = run_resolved(
-            clone_cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        )
-
-        # If clone with --single-branch fails, retry without it (for tags)
-        if result.returncode != 0:
-            # Check if the error is related to branch not found (indicates it's likely a tag)
-            if "Remote branch" in result.stderr or "not found" in result.stderr:
-                logging.debug(
-                    "Clone with --single-branch failed, retrying without it (git_ref '%s' is likely a tag)",
-                    spec.git_ref,
-                )
-                clone_cmd_without_single_branch = [
-                    "git",
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--branch",
-                    spec.git_ref,
-                    "--",
-                    clone_url,
-                    str(repo_path),
-                ]
-                run_resolved(
-                    clone_cmd_without_single_branch,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    encoding="utf-8",
-                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-                )
-                logging.debug("Git clone successful (without --single-branch).")
-            else:
-                # Different error, raise it
-                raise subprocess.CalledProcessError(
-                    result.returncode, clone_cmd, result.stdout, result.stderr
-                )
+        if target_sha is not None:
+            commit_sha = clone_pinned_sha(
+                spec.repo_url, spec.git_ref, target_sha, repo_path
+            )
         else:
-            logging.debug("Git clone successful.")
+            commit_sha = clone_branch_or_tag(spec.repo_url, spec.git_ref, repo_path)
     except subprocess.CalledProcessError as e:
-        shutil.rmtree(temp_path, ignore_errors=True)
+        delete_folder(temp_path)
         raise RuntimeError(f"Git clone failed: {e.stderr.strip()}") from e
+    except BaseException:
+        delete_folder(temp_path)
+        raise
 
     # Process the successfully fetched template
     try:
@@ -364,7 +307,7 @@ def fetch_remote_template(
         ):
             # If we executed with locked version, the nested process will handle everything
             # Clean up and exit successfully
-            shutil.rmtree(temp_path, ignore_errors=True)
+            delete_folder(temp_path)
             # Exit with success since the nested command will handle the rest
             sys.exit(0)
 
@@ -373,10 +316,11 @@ def fetch_remote_template(
             temp_dir=temp_path,
             repo_root=repo_path,
             spec=spec,
+            commit_sha=commit_sha,
         )
     except Exception as e:
         # Clean up on error
-        shutil.rmtree(temp_path, ignore_errors=True)
+        delete_folder(temp_path)
         raise RuntimeError(
             f"An unexpected error occurred after fetching remote template: {e}"
         ) from e
@@ -905,17 +849,9 @@ def _is_adk_repo_url(repo_url: str) -> bool:
 def _split_tree_path(repo_url: str, tree_path: str) -> tuple[str, str]:
     """Split on the remote's longest branch or tag prefix, else on the first segment."""
     first, _, rest = tree_path.partition("/")
-    if not rest:
-        return first, ""
-    from google.agents.cli._runner import run_resolved
-
-    result = run_resolved(
-        ["git", "ls-remote", "--heads", "--tags", repo_url],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-    )
+    if not rest or is_commit_sha(first):
+        return first, rest
+    result = run_git("ls-remote", "--heads", "--tags", repo_url)
     if result.returncode != 0:
         logging.debug("git ls-remote %s failed: %s", repo_url, result.stderr.strip())
         return first, rest
@@ -943,17 +879,17 @@ def _resolve_repo_url(repo_url: str, template_path: str) -> tuple[str, str]:
     Shortest first: GitLab namespaces are users and groups, never projects
     (https://docs.gitlab.com/user/namespace/#types-of-namespaces).
     """
-    from google.agents.cli._runner import run_resolved
-
     segments = template_path.split("/")
     for i in range(len(segments) + 1):
         candidate = "/".join([repo_url, *segments[:i]])
-        result = run_resolved(
-            ["git", "ls-remote", "--", candidate, "HEAD"],
-            capture_output=True,
+        result = run_git(
+            "ls-remote",
+            "--",
+            candidate,
+            "HEAD",
             # Group prefixes fail on purpose; don't let Git Credential Manager
             # prompt for each one.
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "false"},
+            env={"GCM_INTERACTIVE": "false"},
         )
         if result.returncode == 0:
             return candidate, "/".join(segments[i:])

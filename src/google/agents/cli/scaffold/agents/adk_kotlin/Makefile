@@ -53,10 +53,14 @@ local-backend:
 
 # Deploy the agent remotely
 {%- if cookiecutter.deployment_target == 'cloud_run' %}
+# Deploys to GOOGLE_CLOUD_PROJECT (from .env or the environment), else the active
+# gcloud project, looked up only when deploy runs. It is passed explicitly, so
+# agents-cli deploy asks no confirmation.
+deploy: DEPLOY_PROJECT = $(or $(filter-out your-gcp-project-id your-project-id,$(GOOGLE_CLOUD_PROJECT)),$(shell gcloud config get-value project 2>/dev/null))
 # Usage: make deploy [PORT=8080]
 #   PORT=8080 - Specify container port
 deploy:
-	agents-cli deploy $(if $(PORT),--port $(PORT))
+	agents-cli deploy $(foreach p,$(DEPLOY_PROJECT),--project $(p)) $(if $(PORT),--port $(PORT))
 {%- endif %}
 {%- if cookiecutter.deployment_target != 'none' %}
 
@@ -74,9 +78,20 @@ setup-dev-env:
 # Testing & Build
 # ==============================================================================
 
-# Run tests
+# Run unit and e2e tests
 test:
 	./gradlew -q test
+
+# Run load tests
+# Usage: make load-test [URL=http://127.0.0.1:8080] [DURATION=30] [USERS=10] [RAMP=2]
+# Local:  make load-test
+# Remote: make load-test URL=https://your-service.run.app
+load-test:
+	./gradlew loadTest \
+		-Pstaging.url=$(or $(URL),http://127.0.0.1:8080) \
+		-Pload.duration=$(or $(DURATION),30) \
+		-Pload.users=$(or $(USERS),10) \
+		-Pload.ramp=$(or $(RAMP),2)
 
 # Run code quality checks (without -q, which hides ktlint's findings)
 lint:

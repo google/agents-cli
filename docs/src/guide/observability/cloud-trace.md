@@ -99,6 +99,37 @@ These steps work on Cloud Run and GKE. On Agent Runtime, Terraform ignores chang
 
 ---
 
+## How do I change which requests are traced?
+
+New ADK Python projects for Cloud Run and GKE record a trace for every request. Projects created with Agents CLI versions after 1.16.0 set the sampler in `app/fast_api_app.py`, unless the `OTEL_TRACES_SAMPLER` variable already has a value:
+
+```python
+os.environ.setdefault("OTEL_TRACES_SAMPLER", "always_on")
+```
+
+Without that line, an ADK Python agent on Cloud Run follows the sampling flag that Cloud Run adds to each request. Cloud Run marks [about one request every 10 seconds for each instance](https://cloud.google.com/run/docs/trace) as sampled, and the agent records no spans for the other requests. On GKE, the agent follows the flag that a load balancer, service mesh or caller sends.
+
+A project created earlier doesn't have the line. To record every request there, add the line above the `get_fast_api_app(...)` call. The `agents-cli scaffold upgrade` command adds it when you haven't edited the file. A Cloud Run or GKE project created with Agents CLI 1.14.0 to 1.16.0 lists `fastapi` twice in `pyproject.toml`. Delete the `"fastapi<0.142.0"` line there before you upgrade, or the upgrade stops when it updates the dependencies.
+
+New projects also use FastAPI 0.142 or later, which records its own spans on Cloud Run and GKE. Each HTTP request gets a span named after the method and route, for example `POST /run`, and the agent's spans sit under its `fastapi.endpoint` span. Requests that don't run the agent, for example `GET /list-apps`, get a trace too.
+
+Trace volume grows with traffic. To record fewer traces, set `OTEL_TRACES_SAMPLER` yourself, and the app keeps your value. For example, the `traceidratio` sampler with `OTEL_TRACES_SAMPLER_ARG=0.1` records one request in ten, and `parentbased_always_on` follows the incoming flag again. The [OpenTelemetry SDK configuration](https://opentelemetry.io/docs/languages/sdk-configuration/general/#otel_traces_sampler) lists every sampler.
+
+Set the variables the same way as your other deployment variables:
+
+- **`agents-cli deploy` from your machine**: Add both variables to the project `.env` file, which every deploy applies, or pass them on the command line:
+
+    ```bash
+    agents-cli deploy --update-env-vars "OTEL_TRACES_SAMPLER=traceidratio,OTEL_TRACES_SAMPLER_ARG=0.1"
+    ```
+
+- **CI/CD pipelines**: Add both variables to the `--update-env-vars` line of the deploy step in `.cloudbuild/` or `.github/workflows/`.
+- **Terraform**: Add an `env` block for each variable to `deployment/terraform/single-project/service.tf` (or `deployment/terraform/cicd/service.tf` for staging and production). Terraform manages the service's variables on Cloud Run and GKE, so `terraform apply` removes a variable that only a deploy set.
+
+Agent Runtime projects don't set a sampler. On Agent Runtime, ADK Python 2.14.1 and later ignores the `traceparent` header of the request and records no FastAPI spans. ADK follows the sampling flag in the `Google-Agent-Engine-Traceparent` header when a request has one. To record every request there too, set `OTEL_TRACES_SAMPLER=always_on` with `--update-env-vars`.
+
+---
+
 ## Configuration reference
 
 | Variable | Values | Purpose |
@@ -110,4 +141,5 @@ These steps work on Cloud Run and GKE. On Agent Runtime, Terraform ignores chang
 | `OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT` | `jsonl` | Upload format |
 | `OTEL_SEMCONV_STABILITY_OPT_IN` | `gen_ai_latest_experimental` | Required for the GenAI completion/upload semconv |
 | `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS` | `false`, `true` | ADK Python only. Keeps prompt/response content out of trace spans when `false`. ADK defaults to `true`; Terraform and `agents-cli deploy` set `false`. |
+| `OTEL_TRACES_SAMPLER` | `always_on`, `parentbased_always_on`, `traceidratio` and the other OpenTelemetry samplers | Which requests get a trace. New ADK Python projects for Cloud Run and GKE default to `always_on` in `app/fast_api_app.py`. See [How do I change which requests are traced?](#how-do-i-change-which-requests-are-traced) |
 

@@ -1,18 +1,19 @@
-# ADK Workflow API Cheatsheet
+# ADK Python graph Workflow API
 
-> Requires `google-adk >= 2.0.0`. This page documents the Python graph API; ADK Go has its own — see `references/adk-go-workflows.md`.
-> Requires **Python >= 3.11**. A `Workflow` can also run as a Live (voice) agent with no structural change — give the stage agents a Live model; see `references/adk-python-live.md`.
+Requires `google-adk >= 2.0.0` and Python >= 3.11. Use a `Workflow` for chains, fan-out, loops, routing, per-node retries and HITL pauses; it replaces the deprecated `SequentialAgent`, `ParallelAgent` and `LoopAgent`. A `Workflow` also runs as a Live agent when its stages use a Live model (`adk-python-live.md`). Docs: https://adk.dev/workflows/index.md, https://adk.dev/graphs/routes/index.md, https://adk.dev/graphs/human-input/index.md.
 
-**Official docs:** [Workflows overview](https://adk.dev/workflows/index.md) ·
-[Graph routes](https://adk.dev/graphs/routes/index.md) ·
-[Collaboration](https://adk.dev/workflows/collaboration/index.md) ·
-[Data handling](https://adk.dev/graphs/data-handling/index.md) ·
-[Dynamic workflows](https://adk.dev/graphs/dynamic/index.md) ·
-[Human-in-the-loop](https://adk.dev/graphs/human-input/index.md)
+## Contents
 
-## 1. Core Concepts
+1. Workflow and nodes
+2. Function nodes
+3. Edges and routing
+4. LLM agent nodes
+5. Parallelism
+6. Human in the loop
+7. Context, state, dynamic nodes
+8. Retries and validation
 
-A `Workflow` is a graph-based agent: nodes do work, edges define flow, `START` is the entry point.
+## 1. Workflow and nodes
 
 ```python
 from google.adk.workflow import Workflow
@@ -23,164 +24,80 @@ def greet(node_input: str) -> str:
 root_agent = Workflow(
     name="greeter",
     edges=[('START', greet)],
+    # Optional: input_schema, output_schema, state_schema (Pydantic models),
+    # rerun_on_resume=True, max_concurrency=None, retry_config=None,
+    # timeout=None (seconds), wait_for_output=False
 )
 ```
 
-Three building blocks: **Nodes** (functions, LLM agents, tools), **Edges** (connections with optional route conditions), **START** (built-in entry receiving user input).
+Put functions, agents, tools, `BaseNode` subclasses and other `Workflow`s straight into edges; ADK wraps them. Only an `LlmAgent` node defaults to `rerun_on_resume=True`.
 
-### Workflow Constructor
+## 2. Function nodes
 
-```python
-root_agent = Workflow(
-    name="my_workflow",
-    edges=[...],                # Edge definitions (or use graph= instead)
-    description="",             # Agent description
-    input_schema=None,          # Pydantic model for input validation
-    output_schema=None,         # Pydantic model for the workflow's output
-    state_schema=None,          # Pydantic model for state validation
-    rerun_on_resume=True,       # Rerun workflow on resume (default: True)
-    max_concurrency=None,       # Limit parallel node execution (None = no limit)
-    retry_config=None,          # Default RetryConfig applied to nodes
-    timeout=None,               # Whole-workflow timeout in seconds
-    wait_for_output=False,      # Wait for dynamically scheduled child output
-)
-```
-
----
-
-## 2. Node Types
-
-Any "NodeLike" is accepted in edges and auto-wrapped:
-
-| Python Object | Wrapped As | Default `rerun_on_resume` |
-|--------------|-----------|------------------------|
-| Function/callable | `FunctionNode` | `False` |
-| `LlmAgent` | Internal `_LlmAgentWrapper` | `True` |
-| Other `BaseAgent` | Internal `AgentNode` | `False` |
-| `BaseTool` | Internal `_ToolNode` | `False` |
-| `BaseNode` subclass | Used as-is | Per subclass |
-
-> **Auto-wrapping is the recommended approach.** Place functions, agents, and tools directly in edges — the framework wraps them automatically. You do not need to import or use internal wrapper classes directly.
-
----
-
-## 3. Function Nodes
-
-Most common node type. Parameter resolution:
-
-| Parameter | Source |
-|-----------|--------|
-| `ctx` | Workflow `Context` object |
-| `node_input` | Output from predecessor node |
-| Any other name | `ctx.state[param_name]` |
+Parameters resolve by name: `ctx` is the `Context`, `node_input` is the predecessor's output, any other name reads `ctx.state[name]`. Dict inputs are converted to the Pydantic type in the hint, including `list[Model]` and `dict[str, Model]`.
 
 ```python
+from typing import Any
+
 from google.adk.agents.context import Context
-
-def process(ctx: Context, node_input: Any, user_name: str) -> str:
-  # node_input = predecessor output; user_name = ctx.state['user_name']
-  # START outputs types.Content (not str) unless input_schema is set
-  return f"{user_name}: {node_input}"
-```
-
-### Return Types
-
-- **Value** -> wrapped in `Event(output=value)`, triggers downstream
-- **`None`** -> no event emitted, no downstream trigger
-- **`Event`** -> used directly (for routing or state updates)
-- **Generator** -> yield multiple events; only the last with `output` triggers downstream
-
-```python
 from google.adk.events.event import Event
 
-def classify(node_input: str):
-  if "urgent" in node_input:
+def classify(ctx: Context, node_input: Any, user_name: str):
+  if "urgent" in str(node_input):
     return Event(output=node_input, route="urgent")
   return Event(output=node_input, route="normal", state={"processed": True})
 ```
 
-### Auto Type Conversion
+Return values: a value becomes `Event(output=value)` and triggers successors; `None` emits nothing; an `Event` is used as is; a generator yields events.
 
-FunctionNode auto-converts `dict` inputs to Pydantic models based on type hints. Works for `list[Model]` and `dict[str, Model]` too.
+Rules that bite:
+- Emit at most one output per node run: a second `Event(output=...)` raises `ValueError`.
+- A generator node's `return value` is dropped. Yield the output instead.
+- `{node_input}` in an LLM node's instruction is read as a missing state key and raises `KeyError`. The node input reaches the agent as its user message.
+- An LLM node runs `single_turn` with `include_contents="none"` by default, so it sees only its input. An explicit `mode="chat"` agent can only follow `START`.
 
-### `node_input` Type by Predecessor
-
-| Predecessor | `node_input` Type |
-|-------------|-------------------|
-| Function returning `str`/`dict` | `str`/`dict` |
-| Function returning `Event(output=X)` | type of `X` |
-| `LlmAgent` (no `output_schema`) | `types.Content` |
-| `LlmAgent` (with `output_schema`) | `dict` |
-| `JoinNode` | `dict[str, Any]` (keyed by predecessor names) |
-| `ParallelWorker` | `list` |
-| `START` (no `input_schema`) | `types.Content` |
-| `START` (with `input_schema`) | parsed schema type |
-
-### @node Decorator & Explicit FunctionNode
+`node_input` type by predecessor: `START` gives `types.Content` unless `input_schema` is set; an `LlmAgent` gives `types.Content`, or a `dict` with `output_schema`; a `JoinNode` gives `dict` keyed by predecessor name; a parallel worker gives a `list`.
 
 ```python
 from google.adk.workflow import node, FunctionNode, RetryConfig
-
-@node
-def my_func(node_input: str) -> str:
-  return node_input
 
 @node(name="custom", rerun_on_resume=True)
 async def my_async(node_input: str) -> str:
   return node_input
 
-# Explicit FunctionNode for full control (func is keyword-only)
 fn = FunctionNode(
-    func=my_func,
+    func=my_func,               # keyword-only
     retry_config=RetryConfig(max_attempts=3),
-    timeout=30.0,                          # Seconds before timeout
-    parameter_binding='state',             # 'state' (default) or 'node_input'
-    auth_config=None,                      # Requires rerun_on_resume=True
-    state_schema=None,                     # Pydantic model for state validation
+    timeout=30.0,
+    parameter_binding='state',  # or 'node_input'
 )
 ```
 
----
-
-## 4. Edge Patterns
+## 3. Edges and routing
 
 ```python
-# Sequential chain
-edges = [('START', a), (a, b), (b, c)]
+from google.adk.workflow import JoinNode
 
-# Conditional routing (node returns Event with route=)
+edges = [('START', a), (a, b), (b, c)]                     # chain
+
 edges = [
     ('START', classifier),
-    (classifier, success_handler, "success"),
+    (classifier, success_handler, "success"),               # route value
     (classifier, error_handler, "error"),
-    (classifier, fallback_handler, '__DEFAULT__'),  # Fallback route
+    (classifier, fallback_handler, '__DEFAULT__'),           # no route matched
 ]
 
-# Fan-out (parallel branches)
-edges = [('START', (branch_a, branch_b, branch_c))]
-
-# Fan-in with JoinNode
-from google.adk.workflow import JoinNode
 join = JoinNode(name="merge")
-edges = [((branch_a, branch_b), join), (join, final)]
-# JoinNode output: {"branch_a": output_a, "branch_b": output_b}
+edges = [('START', (branch_a, branch_b)), ((branch_a, branch_b), join), (join, final)]
+# join output: {"branch_a": ..., "branch_b": ...}
 
-# Looping (must have at least one routed edge — unconditional cycles rejected)
-edges = [
-    ('START', process),
-    (process, check),
-    (check, process, "continue"),
-    (check, finish, "exit"),
-]
+edges = [('START', process), (process, check),
+         (check, process, "continue"), (check, finish, "exit")]  # loops need a routed edge
 ```
 
-Route values: `str`, `bool`, `int`. Multi-route fan-out: `return Event(output=x, route=["a", "b"])`. Edge matching multiple routes: `(node, target, ["route_x", "route_y"])`.
+Route values are `str`, `bool` or `int`. `Event(output=x, route=["a", "b"])` fans out to several routes; `(node, target, ["x", "y"])` matches either.
 
----
-
-## 5. LLM Agent Nodes
-
-Use `google.adk.agents.LlmAgent` in workflow edges — auto-wrapped internally, emits `Event(output=...)` for downstream data passing.
+## 4. LLM agent nodes
 
 ```python
 from google.adk.agents import LlmAgent
@@ -194,314 +111,79 @@ writer = LlmAgent(
     name="writer",
     model="gemini-3.8-flash",
     instruction="Write a draft based on the user's request.",
-    output_schema=DraftOutput,  # Always set for structured output
-    output_key="draft",         # Also store in state['draft']
+    output_schema=DraftOutput,
+    output_key="draft",
 )
-
-agent = Workflow(
-    name="pipeline",
-    edges=[('START', writer), (writer, process_draft)],
-)
+agent = Workflow(name="pipeline", edges=[('START', writer), (writer, process_draft)])
 ```
 
-**Always use `output_schema`** (Pydantic model) on LLM agents in workflows. Without it, output is `types.Content` which may cause type errors in downstream function nodes or serialization failures with JoinNode/database sessions.
+Set `output_schema` on every LLM node (a node with tools that keeps calling them instead of answering: `adk-python.md`, section 1). Without it the output is `types.Content`, which breaks typed function nodes and fails to serialize through a `JoinNode` or a database session. Type node I/O with Pydantic models rather than raw dicts for the same reason.
 
----
-
-## 6. Parallel Processing
-
-### ParallelWorker — process list items concurrently
+`event.output` is internal; only the message (`event.content`) renders in the web UI. A function node with a user-facing result yields both:
 
 ```python
-from google.adk.workflow import node
+def final_output(node_input: str):
+  yield Event(message=node_input)
+  yield Event(output=node_input)
+```
 
+## 5. Parallelism
+
+```python
 @node(parallel_worker=True)
 def process_item(node_input: int) -> int:
-  return node_input * 2
-
-# Input: [1, 2, 3] -> Output: [2, 4, 6]
-agent = Workflow(
-    name="parallel",
-    edges=[('START', split_input), (split_input, process_item), (process_item, collect)],
-)
+  return node_input * 2  # [1, 2, 3] -> [2, 4, 6], order kept
 ```
 
-Workers named `{parent_name}@{index}`. Input must be a list. Output is a list in same order.
-
-### Fan-Out / Fan-In — diamond pattern
+A parallel worker takes a list, runs one copy per item (named `{name}@{index}`) and outputs a list. An LLM agent works the same way, one model call per item:
 
 ```python
-from google.adk.workflow import JoinNode
-join = JoinNode(name="merge")
-edges = [
-    ('START', splitter),
-    (splitter, (branch_a, branch_b)),
-    ((branch_a, branch_b), join),
-    (join, combiner),  # combiner receives {"branch_a": ..., "branch_b": ...}
-]
+summarize_each = node(summarizer, parallel_worker=True, max_parallel_workers=4)
 ```
 
----
+`max_parallel_workers` caps how many items run at once (unset means no cap) and needs `parallel_worker=True`. Set `output_schema` on the agent so each item's output stays typed (section 4). For different branches, fan out to a tuple and converge on a `JoinNode` (section 3).
 
-## 7. Human-in-the-Loop (HITL)
+## 6. Human in the loop
 
-HITL is a general ADK feature (app-level `ResumabilityConfig`, the `request_input` tool, `resume_inputs`) — see `adk-python.md` "Human-in-the-Loop". Inside a workflow it works per node: a node yields `RequestInput` and reads replies from `ctx.resume_inputs` (keyed by `interrupt_id`).
+Resumability is enabled on the `App` (`adk-python.md`, section 5). Inside a workflow a node yields `RequestInput` and reads replies from `ctx.resume_inputs`, keyed by `interrupt_id`:
 
 ```python
 from google.adk.events.request_input import RequestInput
 
 async def multi_step(ctx: Context, node_input: str):
-  if not ctx.resume_inputs:
+  if "ask_name" not in ctx.resume_inputs:
     yield RequestInput(interrupt_id="ask_name", message="Name?")
     return
-  if "ask_email" not in ctx.resume_inputs:
-    yield RequestInput(interrupt_id="ask_email", message="Email?")
-    return
-  yield Event(output={"name": ctx.resume_inputs["ask_name"],
-                      "email": ctx.resume_inputs["ask_email"]})
+  yield Event(output={"name": ctx.resume_inputs["ask_name"]})
 ```
 
-**Node resume behavior:** `rerun_on_resume=False` (default FunctionNode) → the user's response becomes the node output; `rerun_on_resume=True` (default LlmAgent) → the node reruns with `ctx.resume_inputs` populated. **In loops:** use a unique `interrupt_id` per iteration (e.g. `f'review_{count}'`) to avoid infinite restarts.
+- `rerun_on_resume=False` (function default): the reply becomes the node's output.
+- `rerun_on_resume=True` (LLM default): the node reruns with `ctx.resume_inputs` filled.
+- In a loop, make the id unique per iteration (`f"review_{count}"`) or the node restarts forever.
+- A tool in the edges with `require_confirmation` (section 4 of `adk-python.md`) pauses with a `RequestInput` (2.11). Resume it with a `ToolConfirmation` reply such as `{"confirmed": true}`.
 
----
+## 7. Context, state, dynamic nodes
 
-## 8. State & Events
+`Context` exposes `state`, `session`, `node_path`, `run_id`, `attempt_count` (1-based), `resume_inputs`, `interrupt_ids`, and settable `output` and `route`.
 
-### Context Properties
+Write state through the event (`Event(output=x, state={"key": x})`), which is persisted and replayable. Assigning `ctx.state[...]` is a side effect that can be lost on replay. `Event.output` must be JSON-serializable; Pydantic outputs are dumped with `model_dump()`, so `ctx.state.get(key)` returns a dict: rebuild with `MyModel(**data)`.
 
-```python
-from google.adk.agents.context import Context
-
-def my_node(ctx: Context, node_input: str) -> str:
-  ctx.state.get("key", "default")   # Read state
-  ctx.session.id                     # Session ID
-  ctx.node_path                      # "Workflow/node_name"
-  ctx.node                           # Current node
-  ctx.run_id                         # Current execution ID
-  ctx.attempt_count                  # 1 on first attempt (1-based)
-  ctx.resume_inputs                  # HITL resume data (dict keyed by interrupt_id)
-  ctx.interrupt_ids                  # Active interrupt IDs
-  ctx.output                         # Node's result value (settable)
-  ctx.route                          # Routing value (settable)
-  return "result"
-```
-
-### Dynamic Node Scheduling
+Schedule nodes at run time. This loop runs the items one after another; for concurrency use a parallel worker (section 5):
 
 ```python
 async def orchestrator(ctx: Context, node_input: list) -> list:
-  results = []
-  for i, item in enumerate(node_input):
-    result = await ctx.run_node(process_item, node_input=item)
-    results.append(result)
-  return results
+  # Sequential: each run_node is awaited before the next starts
+  return [await ctx.run_node(process_item, node_input=item) for item in node_input]
 ```
 
-`ctx.run_node()` requires `rerun_on_resume=True` on the calling node. Use `use_as_output=True` to delegate the node's output to the dynamic child.
+The calling node needs `rerun_on_resume=True`. `use_as_output=True` makes the child's output the node's output.
 
-### Event Fields
+Custom nodes: subclass `Node` and implement `run_node_impl(*, ctx, node_input)` as an async generator, or subclass `BaseNode` and implement `_run_impl`.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `output` | `Any` | Output data for downstream nodes (must be JSON-serializable) |
-| `route` | `str\|bool\|int\|list` | Routing signal for conditional edges (sets `actions.route`) |
-| `state` | `dict` | State delta to apply (sets `actions.state_delta`) |
-| `content` | `types.Content` | Content for web UI display |
-| `message` | `ContentUnion` | Alias for content (auto-converted) |
+## 8. Retries and validation
 
-### State: Prefer Event over ctx.state
+`RetryConfig` takes `max_attempts` (`None` means 5; 1 means no retry), `initial_delay` (1.0), `max_delay` (60.0), `backoff_factor` (2.0), `jitter` (1.0) and `exceptions` (types to retry; `None` retries all). The graph is validated when built: every cycle needs a routed edge, and a node takes at most one `__DEFAULT__` route.
 
-```python
-# Preferred — persisted in event history, replayable
-def save(node_input: str):
-  return Event(output=node_input, state={"key": node_input})
+Imports: `Workflow`, `Edge`, `FunctionNode`, `JoinNode`, `BaseNode`, `START`, `Node`, `node`, `RetryConfig`, `NodeTimeoutError` and `DEFAULT_ROUTE` all come from `google.adk.workflow`.
 
-# Avoid — side effect, may be lost on replay
-def save(ctx: Context, node_input: str) -> str:
-  ctx.state["key"] = node_input
-  return node_input
-```
-
-### Data Serialization Rules
-
-- `Event.output` must be JSON-serializable. BaseModel returns auto-converted via `model_dump()`.
-- `output_key` stores dicts (not BaseModel instances) — `validate_schema()` -> `model_dump()`.
-- `ctx.state.get(key)` returns a dict. Use `MyModel(**data)` to reconstruct typed access.
-
----
-
-## 9. Retry Configuration
-
-```python
-from google.adk.workflow import FunctionNode, RetryConfig
-
-node = FunctionNode(
-    func=flaky_call,           # func is keyword-only
-    retry_config=RetryConfig(
-        max_attempts=5,        # Default: None (treated as 5); 1 = no retry
-        initial_delay=1.0,     # Seconds before first retry
-        max_delay=60.0,        # Max seconds between retries
-        backoff_factor=2.0,    # Delay multiplier per attempt
-        jitter=1.0,            # Randomness factor (0.0 = none)
-        exceptions=None,       # Exception types to retry (None = all)
-    ),
-)
-```
-
-Delay formula: `min(initial_delay * backoff_factor^attempt, max_delay) * (1 + random(0, jitter))`
-
----
-
-## 10. Testing
-
-> **Note:** The testing utilities below (`testing_utils`, `InMemoryRunner`) are internal to the ADK repository. They are not part of the public `google-adk` package. For your own tests, use `App` + `InMemoryRunner` from `google.adk.runners` or write a custom test harness.
-
-```python
-import pytest
-from google.adk.workflow import Workflow
-from google.adk.apps import App
-from google.adk.runners import InMemoryRunner
-from google.genai import types
-
-@pytest.mark.asyncio
-async def test_workflow():
-  def step(node_input: str) -> str:
-    return "done"
-
-  agent = Workflow(name="test", edges=[('START', step)])
-  app = App(name="test_app", root_agent=agent)
-  runner = InMemoryRunner(app=app)
-
-  session = await runner.session_service.create_session(
-      app_name="test_app", user_id="test_user"
-  )
-  async for event in runner.run_async(
-      user_id="test_user",
-      session_id=session.id,
-      new_message=types.Content(role="user", parts=[types.Part.from_text(text="hello")]),
-  ):
-    if event.output is not None:
-      assert event.output == "done"
-```
-
----
-
-## 11. Import Paths
-
-### Workflow Core
-
-| Component | Import |
-|-----------|--------|
-| `Workflow` | `from google.adk.workflow import Workflow` |
-| `Edge` | `from google.adk.workflow import Edge` |
-| `FunctionNode` | `from google.adk.workflow import FunctionNode` |
-| `JoinNode` | `from google.adk.workflow import JoinNode` |
-| `BaseNode`, `START` | `from google.adk.workflow import BaseNode, START` |
-| `Node` (subclassable) | `from google.adk.workflow import Node` |
-| `@node` decorator | `from google.adk.workflow import node` |
-| `RetryConfig` | `from google.adk.workflow import RetryConfig` |
-| `NodeTimeoutError` | `from google.adk.workflow import NodeTimeoutError` |
-| `DEFAULT_ROUTE` | `from google.adk.workflow import DEFAULT_ROUTE` |
-
-### Workflow Nodes (auto-wrapped)
-
-Nodes are auto-wrapped when placed in edges. You do not need to import wrapper classes.
-
-| Python Object | How to Use |
-|--------------|-----------|
-| `LlmAgent` | `from google.adk.agents import LlmAgent` — place directly in edges |
-| Function/callable | Use as-is or wrap with `@node` decorator for options |
-| `BaseTool` | Place directly in edges |
-| `BaseAgent` subclass | Place directly in edges |
-
-### Events & Context
-
-| Component | Import |
-|-----------|--------|
-| `Event` | `from google.adk.events.event import Event` |
-| `RequestInput` | `from google.adk.events.request_input import RequestInput` |
-| `Context` | `from google.adk.agents.context import Context` |
-
-### LLM Agent
-
-| Component | Import |
-|-----------|--------|
-| `LlmAgent` | `from google.adk.agents import LlmAgent` |
-
-### App & Resumability
-
-| Component | Import |
-|-----------|--------|
-| `App` | `from google.adk.apps import App` |
-| `ResumabilityConfig` | `from google.adk.apps import ResumabilityConfig` |
-
----
-
-## 12. Best Practices
-
-### Use Pydantic Models, Not Raw Dicts
-
-Always define `BaseModel` classes for node I/O, LLM `output_schema`, and structured data:
-
-```python
-# Wrong: raw dicts
-def lookup(node_input: dict[str, Any]) -> dict[str, Any]:
-  return {"cost": 500}
-
-# Correct: typed schemas
-class FlightInfo(BaseModel):
-  cost: int
-  details: str
-
-def lookup(node_input: Itinerary) -> FlightInfo:
-  return FlightInfo(cost=500, details="Economy")
-```
-
-### Emit Content Events for Web UI
-
-`event.output` is internal — only `event.content` renders in the ADK web UI:
-
-```python
-from google.genai import types
-
-def final_output(node_input: str):
-  yield Event(content=types.Content(role='model', parts=[types.Part.from_text(text=node_input)]))
-  yield Event(output=node_input)
-```
-
-LLM agents emit content events automatically. Add them explicitly for function nodes with user-facing results.
-
-### Agent Directory Convention
-
-```
-my_workflow/
-  __init__.py    # from . import agent
-  agent.py       # root_agent = Workflow(...)
-```
-
-### Advanced Patterns
-
-- **Nested workflows**: A `Workflow` can be used as a node in another workflow
-- **Dynamic node scheduling**: Use `await ctx.run_node(func, node_input=item)` at runtime (requires `rerun_on_resume=True`)
-- **Custom Node subclass**: Subclass `Node`, implement `run_node_impl(*, ctx, node_input)` -> `AsyncGenerator`. Supports `parallel_worker=True` flag.
-- **Custom BaseNode**: Subclass `BaseNode`, implement `_run_impl(*, ctx, node_input)` -> `AsyncGenerator`
-
-### Graph Validation Rules
-
-1. START must exist and have no incoming edges
-2. All non-START nodes must be reachable
-3. No duplicate node names or edges
-4. At most one `__DEFAULT__` route per node
-5. No unconditional cycles (cycles need at least one routed edge)
-
----
-
-## Further Reading
-
-- [Workflows overview](https://adk.dev/workflows/index.md)
-- [Graph routes & conditional edges](https://adk.dev/graphs/routes/index.md)
-- [Agent collaboration & task mode](https://adk.dev/workflows/collaboration/index.md)
-- [Data handling & state](https://adk.dev/graphs/data-handling/index.md)
-- [Dynamic workflows](https://adk.dev/graphs/dynamic/index.md)
-- [Human-in-the-loop](https://adk.dev/graphs/human-input/index.md)
-- [App class (workflow container)](https://adk.dev/apps/index.md)
+Unit-test the graph's deterministic parts with `InMemoryRunner(app=App(name=..., root_agent=workflow))` and assert on `event.output`; grade LLM behavior with eval.

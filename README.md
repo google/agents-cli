@@ -61,8 +61,8 @@ See the [full tutorial](https://google.github.io/agents-cli/guide/quickstart-tut
 
 | Skill | What your coding agent learns |
 |-------|-------------------------------|
-| `google-agents-cli-workflow` | Development lifecycle, code preservation rules, model selection |
-| `google-agents-cli-adk-code` | ADK Python API — agents, tools, orchestration, callbacks, state |
+| `google-agents-cli-workflow` | Development lifecycle in ADK Python, ADK Go or a framework from a first-party extension, code preservation rules, model selection |
+| `google-agents-cli-adk-code` | ADK Python, Go, and experimental Java, Kotlin and TypeScript code — agents, tools, callbacks, state, workflows, Live, recipes |
 | `google-agents-cli-scaffold` | Project scaffolding — `create`, `enhance`, `upgrade` |
 | `google-agents-cli-eval` | Evaluation methodology — metrics, datasets, LLM-as-judge, adaptive rubrics |
 | `google-agents-cli-deploy` | Deployment — [Agent Runtime in Gemini platform](https://docs.cloud.google.com/gemini-enterprise-agent-platform/scale), [Cloud Run](https://cloud.google.com/run), [GKE](https://cloud.google.com/kubernetes-engine), CI/CD, secrets |

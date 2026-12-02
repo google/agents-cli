@@ -33,6 +33,8 @@ FROM node:22-slim AS runtime
 
 WORKDIR /workspace
 
+RUN useradd --create-home --uid 10001 appuser
+
 # Copy package files and production deps installed in the build stage
 COPY package.json package-lock.json ./
 COPY --from=builder /workspace/node_modules ./node_modules
@@ -61,6 +63,8 @@ RUN if [ -n "$AGENT_GATEWAY_ROOT_CERTIFICATES" ]; then \
 # If Agent Gateway root CA was provided, configure SSL/TLS trust paths.
 ENV NODE_EXTRA_CA_CERTS=${AGENT_GATEWAY_ROOT_CERTIFICATES:+/usr/local/share/ca-certificates/agent-gateway.crt}
 {%- endif %}
+
+USER appuser
 
 EXPOSE 8080
 

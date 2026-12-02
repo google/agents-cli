@@ -22,7 +22,7 @@ import click
 
 from google.agents.cli._modes import MODE_ADK, MODE_ADK_LIVE
 from google.agents.cli._output import Console
-from google.agents.cli._project import find_project_root
+from google.agents.cli._project import require_project_root
 from google.agents.cli.eval import _paths
 from google.agents.cli.eval.cmd_generate import (
     _DEFAULT_CONCURRENCY,
@@ -170,11 +170,7 @@ def cmd_run(
     assert generate_cb is not None
     assert grade_cb is not None
 
-    project_root = find_project_root()
-    if not project_root:
-        raise click.ClickException(
-            "Not inside an agents-cli project (no manifest found)."
-        )
+    project_root = require_project_root()
     prepared_metrics = prepare_grade_metrics(
         project_root=project_root,
         config_path=config_path,

@@ -43,6 +43,7 @@ from urllib.parse import (
     urlunsplit,
 )
 
+from packaging.specifiers import SpecifierSet
 from packaging.utils import (
     BuildTag,
     InvalidWheelFilename,
@@ -92,6 +93,13 @@ _SIMPLE_API_HINT = (
 
 class PypiError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class WheelRelease:
+    version: Version
+    # Final release ignoring version_range (still capped by newest_allowed).
+    newest_overall: Version | None
 
 
 @dataclass(frozen=True)
@@ -201,10 +209,22 @@ def uses_public_index() -> bool:
     return normalize_index_url(_index().url) == PUBLIC_INDEX_URL
 
 
-def resolve_wheel_sha256(package: str, version: str | None) -> str:
-    """Return the sha256 of the wheel to pin: ``version``, or the newest release."""
+def resolve_wheel_sha256(
+    package: str, version: str | None, newest_allowed: Version | None = None
+) -> str:
+    """Return the sha256 of the wheel to pin: ``version``, or the newest release.
+
+    ``newest_allowed`` caps the picked release only when ``version`` is None.
+    """
     index = _index()
-    wheel = _pick_wheel(_list_wheels(index, package), index, package, version)
+    listing = _list_wheels(index, package)
+    wheel = (
+        _newest_matching_wheel(
+            listing, index, package, None, newest_allowed=newest_allowed
+        )
+        if version is None
+        else _exact_wheel(listing, index, package, version)
+    )
     logging.info("Using %s from %s.", wheel.filename, index.label)
     if wheel.yanked:
         reason = (
@@ -214,10 +234,25 @@ def resolve_wheel_sha256(package: str, version: str | None) -> str:
     return wheel.sha256
 
 
-def latest_wheel_version(package: str) -> str:
-    """Return the version of the newest release that is not yanked or a pre-release."""
+def latest_wheel_release(
+    package: str,
+    version_range: str | None,
+    newest_allowed: Version | None = None,
+) -> WheelRelease:
+    """Return the newest non-yanked release in ``version_range`` (any if None).
+
+    Pre-releases count only when ``version_range`` names one.
+    """
     index = _index()
-    return str(_pick_wheel(_list_wheels(index, package), index, package, None).version)
+    listing = _list_wheels(index, package)
+    picked = _newest_matching_wheel(
+        listing, index, package, version_range, newest_allowed=newest_allowed
+    )
+    any_final = SpecifierSet()
+    overall = [
+        w.version for w in listing.wheels if _is_candidate(w, any_final, newest_allowed)
+    ]
+    return WheelRelease(picked.version, max(overall, default=None))
 
 
 @contextlib.contextmanager
@@ -421,47 +456,120 @@ def _as_wheel(package: str, file: _IndexFile) -> _Wheel | None:
     )
 
 
-def _pick_wheel(
-    listing: _Listing, index: _Index, package: str, version: str | None
+def _newest_matching_wheel(
+    listing: _Listing,
+    index: _Index,
+    package: str,
+    version_range: str | None,
+    newest_allowed: Version | None,
 ) -> _Wheel:
-    wheels = listing.wheels
-    if version is None:
-        candidates = [w for w in wheels if not w.yanked and not w.version.is_prerelease]
-    else:
-        try:
-            wanted = Version(version)
-        except InvalidVersion as e:
-            raise PypiError(
-                f"invalid version {version!r} for a PyPI extension: pass a version "
-                "such as 1.2.0."
-            ) from e
-        # An exact pin may name a yanked release (PEP 592).
-        candidates = [w for w in wheels if w.version == wanted]
+    wanted = SpecifierSet(version_range or "")
+    candidates = [w for w in listing.wheels if _is_candidate(w, wanted, newest_allowed)]
     if not candidates:
-        raise _no_wheel_error(listing, index, package, version)
-    # Sort by filename so ties pick the same wheel whatever the listing order.
-    picked = max(
-        sorted(candidates, key=lambda w: w.filename),
-        key=lambda w: (w.version, not w.yanked, w.build),
-    )
-    if version is None:
-        _warn_if_newer_unhashed(listing, picked)
+        raise _no_matching_wheel_error(
+            listing,
+            index,
+            package,
+            version_range=version_range,
+            wanted=wanted,
+            newest_allowed=newest_allowed,
+        )
+    picked = _best_wheel(candidates)
+    _warn_if_newer_unhashed(listing, picked, wanted, newest_allowed)
     return picked
 
 
-def _no_wheel_error(
-    listing: _Listing, index: _Index, package: str, version: str | None
+def _no_matching_wheel_error(
+    listing: _Listing,
+    index: _Index,
+    package: str,
+    *,
+    version_range: str | None,
+    wanted: SpecifierSet,
+    newest_allowed: Version | None,
 ) -> PypiError:
-    which = f"version {version}" if version else "final, non-yanked release"
+    kind = "non-yanked release" if wanted.prereleases else "final, non-yanked release"
+    in_range = f" in {version_range}" if version_range else ""
+    capped = newest_allowed is not None and any(
+        _is_candidate(w, wanted, None) for w in listing.wheels
+    )
+    which = (
+        f"{kind}{in_range} at or below agents-cli {newest_allowed}"
+        if capped
+        else f"{kind}{in_range}"
+    )
+    advice = _pin_advice(
+        listing.wheels,
+        package,
+        has_range=bool(version_range),
+        capped=capped,
+        newest_allowed=newest_allowed,
+    )
+    return _no_wheel_error(listing, index, package, which, advice=advice)
+
+
+def _pin_advice(
+    wheels: list[_Wheel],
+    package: str,
+    *,
+    has_range: bool,
+    capped: bool,
+    newest_allowed: Version | None,
+) -> str | None:
+    if not wheels:
+        return None
+    pinnable = [
+        w.version for w in wheels if newest_allowed is None or w.version <= newest_allowed
+    ]
+    actions: list[str] = []
+    if capped or not pinnable:
+        actions.append("upgrade agents-cli")
+    if has_range and (pinnable or not capped):
+        actions.append("widen the range")
+    if pinnable:
+        example = f"e.g. {PYPI_PREFIX}{package}=={max(pinnable)}"
+        actions.append(
+            f"pin a release, {example}" if actions else f"pin one to use it, {example}"
+        )
+    text = (
+        actions[0]
+        if len(actions) == 1
+        else f"{', '.join(actions[:-1])}, or {actions[-1]}"
+    )
+    return f"{text[0].upper()}{text[1:]}."
+
+
+def _exact_wheel(listing: _Listing, index: _Index, package: str, version: str) -> _Wheel:
+    try:
+        wanted = Version(version)
+    except InvalidVersion as e:
+        raise PypiError(
+            f"invalid version {version!r} for a PyPI extension: pass a version "
+            "such as 1.2.0."
+        ) from e
+    # An exact pin may name a yanked release (PEP 592).
+    candidates = [w for w in listing.wheels if w.version == wanted]
+    if not candidates:
+        raise _no_wheel_error(listing, index, package, f"version {version}", advice=None)
+    return _best_wheel(candidates)
+
+
+def _no_wheel_error(
+    listing: _Listing,
+    index: _Index,
+    package: str,
+    which: str,
+    *,
+    advice: str | None,
+) -> PypiError:
     message = (
         f"{index.label} has no {which} of {package!r} as a wheel for any platform "
         "(py3-none-any)."
     )
     if listing.wheels:
         message += f" Available versions: {_describe_versions(listing.wheels)}."
-        if version is None:
-            newest = max(w.version for w in listing.wheels)
-            message += f" Pin one to use it, e.g. {PYPI_PREFIX}{package}=={newest}."
+        if advice:
+            message += f" {advice}"
     if listing.unhashed:
         message += (
             " Skipped because the index lists no sha256 for them: "
@@ -486,11 +594,24 @@ def _describe_versions(wheels: list[_Wheel]) -> str:
     return ", ".join(shown) + more
 
 
-def _warn_if_newer_unhashed(listing: _Listing, picked: _Wheel) -> None:
+def _best_wheel(candidates: list[_Wheel]) -> _Wheel:
+    # Sort by filename so ties pick the same wheel whatever the listing order.
+    return max(
+        sorted(candidates, key=lambda w: w.filename),
+        key=lambda w: (w.version, not w.yanked, w.build),
+    )
+
+
+def _warn_if_newer_unhashed(
+    listing: _Listing,
+    picked: _Wheel,
+    wanted: SpecifierSet,
+    newest_allowed: Version | None,
+) -> None:
     newer = {
         w.version
         for w in listing.unhashed
-        if w.version > picked.version and not w.yanked and not w.version.is_prerelease
+        if w.version > picked.version and _is_candidate(w, wanted, newest_allowed)
     }
     if newer:
         logging.warning(
@@ -498,6 +619,17 @@ def _warn_if_newer_unhashed(listing: _Listing, picked: _Wheel) -> None:
             ", ".join(str(v) for v in sorted(newer, reverse=True)),
             picked.version,
         )
+
+
+def _is_candidate(
+    wheel: _Wheel, wanted: SpecifierSet, newest_allowed: Version | None
+) -> bool:
+    if wheel.yanked:
+        return False
+    if newest_allowed is not None and wheel.version > newest_allowed:
+        return False
+    # Pass `prereleases` explicitly: packaging 26 lets `contains` match them by default.
+    return wanted.contains(wheel.version, prereleases=bool(wanted.prereleases))
 
 
 def _download_wheel(wheel: _Wheel, index: _Index, dest: Path) -> None:

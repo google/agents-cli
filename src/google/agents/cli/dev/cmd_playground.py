@@ -63,13 +63,13 @@ _ADK_GO_HOST_FLAG_SINCE = "v2.5.0"
 @click.option(
     "--reload_agents/--no-reload_agents",
     default=True,
-    help="Enable / disable live reload when agent code changes.",
+    help="Enable / disable live reload when agent code changes. (Python only)",
 )
 @click.option(
     "--otel-to-cloud",
     is_flag=True,
     default=False,
-    help="Export OpenTelemetry traces/logs to Google Cloud.",
+    help="Export OpenTelemetry traces/logs to Google Cloud. (Python and Go only)",
 )
 def cmd_playground(port, host, reload_agents, otel_to_cloud):
     """Start the local agent playground."""

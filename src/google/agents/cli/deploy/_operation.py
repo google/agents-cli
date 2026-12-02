@@ -36,6 +36,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import socket
 import uuid
 from collections.abc import Iterator
@@ -48,6 +49,11 @@ from filelock import FileLock, Timeout
 METADATA_FILE = "deployment_metadata.json"
 METADATA_LOCK_FILE = f"{METADATA_FILE}.lock"
 DEFAULT_LOCK_TIMEOUT = 15.0
+
+# The id format `agents-cli deploy` records: the engine's full resource name.
+_AGENT_RUNTIME_ID_RE = re.compile(
+    r"projects/[^/\s]+/locations/[^/\s]+/reasoningEngines/[^/\s]+"
+)
 
 _LOCKS: dict[str, FileLock] = {}
 
@@ -108,26 +114,33 @@ def _atomic_write_bytes(file_path: str, data: bytes) -> None:
                 pass
 
 
-def _read_metadata() -> dict[str, Any]:
+def _read_metadata(root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     """Read METADATA_FILE, tolerating a missing or corrupt file.
 
     A malformed or zero-byte file (left by an interrupted run, a partial
     write, or a manual edit) is treated as empty so a single bad file can't
     permanently block every subsequent deploy. Returns ``{}`` when the file
     is missing or unreadable.
+
+    Args:
+        root: The user's agent project folder, the one that holds
+            ``agents-cli-manifest.yaml`` (see ``_project.find_project_root``).
+            The file is read from there. When ``None``, it's read from the
+            cwd.
     """
-    if not os.path.exists(METADATA_FILE):
+    path = os.path.join(root, METADATA_FILE) if root else METADATA_FILE
+    if not os.path.exists(path):
         return {}
     try:
-        with open(METADATA_FILE, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (json.JSONDecodeError, OSError) as e:
-        logging.warning("Ignoring corrupt %s (%s); treating as empty.", METADATA_FILE, e)
+        logging.warning("Ignoring corrupt %s (%s); treating as empty.", path, e)
         return {}
     if not isinstance(data, dict):
         logging.warning(
             "Ignoring %s with unexpected top-level %s; treating as empty.",
-            METADATA_FILE,
+            path,
             type(data).__name__,
         )
         return {}
@@ -511,9 +524,26 @@ def complete_operation(
         _atomic_write_json(METADATA_FILE, data)
 
 
-def read_remote_agent_runtime_id() -> str | None:
-    """Read the remote_agent_runtime_id from METADATA_FILE."""
-    value = _read_metadata().get("remote_agent_runtime_id")
+def read_remote_agent_runtime_id(
+    root: str | os.PathLike[str] | None = None,
+) -> str | None:
+    """Read the deployed Agent Runtime id that `agents-cli deploy` recorded.
+
+    The id is the engine's full resource name, in the format
+    ``projects/{project}/locations/{location}/reasoningEngines/{id}``.
+
+    Args:
+        root: The user's agent project folder, the one that holds
+            ``agents-cli-manifest.yaml``. When ``None``, METADATA_FILE is read
+            from the cwd.
+
+    Returns:
+        The id with surrounding whitespace removed, or ``None`` when no valid
+        id is recorded: the file or key is missing, the value is a
+        placeholder (``"None"``, ``"null"`` or blank), or it isn't a string in
+        the format above. Invalid values are logged as a warning.
+    """
+    value = _read_metadata(root).get("remote_agent_runtime_id")
     if value is None:
         return None
     # The file is user-editable, so the value may not be a string at all.
@@ -530,5 +560,13 @@ def read_remote_agent_runtime_id() -> str | None:
     # instead of creating a new one.
     value = value.strip()
     if value.lower() in ("", "none", "null"):
+        return None
+    if not _AGENT_RUNTIME_ID_RE.fullmatch(value):
+        logging.warning(
+            "Ignoring remote_agent_runtime_id %r in %s: expected "
+            "projects/{project}/locations/{location}/reasoningEngines/{id}.",
+            value,
+            METADATA_FILE,
+        )
         return None
     return value

@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from google.agents.cli.extension._loader import ResolvedCommand
 
 # A pinned tag re-resolves to itself, so a plain `extension update` can't fix this.
-_TO_COMPATIBLE_REF = f"--to <tag or version> (or {LATEST} for the newest release)"
+_TO_COMPATIBLE_REF = f"--to <tag, version or range> (or {LATEST} for the newest release)"
 
 
 def installed_override(dotted: str) -> ResolvedCommand | None:

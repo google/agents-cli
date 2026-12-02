@@ -31,10 +31,15 @@ FROM eclipse-temurin:17-jre
 
 WORKDIR /app
 
+RUN useradd --create-home --uid 10001 appuser
+
 COPY --from=build /build/build/install/{{cookiecutter.project_name}}/lib ./lib
 
 ARG COMMIT_SHA=""
 ENV COMMIT_SHA=${COMMIT_SHA}
+
+ARG AGENT_VERSION=0.0.0
+ENV AGENT_VERSION=${AGENT_VERSION}
 
 {%- if cookiecutter.agent_gateway %}
 
@@ -59,6 +64,8 @@ RUN if [ -n "$AGENT_GATEWAY_ROOT_CERTIFICATES" ]; then \
 # If Agent Gateway root CA was provided, configure SSL/TLS trust paths.
 ENV SSL_CERT_FILE=${AGENT_GATEWAY_ROOT_CERTIFICATES:+/etc/ssl/certs/ca-certificates.crt}
 {%- endif %}
+
+USER appuser
 
 EXPOSE 8080
 

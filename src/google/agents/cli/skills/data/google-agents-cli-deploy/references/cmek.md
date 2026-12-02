@@ -3,6 +3,13 @@
 An agent on Agent Runtime in Gemini platform can be encrypted with your Cloud KMS key instead of a Google-managed one.
 The key is set at creation and can't be added, changed, or removed later.
 
+## Contents
+
+- Where to set the key
+- Key and grants
+- Dev deployments
+- Terraform
+
 ## Where to set the key
 
 | Agent created by | Set the key in |
@@ -19,7 +26,7 @@ The key is set at creation and can't be added, changed, or removed later.
 Use a single-region key in the agent's region, by full name:
 `projects/KEY_PROJECT/locations/REGION/keyRings/RING/cryptoKeys/KEY`. The key may live in another project.
 
-Before creation, grant `roles/cloudkms.cryptoKeyEncrypterDecrypter` **on the key** to both
+Before creation, grant `roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key itself, not the project, to both
 service agents of the project running the agent:
 
 - `service-PROJECT_NUMBER@gcp-sa-aiplatform.iam.gserviceaccount.com`
@@ -43,14 +50,16 @@ agents-cli deploy --key projects/KEY_PROJECT/locations/REGION/keyRings/RING/cryp
 ```
 
 On redeploy, omit `--key` or pass the same key; anything else fails. To change encryption,
-delete and re-create the agent. `deploy --list` shows each agent's key.
+delete and re-create the agent, after the user agrees: it loses its resource ID and managed sessions. `deploy --list` shows each agent's key.
 
 ## Terraform
 
 Add `encryption_spec` to `google_vertex_ai_reasoning_engine.app` and make it depend on the key
 grants. If the grants are managed outside Terraform, skip the IAM resource.
 
-**single-project** (`service.tf`):
+### single-project
+
+In `deployment/terraform/single-project/service.tf`:
 
 ```hcl
 locals {
@@ -76,37 +85,9 @@ resource "google_vertex_ai_reasoning_engine" "app" {
 }
 ```
 
-**cicd** (`service.tf`), one key per environment, granted to that environment's project:
+### cicd
 
-```hcl
-locals {
-  kms_keys = {
-    staging = "projects/KEY_PROJECT/locations/REGION/keyRings/RING/cryptoKeys/STAGING_KEY"
-    prod    = "projects/KEY_PROJECT/locations/REGION/keyRings/RING/cryptoKeys/PROD_KEY"
-  }
-}
-
-resource "google_kms_crypto_key_iam_member" "agent_platform_cmek" {
-  for_each = {
-    for pair in setproduct(keys(local.deploy_project_ids), ["gcp-sa-aiplatform", "gcp-sa-aiplatform-re"]) :
-    "${pair[0]}-${pair[1]}" => { env = pair[0], agent = pair[1] }
-  }
-  crypto_key_id = local.kms_keys[each.value.env]
-  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
-  member        = "serviceAccount:service-${data.google_project.projects[each.value.env].number}@${each.value.agent}.iam.gserviceaccount.com"
-}
-
-resource "google_vertex_ai_reasoning_engine" "app" {
-  # ...existing arguments...
-  encryption_spec {
-    kms_key_name = local.kms_keys[each.key]
-  }
-  depends_on = [
-    google_project_service.deploy_project_services,
-    google_kms_crypto_key_iam_member.agent_platform_cmek,
-  ]
-}
-```
+In `deployment/terraform/cicd/service.tf`, use one key per environment, granted to that environment's service agents: a `kms_keys` map keyed by `staging` and `prod`, a grant `for_each` over environment and service agent, and `kms_key_name = local.kms_keys[each.key]`.
 
 Adding a key to an already deployed agent re-creates it (new resource ID, placeholder source
-until the next deploy). Check `terraform plan` first.
+until the next deploy). Check `terraform plan` first and show the user the replacement before applying.

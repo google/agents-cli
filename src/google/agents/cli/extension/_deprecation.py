@@ -34,6 +34,7 @@ from google.agents.cli.extension._refs import (
     github_path,
     is_release_tag,
     parse_ref,
+    with_version_range,
 )
 from google.agents.cli.extension._spec import TEMPLATE_DIR
 
@@ -59,11 +60,17 @@ def move_if_deprecated(
     path = _old_extension_path(ref)
     if path is None:
         return ref
-    if pin is None and recorded is not None and _is_branch(recorded):
-        pin = recorded
-    if pin is None and ref.kind == "first_party":
-        pin = LATEST
-    moved = parse_ref(f"{EXTENSIONS_REPO}#{_new_extension_path(path)}", ref_override=pin)
+    new_source = f"{EXTENSIONS_REPO}#{_new_extension_path(path)}"
+    if ref.version_range is not None:
+        moved = with_version_range(
+            parse_ref(new_source), ref.version_range, latest=(ref.ref == LATEST)
+        )
+    else:
+        if pin is None and recorded is not None and _is_branch(recorded):
+            pin = recorded
+        if pin is None and ref.kind == "first_party":
+            pin = LATEST
+        moved = parse_ref(new_source, ref_override=pin)
     _warn_moved("Extension source", ref.raw, moved.raw)
     return moved
 

@@ -20,14 +20,28 @@ async function runLoadTest() {
 
   const startTime = Date.now();
   const endTime = startTime + durationSeconds * 1000;
-  console.log(`Starting load test: ${numUsers} users, ${durationSeconds}s duration, ${rampRate} users/sec ramp...`);
+  console.log(
+    `Starting load test: ${numUsers} users, ${durationSeconds}s duration, ${rampRate} users/sec ramp...`,
+  );
 
   // Run users with ramp-up, each user sends requests continuously until duration expires
   const rampIntervalMs = 1000 / rampRate;
   const userPromises: Promise<void>[] = [];
 
   for (let i = 0; i < numUsers; i++) {
-    userPromises.push(runUser(i, baseUrl, headers, endTime, latencies, statusCodes, errors, () => successes++, () => failures++));
+    userPromises.push(
+      runUser(
+        i,
+        baseUrl,
+        headers,
+        endTime,
+        latencies,
+        statusCodes,
+        errors,
+        () => successes++,
+        () => failures++,
+      ),
+    );
     if (i < numUsers - 1) {
       await sleep(rampIntervalMs);
     }
@@ -44,7 +58,10 @@ async function runLoadTest() {
   const stats = {
     min: latencies[0] || 0,
     max: latencies[latencies.length - 1] || 0,
-    avg: latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 0,
+    avg:
+      latencies.length > 0
+        ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
+        : 0,
     p50: latencies[Math.floor(latencies.length * 0.5)] || 0,
     p95: latencies[Math.floor(latencies.length * 0.95)] || 0,
     p99: latencies[Math.floor(latencies.length * 0.99)] || 0,
@@ -104,15 +121,20 @@ async function runUser(
 
   // 1. Create a session per user
   try {
-    const sessionRes = await fetch(`${baseUrl}/apps/{{cookiecutter.app_name}}/users/${userId}/sessions/${sessionId}`, {
-      method: 'POST',
-      headers,
-      body: '{}',
-    });
+    const sessionRes = await fetch(
+      `${baseUrl}/apps/{{cookiecutter.app_name}}/users/${userId}/sessions/${sessionId}`,
+      {
+        method: 'POST',
+        headers,
+        body: '{}',
+      },
+    );
 
     if (!sessionRes.ok) {
       const body = await sessionRes.text().catch(() => '');
-      errors.push(`User ${userNum}: Failed to create session: ${sessionRes.status} - ${body.slice(0, 300)}`);
+      errors.push(
+        `User ${userNum}: Failed to create session: ${sessionRes.status} - ${body.slice(0, 300)}`,
+      );
       onFailure();
       return;
     }

@@ -26,7 +26,7 @@ from collections.abc import (
     Iterable,
     Iterator,
 )
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import urlencode
 
 import requests
@@ -63,8 +63,8 @@ def create_session(
     *,
     headers: dict,
     prior_events: list[dict] | None = None,
-) -> str:
-    """Create an ADK session and return its ID.
+) -> dict[str, Any]:
+    """Create an ADK session and return the server's session JSON.
 
     When ``prior_events`` are supplied, the ADK server seeds the fresh
     session with them.
@@ -78,7 +78,7 @@ def create_session(
         session_url, headers=headers, json=body, timeout=_SESSION_TIMEOUT
     )
     resp.raise_for_status()
-    return resp.json().get("id")
+    return resp.json()
 
 
 def fetch_app_info(

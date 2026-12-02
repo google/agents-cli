@@ -66,8 +66,10 @@ def _origin(ref: ExtensionRef) -> str:
     """Where the code comes from, beyond what ``ref.raw`` already says."""
     if ref.kind != "pypi":
         return f" at {ref.ref}" if ref.ref else ""
+    # A version range in `ref.raw` doesn't say which release was picked.
+    version = f" at {ref.ref}" if ref.version_range and ref.ref else ""
     try:
-        return f" from {index_label()}"
+        return f"{version} from {index_label()}"
     except PypiError:
         # Resolving it reports the problem; the prompt can do without it.
-        return ""
+        return version

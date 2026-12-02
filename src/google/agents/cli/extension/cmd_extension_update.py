@@ -57,7 +57,9 @@ from google.agents.cli.extension._refs import (
     RefParseError,
     is_pypi_reference,
     parse_ref,
+    parse_update_ref,
     strip_pin,
+    with_version_range,
 )
 from google.agents.cli.extension._resolver import (
     LOCAL_SHA,
@@ -134,9 +136,10 @@ class _Updated:
     "--to",
     default=None,
     help=(
-        "Re-pin NAME to this branch, tag, or SHA, or for a pypi@ extension to "
-        f"this version. {LATEST} pins the newest release (vX.Y.Z tag for git), "
-        "and works without NAME."
+        "Re-pin NAME to this branch, tag, SHA, version, or version range "
+        "(such as 1.9 for git, 1.9.* for pypi@, or '>=1.9,<2'). "
+        f"{LATEST} pins the newest release (vX.Y.Z tag for git), within the "
+        "recorded version range if it has one, and works without NAME."
     ),
 )
 @require_confirmation("Update extension(s) and replace their skills?")
@@ -150,7 +153,9 @@ def cmd_update(
     Updates all if NAME omitted.
     """
     if to is not None and not strip_pin(to):
-        raise click.UsageError(f"--to needs a branch, tag, SHA, version, or {LATEST}.")
+        raise click.UsageError(
+            f"--to needs a branch, tag, SHA, version, version range, or {LATEST}."
+        )
     if to is not None and to != LATEST and name is None:
         raise click.UsageError(
             f"--to {to} needs an extension NAME; only --to {LATEST} "
@@ -311,13 +316,28 @@ def _parse_entry_ref(run: _ScopeRun, entry: ExtensionEntry) -> ExtensionRef | No
     batch ``--to :latest`` doesn't apply to it.
     """
     try:
-        ref = parse_ref(
-            entry.source,
-            ref_override=run.to or _recorded_ref(entry),
+        recorded = None
+        if run.to is not None:
+            ref = parse_update_ref(
+                entry.source, to=run.to, version_range=entry.version_range
+            )
+        elif entry.version_range is not None:
+            ref = with_version_range(parse_ref(entry.source), entry.version_range)
+        else:
+            source = parse_ref(entry.source)
+            recorded = _recorded_ref(entry, source)
+            ref = (
+                parse_ref(entry.source, ref_override=recorded)
+                if recorded is not None
+                else source
+            )
+        # A typed --to carries over, and so does a recorded version_range or
+        # branch; a recorded tag or SHA names other code in the new repo.
+        moved = move_if_deprecated(
+            ref,
+            pin=ref.ref if run.to is not None else None,
+            recorded=recorded,
         )
-        # A typed --to carries over, and so does a recorded branch; a recorded
-        # tag or SHA names other code in the new repo.
-        moved = move_if_deprecated(ref, pin=run.to, recorded=_recorded_ref(entry))
         if moved is not ref:
             return pin_ref(moved)
         if run.updates_all and run.to == LATEST and ref.kind == "local":
@@ -338,11 +358,13 @@ def _parse_entry_ref(run: _ScopeRun, entry: ExtensionEntry) -> ExtensionRef | No
         return None
 
 
-def _recorded_ref(entry: ExtensionEntry) -> str | None:
+def _recorded_ref(entry: ExtensionEntry, source: ExtensionRef) -> str | None:
     if entry.ref == UNPINNED_REF:
         return None
-    # A pypi@ source with an == pin wins over a stale `ref:`.
-    if is_pypi_reference(entry.source) and parse_ref(entry.source).ref is not None:
+    # A pypi@ source with an == pin or version range wins over a stale `ref:`.
+    if source.kind == "pypi" and (
+        source.ref is not None or source.version_range is not None
+    ):
         return None
     return entry.ref
 
@@ -743,7 +765,11 @@ def _report_new_pin(
         )
         logging.info("%r%s %s %s.", entry.name, label, unchanged, new_pin)
         return False
-    if new_entry.version and new_entry.version == (entry.version or entry.ref):
+    if (
+        entry.sha != new_entry.sha
+        and new_entry.version
+        and new_entry.version == (entry.version or entry.ref)
+    ):
         logging.warning(
             "Updated %r%s: the index now serves a different wheel for %s "
             "(sha256 %s → %s); check that you trust it.",
@@ -760,4 +786,11 @@ def _report_new_pin(
 
 def _pin_label(entry: ExtensionEntry) -> str:
     pin = entry.ref or entry.version or entry.source
+    version_range = (
+        parse_ref(entry.source).version_range
+        if entry.version_range is None and is_pypi_reference(entry.source)
+        else entry.version_range
+    )
+    if version_range is not None:
+        return f"{pin} [{version_range}] ({entry.sha[:7]})"
     return f"{pin} ({entry.sha[:7]})"

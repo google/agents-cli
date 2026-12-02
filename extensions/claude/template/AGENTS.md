@@ -13,13 +13,15 @@ This is a Claude Agent SDK project, not an ADK one: `app/agent.py` declares
 
 ## The loop
 
-1. Build in `app/agent.py`, try it with `agents-cli run "prompt"`.
-2. Write eval cases by hand in `tests/eval/datasets/`, then `agents-cli eval run` until it
+1. Before each stage, call the Skill tool with the matching agents-cli skill: `google-agents-cli-workflow`, `google-agents-cli-scaffold`, `google-agents-cli-eval`, `google-agents-cli-deploy`, `google-agents-cli-observability`, or `google-agents-cli-publish` (no Skill tool: read that skill's `SKILL.md`).
+2. Build in `app/agent.py`, try it with `agents-cli run "prompt"`.
+3. Write eval cases by hand in `tests/eval/datasets/`, then `agents-cli eval run` until it
    holds up. `agents-cli eval compare` shows regressions; `agents-cli eval analyze` clusters
    failures.
-3. `uv run pytest tests/integration` before deploying.
-4. `agents-cli infra single-project --apply` and `agents-cli deploy` **only after the user
-   approves them.**
+4. `uv run pytest tests/integration` before deploying.
+5. Before any deploy: rerun `agents-cli eval run`, paste every case's score, ask "Ready to
+   deploy to dev?" and wait for an explicit yes. Judge by the scores: the exit code only gates
+   on configured thresholds and errored cases.
 
 ## Rules
 
@@ -28,6 +30,11 @@ This is a Claude Agent SDK project, not an ADK one: `app/agent.py` declares
   deployment", the model is not enabled for the project; ask the user to enable it.
 - List the agent's tools explicitly (`tools=[...]`, `allowed_tools=[...]`); never give a
   served agent Claude Code's `Bash` or file-editing tools unless the user asks.
+- Ask before creating or pushing to a git repository, and before deleting a deployment or
+  cloud data.
+- Before any `--apply` or `terraform apply`, show the user the plan summary and wait for an
+  explicit yes: `infra single-project --apply` and `infra cicd --apply` run
+  `terraform apply -auto-approve`.
 - Run Python through uv: `uv run python script.py`, after `agents-cli install`.
 - Same error three times means fix the cause, not retry.
 - Terraform 409: `terraform import`, don't recreate.

@@ -15,10 +15,14 @@
 # Build stage
 FROM gradle:9.5.1-jdk17 AS build
 
+# Store the cache outside the image's /home/gradle/.gradle VOLUME so Docker
+# keeps downloaded JARs in the layer.
+ENV GRADLE_USER_HOME=/cache/gradle
+
 WORKDIR /build
 
 COPY settings.gradle.kts build.gradle.kts ./
-RUN gradle dependencies --no-daemon -q
+RUN gradle installDist --no-daemon --quiet
 COPY src ./src
 RUN gradle installDist --no-daemon --quiet
 
@@ -29,10 +33,37 @@ WORKDIR /app
 
 RUN useradd --create-home --uid 10001 appuser
 
-COPY --from=build --chown=appuser:appuser /build/build/install/{{cookiecutter.project_name}}/lib ./lib
+COPY --from=build /build/build/install/{{cookiecutter.project_name}}/lib ./lib
 
 ARG COMMIT_SHA=""
 ENV COMMIT_SHA=${COMMIT_SHA}
+
+ARG AGENT_VERSION=0.0.0
+ENV AGENT_VERSION=${AGENT_VERSION}
+
+{%- if cookiecutter.agent_gateway %}
+
+# Install the Agent Gateway root CA passed by the platform.
+# Based on https://docs.cloud.google.com/gemini-enterprise-agent-platform/scale/runtime/agent-gateway-runtime-deploy#configure-byoc
+ARG AGENT_GATEWAY_ROOT_CERTIFICATES
+RUN if [ -n "$AGENT_GATEWAY_ROOT_CERTIFICATES" ]; then \
+      mkdir -p /usr/local/share/ca-certificates; \
+      printf "%b" "$AGENT_GATEWAY_ROOT_CERTIFICATES" \
+        | awk 'BEGIN {c=0} /BEGIN CERTIFICATE/ {c++} c > 0 { print > "/usr/local/share/ca-certificates/agw-" c ".crt" }'; \
+      update-ca-certificates; \
+      for crt in /usr/local/share/ca-certificates/agw-*.crt; do \
+        [ -e "$crt" ] || continue; \
+        keytool -importcert -noprompt -trustcacerts \
+          -alias "agent-gateway-$(basename "$crt" .crt)" \
+          -file "$crt" \
+          -keystore "$JAVA_HOME/lib/security/cacerts" \
+          -storepass changeit; \
+      done; \
+    fi
+
+# If Agent Gateway root CA was provided, configure SSL/TLS trust paths.
+ENV SSL_CERT_FILE=${AGENT_GATEWAY_ROOT_CERTIFICATES:+/etc/ssl/certs/ca-certificates.crt}
+{%- endif %}
 
 USER appuser
 

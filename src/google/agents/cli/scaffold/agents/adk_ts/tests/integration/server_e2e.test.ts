@@ -32,7 +32,7 @@ async function waitForServer(url: string, maxRetries = 180): Promise<boolean> {
     } catch {
       // Server not ready yet
     }
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 500));
   }
   return false;
 }
@@ -80,17 +80,16 @@ describe('Server E2E', () => {
   });
 
   it('should create a session', async () => {
-    const response = await fetch(
-      `${baseUrl}/apps/{{cookiecutter.app_name}}/users/u_123/sessions/s_123`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }
-    );
+    const response = await fetch(`${baseUrl}/apps/{{cookiecutter.app_name}}/users/u_123/sessions/s_123`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
     expect(response.ok).toBe(true);
   });
 
   it('should serve the A2A agent card', async () => {
-    const response = await fetch(
-      `${baseUrl}/a2a/{{cookiecutter.app_name}}/.well-known/agent-card.json`
-    );
+    const response = await fetch(`${baseUrl}/a2a/{{cookiecutter.app_name}}/.well-known/agent-card.json`);
     expect(response.ok).toBe(true);
     const card = await response.json();
     expect(card.name).toBe('{{cookiecutter.root_agent_name}}');

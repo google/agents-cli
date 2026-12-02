@@ -39,15 +39,43 @@ dependencies {
     // Serves A2A next to the ADK API; see A2aServer.kt.
     implementation("org.a2aproject.sdk:a2a-java-sdk-server-common:$a2aVersion")
     implementation("org.a2aproject.sdk:a2a-java-sdk-transport-jsonrpc:$a2aVersion")
+    // Lets the A2A endpoint answer A2A 0.3 requests too.
+    implementation("org.a2aproject.sdk:a2a-java-sdk-compat-0.3-transport-jsonrpc:$a2aVersion")
     // The ADK web server's engine, for the A2A routes.
     implementation("io.ktor:ktor-server-core:$ktorVersion")
+    // Main.kt starts the web server's Netty engine itself, to set its response write timeout.
+    implementation("io.ktor:ktor-server-netty:$ktorVersion")
     testImplementation(kotlin("test"))
     // Gradle 9 no longer puts the JUnit Platform launcher on the test classpath.
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
+// Unit and e2e integration tests. Load tests need a running server, so they
+// run only from the loadTest task.
 tasks.test {
-    useJUnitPlatform()
+    useJUnitPlatform {
+        excludeTags("load")
+    }
+}
+
+// Usage: ./gradlew loadTest -Pstaging.url=http://127.0.0.1:8080 [-Pload.duration=30] [-Pload.users=10] [-Pload.ramp=2]
+val loadTest by tasks.registering(Test::class) {
+    description = "Runs the load tests against a running server."
+    group = "verification"
+    val testSourceSet = sourceSets.test.get()
+    testClassesDirs = testSourceSet.output.classesDirs
+    classpath = testSourceSet.runtimeClasspath
+    useJUnitPlatform {
+        includeTags("load")
+    }
+    testLogging {
+        showStandardStreams = true
+    }
+    for (name in listOf("staging.url", "load.duration", "load.users", "load.ramp")) {
+        providers.gradleProperty(name).orNull?.let { systemProperty(name, it) }
+    }
+    // A load test measures the server, so a rerun is never up to date.
+    outputs.upToDateWhen { false }
 }
 
 // Target Java 17 from whichever JDK 17+ runs Gradle, rather than requiring an

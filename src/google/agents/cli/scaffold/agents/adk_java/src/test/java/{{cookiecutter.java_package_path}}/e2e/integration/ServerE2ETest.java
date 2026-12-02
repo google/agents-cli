@@ -14,8 +14,10 @@
 
 package {{cookiecutter.java_package}}.e2e.integration;
 
-import com.google.adk.web.AdkWebServer;
+import static org.junit.jupiter.api.Assertions.*;
+
 import {{cookiecutter.java_package}}.Agent;
+import com.google.adk.web.AdkWebServer;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -30,21 +32,17 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.RestClient;
 
-import static org.junit.jupiter.api.Assertions.*;
-
 /**
- * End-to-end tests for the A2A server endpoints.
- * Tests the agent card endpoint and A2A message handling.
+ * End-to-end tests for the A2A server endpoints. Tests the agent card endpoint and A2A message
+ * handling.
  */
 @SpringBootTest(
     classes = {AdkWebServer.class, Agent.class},
     webEnvironment = WebEnvironment.RANDOM_PORT,
-    properties = {"adk.agents.loader=static"}
-)
+    properties = {"adk.agents.loader=static"})
 class ServerE2ETest {
 
-  @LocalServerPort
-  private int port;
+  @LocalServerPort private int port;
 
   private RestClient client;
 
@@ -53,9 +51,7 @@ class ServerE2ETest {
     client = RestClient.create("http://localhost:" + port);
   }
 
-  /**
-   * Tests that the agent card endpoint returns valid JSON with required fields.
-   */
+  /** Tests that the agent card endpoint returns valid JSON with required fields. */
   @Test
   @SuppressWarnings("unchecked")
   void testAgentCardEndpoint() {
@@ -96,35 +92,41 @@ class ServerE2ETest {
     assertTrue(outputModes.contains("text/plain"));
   }
 
-  /**
-   * Tests A2A message/send endpoint with a valid JSON-RPC request.
-   */
+  /** Tests A2A message/send endpoint with a valid JSON-RPC request. */
   @Test
   @SuppressWarnings("unchecked")
   void testA2AMessageSend() {
     // Create JSON-RPC request with proper A2A message format
     String messageId = UUID.randomUUID().toString();
-    Map<String, Object> message = Map.of(
-        "kind", "message",
-        "messageId", messageId,
-        "role", "user",
-        "parts", List.of(Map.of("kind", "text", "text", "Hello"))
-    );
+    Map<String, Object> message =
+        Map.of(
+            "kind",
+            "message",
+            "messageId",
+            messageId,
+            "role",
+            "user",
+            "parts",
+            List.of(Map.of("kind", "text", "text", "Hello")));
 
-    Map<String, Object> request = Map.of(
-        "jsonrpc", "2.0",
-        "id", UUID.randomUUID().toString(),
-        "method", "message/send",
-        "params", Map.of(
-            "message", message
-        )
-    );
+    Map<String, Object> request =
+        Map.of(
+            "jsonrpc",
+            "2.0",
+            "id",
+            UUID.randomUUID().toString(),
+            "method",
+            "message/send",
+            "params",
+            Map.of("message", message));
 
     ResponseEntity<Map> response = postA2A(request);
 
     // The endpoint should respond successfully
     assertNotNull(response);
-    assertEquals(HttpStatus.OK, response.getStatusCode(),
+    assertEquals(
+        HttpStatus.OK,
+        response.getStatusCode(),
         "Expected 200 OK from A2A endpoint, got " + response.getStatusCode());
   }
 
@@ -135,19 +137,28 @@ class ServerE2ETest {
   @Test
   @SuppressWarnings("unchecked")
   void testGetTaskAndSharedSession() {
-    Map<String, Object> message = Map.of(
-        "kind", "message",
-        "messageId", UUID.randomUUID().toString(),
-        "role", "user",
-        "parts", List.of(Map.of("kind", "text", "text", "Hello"))
-    );
+    Map<String, Object> message =
+        Map.of(
+            "kind",
+            "message",
+            "messageId",
+            UUID.randomUUID().toString(),
+            "role",
+            "user",
+            "parts",
+            List.of(Map.of("kind", "text", "text", "Hello")));
 
-    ResponseEntity<Map> sendResponse = postA2A(Map.of(
-        "jsonrpc", "2.0",
-        "id", UUID.randomUUID().toString(),
-        "method", "message/send",
-        "params", Map.of("message", message)
-    ));
+    ResponseEntity<Map> sendResponse =
+        postA2A(
+            Map.of(
+                "jsonrpc",
+                "2.0",
+                "id",
+                UUID.randomUUID().toString(),
+                "method",
+                "message/send",
+                "params",
+                Map.of("message", message)));
     assertEquals(HttpStatus.OK, sendResponse.getStatusCode());
 
     Map<String, Object> sendBody = sendResponse.getBody();
@@ -159,12 +170,17 @@ class ServerE2ETest {
     assertNotNull(taskId);
     assertNotNull(contextId);
 
-    ResponseEntity<Map> getResponse = postA2A(Map.of(
-        "jsonrpc", "2.0",
-        "id", UUID.randomUUID().toString(),
-        "method", "tasks/get",
-        "params", Map.of("id", taskId)
-    ));
+    ResponseEntity<Map> getResponse =
+        postA2A(
+            Map.of(
+                "jsonrpc",
+                "2.0",
+                "id",
+                UUID.randomUUID().toString(),
+                "method",
+                "tasks/get",
+                "params",
+                Map.of("id", taskId)));
     assertEquals(HttpStatus.OK, getResponse.getStatusCode());
     Map<String, Object> getBody = getResponse.getBody();
     assertNotNull(getBody);
@@ -172,30 +188,34 @@ class ServerE2ETest {
     assertNotNull(fetchedTask);
     assertEquals(taskId, fetchedTask.get("id"));
 
-    ResponseEntity<Map> sessionResponse = client.get()
-        .uri(
-            "/apps/{app}/users/{user}/sessions/{session}",
-            Agent.APP_NAME,
-            "A2A_USER_" + contextId,
-            contextId)
-        .retrieve()
-        .toEntity(Map.class);
+    ResponseEntity<Map> sessionResponse =
+        client
+            .get()
+            .uri(
+                "/apps/{app}/users/{user}/sessions/{session}",
+                Agent.APP_NAME,
+                "A2A_USER_" + contextId,
+                contextId)
+            .retrieve()
+            .toEntity(Map.class);
     assertEquals(HttpStatus.OK, sessionResponse.getStatusCode());
   }
 
-  /**
-   * Tests A2A error handling for invalid JSON-RPC method.
-   */
+  /** Tests A2A error handling for invalid JSON-RPC method. */
   @Test
   @SuppressWarnings("unchecked")
   void testA2AErrorHandling() {
     // Create an invalid JSON-RPC request with unknown method
-    Map<String, Object> request = Map.of(
-        "jsonrpc", "2.0",
-        "id", UUID.randomUUID().toString(),
-        "method", "invalid/method",
-        "params", Map.of()
-    );
+    Map<String, Object> request =
+        Map.of(
+            "jsonrpc",
+            "2.0",
+            "id",
+            UUID.randomUUID().toString(),
+            "method",
+            "invalid/method",
+            "params",
+            Map.of());
 
     ResponseEntity<Map> response = postA2A(request);
 
@@ -209,7 +229,8 @@ class ServerE2ETest {
   }
 
   private ResponseEntity<Map> postA2A(Map<String, Object> request) {
-    return client.post()
+    return client
+        .post()
         .uri("/a2a/remote/v1/message:send")
         .contentType(MediaType.APPLICATION_JSON)
         .body(request)

@@ -251,7 +251,7 @@ def run_case_live(
             user_id,
             headers=headers,
             prior_events=seed_events or None,
-        )
+        )["id"]
     except Exception as exc:
         return case, f"Session create failed: {type(exc).__name__}: {exc}"
 

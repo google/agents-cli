@@ -14,15 +14,13 @@
 
 package {{cookiecutter.java_package}}.unit;
 
+import static org.junit.jupiter.api.Assertions.*;
+
 import {{cookiecutter.java_package}}.Agent;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
-import static org.junit.jupiter.api.Assertions.*;
-
-/**
- * Unit tests for Agent.
- */
+/** Unit tests for Agent. */
 class AgentTest {
 
   @Test

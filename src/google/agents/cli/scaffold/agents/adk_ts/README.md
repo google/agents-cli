@@ -3,6 +3,15 @@
 A base ReAct agent built with Google's Agent Development Kit (ADK)
 Agent generated with Agents CLI version `{{cookiecutter.package_version}}`
 
+> **Experimental template.** Not supported yet:
+>
+> - Deploy targets other than Cloud Run
+> - Live mode (`agents-cli run --mode adk_live`)
+> - Session storage other than in-memory
+> - BigQuery analytics and Memory Bank
+> - `agents-cli eval optimize` and `agents-cli eval dataset synthesize`
+> - Multi-turn eval cases: the server does not keep the earlier turns
+
 ## Project Structure
 
 This project is organized as follows:
@@ -81,7 +90,7 @@ make install && make playground
 {%- endif %}
 | `make local-backend` | Launch local development server                                                             |
 | `make test`          | Run unit and integration tests using vitest                                                 |
-| `make lint`          | Run code quality checks using eslint                                                        |
+| `make lint`          | Run code quality checks using eslint, prettier, and tsc                                     |
 | `make build`         | Build TypeScript to JavaScript                                                              |
 | `make typecheck`     | Run TypeScript type checking                                                                |
 | `make clean`         | Remove build artifacts (dist, node_modules)                                                 |
@@ -111,10 +120,9 @@ The project includes a `GEMINI.md` file that provides context for AI tools like 
 ### Dev Environment
 {%- if cookiecutter.deployment_target in ('cloud_run', 'gke') %}
 
-You can test deployment towards a Dev Environment using the following command:
+You can test deployment towards a Dev Environment by setting `GOOGLE_CLOUD_PROJECT` in `.env` to the dev project and running:
 
 ```bash
-gcloud config set project <your-dev-project-id>
 make deploy
 ```
 {%- else %}

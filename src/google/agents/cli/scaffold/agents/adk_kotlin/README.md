@@ -2,6 +2,15 @@
 
 A Kotlin agent built with Google's Agent Development Kit (ADK).
 
+> **Experimental template.** Not supported yet:
+>
+> - Deploy targets other than Cloud Run
+> - Live mode (`agents-cli run --mode adk_live`)
+> - Session storage other than in-memory
+> - BigQuery analytics and Memory Bank
+> - `agents-cli eval optimize` and `agents-cli eval dataset synthesize`
+> - Traces in Cloud Trace
+
 ## Project Structure
 
 ```
@@ -15,8 +24,12 @@ A Kotlin agent built with Google's Agent Development Kit (ADK).
 │   ├── A2aServer.kt         # A2A agent card and endpoint
 │   └── Main.kt              # ADK API and A2A server (development UI with --dev)
 ├── src/test/kotlin/{{cookiecutter.java_package_path}}/
-│   ├── A2aServerTest.kt     # A2A agent card test
-│   └── AgentTest.kt         # Unit tests
+│   ├── A2aProtocolVersionsTest.kt  # A2A protocol version tests
+│   ├── A2aServerTest.kt            # A2A agent card test
+│   ├── AgentTest.kt                # Unit tests
+│   └── e2e/                        # End-to-end tests
+│       ├── integration/            # Server integration tests
+│       └── load_test/              # Load tests
 ├── eval/                    # Eval dataset and config (`agents-cli eval run`)
 ├── deployment/
 │   └── terraform/           # Infrastructure as Code
@@ -60,7 +73,8 @@ A Kotlin agent built with Google's Agent Development Kit (ADK).
 | `make install` | Download Gradle dependencies |
 | `make playground` | Launch local development environment with web UI |
 | `make local-backend` | Start the ADK API and A2A server on port 8080 |
-| `make test` | Run tests |
+| `make test` | Run unit and e2e integration tests |
+| `make load-test` | Run load tests (requires running server) |
 | `make lint` | Run code quality checks using ktlint |
 | `make build` | Build the application |
 | `make clean` | Clean build artifacts |

@@ -1,69 +1,46 @@
-# Evaluation Metrics Reference
+# Metrics and eval config
 
-> File paths below reference the scaffolded layout (`tests/eval/eval_config.yaml` or `.json`). Adjust for your project structure if not using `google-agents-cli-scaffold`.
+- [Config file](#config-file)
+- [Fields a metric sees](#fields-a-metric-sees)
+- [Built-in metrics](#built-in-metrics)
+- [Code metrics](#code-metrics)
+- [LLM-judge metrics](#llm-judge-metrics)
+- [Built-in metric parameters](#built-in-metric-parameters)
+- [Eval region](#eval-region)
 
-> Python projects scaffold the eval datasets in the `tests/eval/` directory; Go projects scaffold in the `eval/` directory. Examples below use the Python convention.
+## Config file
 
-## Managed (Built-in) Metrics Reference
+`eval run`, `eval grade` and `eval submit` take `--config <path>`, a YAML or JSON file. The scaffolded one is `eval_config.yaml`, next to the dataset folder. Prefer YAML: prompts and code need no escaping.
 
-Run `agents-cli eval metric list` for the live set. **Single-turn only** below means the metric 400s on a trace with 2+ turns (`Single-turn metric '<name>_v1' received agent_eval_data with N turns`). The single-turn adaptive-rubric metrics grade a case's own `rubric_groups` instead of generating their own when it supplies them (see *Managed Metric Parameters*).
+- `metrics_to_run` is the list of metrics to run. A name resolves to a `custom_metrics` entry when one matches, otherwise to the built-in of that name. `--metrics a,b` overrides it for one run.
+- `custom_metrics` is a pool of definitions. An entry runs only when `metrics_to_run` (or `--metrics`) names it.
+- `thresholds` (optional) maps a metric to its minimum mean score, in that metric's own scale (built-ins 0-1, a 1-5 judge 1-5). A metric below its threshold makes `eval run` and `eval grade` exit 1 and list the cases under it; `pass_rate` is then the share of cases at or above it, unless the eval service reported one. `--fail-under METRIC=SCORE` overrides per run. Errored cases fail the run with or without thresholds. Only metrics with a threshold can fail on score: a count like `agent_turn_count` usually shouldn't have one.
 
-### Agent metrics (adaptive rubrics)
+Write a judge's criteria as a short list of pass/fail claims, not a 1-5 scale: a judge checks a claim more consistently. Score the fraction met, as below, or 1 only when every claim passes. Criteria that differ per case go in `rubric_groups` on the case instead (`dataset_schema.md`, *Per-case rubrics*, lists which metrics read them).
 
-| Metric ID | Evaluates | Trace |
-|-----------|-----------|-------|
-| `multi_turn_task_success` | User goal/intent fulfillment across the conversation. Ignores supplied `rubric_groups`. | any |
-| `multi_turn_trajectory_quality` | Step sequencing, efficiency, error recovery. | any |
-| `multi_turn_tool_use_quality` | Technical and semantic correctness of tool calls. | any |
-| `final_response_quality` | Final response plus intermediate tool usage. | single-turn only |
-| `final_response_reference_free` | Final response quality with no reference answer. Needs `rubric_groups` on the case (500s without). | single-turn only |
-| `tool_use_quality` | Tool selection, parameter accuracy, step order. Needs `function_call` events in the trace. | single-turn only |
-
-> `multi_turn_general_quality` and `multi_turn_text_quality` need a `conversation_history` field that `eval generate` does not produce, and 400 on agent traces. Use `multi_turn_task_success` or `multi_turn_trajectory_quality`.
-
-### General quality metrics (adaptive rubrics, single-turn only)
-
-| Metric ID | Evaluates |
-|-----------|-----------|
-| `general_quality` | Overall quality with auto-generated criteria. Best starting point for non-agent eval. |
-| `text_quality` | Fluency, coherence, grammar. |
-| `instruction_following` | Adherence to the constraints in the prompt. |
-
-### Static rubric metrics (fixed criteria, single-turn only)
-
-| Metric ID | Evaluates |
-|-----------|-----------|
-| `hallucination` | Segments the response into atomic claims and checks each against tool output. |
-| `final_response_match` | Judge-scored semantic match against a golden answer, not string equality. Needs `reference` on the case. |
-| `grounding` | Labels each sentence of the response supported or contradictory against context. Needs `context` (a string or `Content`) on the case. |
-| `safety` | Policy compliance (PII, hate speech, dangerous content, harassment, sexual). |
-
----
-
-## Custom Metrics
-
-Custom metrics are declared in `eval_config.yaml` (or `.json`) under `custom_metrics`. See SKILL.md's *Evaluation Configuration Schema* section for how `metrics_to_run` selects from the pool. The schema below defines the per-entry fields.
-
-Code-based metrics default to **local in-process execution** (no GCP project or region required); opt into the `CodeExecutionMetric` sandbox in Gemini platform with `execution: "remote"`. The metric functions are written in Python, regardless of the project's language.
-
-> **Scaffolded default metric.** The scaffolded `eval_config.yaml` ships `custom_response_quality` as a local LLM-judge in `tests/eval/response_quality.py` (referenced via `custom_function_file`, run in-process via `google-genai`). It grades on either backend — `genai.Client()` uses `GEMINI_API_KEY` (AI Studio) or ADC (Gemini platform) — and reads each case's `reference` (ground truth) when present. To grade with the managed Eval Service in Gemini platform instead, replace it with a built-in metric or an `LLMMetric` (`prompt_template`).
-
-### Example
+Each entry's fields decide its type: `custom_function` or `custom_function_file` makes a code metric, `prompt_template` an LLM-judge metric, and neither, on a built-in name, sets that built-in's parameters.
 
 ```yaml
 metrics_to_run:
-  - multi_turn_trajectory_quality
-  - project_response_rubric
-  - agent_turn_count
+  - multi_turn_task_success     # built-in
+  - helpfulness                 # from custom_metrics
+  - agent_turn_count            # from custom_metrics
+
+thresholds:                     # optional; minimum mean score per metric
+  multi_turn_task_success: 0.8
+  helpfulness: 0.7
 
 custom_metrics:
-  - name: project_response_rubric
+  - name: helpfulness
     prompt_template: |
-      Rate the agent's response 1-5 for helpfulness and accuracy.
+      Check the final response against each claim. A claim passes only if the response clearly meets it.
+      1. It answers the question the user asked.
+      2. Every fact it states appears in a tool result in the trace.
+      3. It asks for a missing detail instead of guessing it.
       Prompt: {prompt}
       Final response: {response}
       Full trace (for tool-call and reasoning context): {agent_data}
-      Return JSON: {"score": <1|2|3|4|5>, "explanation": "<reason>"}
+      Return JSON: {"score": <fraction of claims met, 0 to 1>, "explanation": "<each failed claim and why>"}
     judge_model_sampling_count: 3
 
   - name: agent_turn_count
@@ -71,72 +48,60 @@ custom_metrics:
       def evaluate(instance):
           turns = (instance.get("agent_data") or {}).get("turns", [])
           return {'score': len(turns)}
-
-  - name: tool_call_count
-    execution: remote
-    custom_function: |
-      def evaluate(instance):
-          n = 0
-          for turn in (instance.get("agent_data") or {}).get("turns", []):
-              for event in turn.get("events", []):
-                  for part in (event.get("content") or {}).get("parts", []):
-                      if "function_call" in part:
-                          n += 1
-          return {'score': n}
 ```
 
-Metrics receive the eval case's `{prompt}`, `{response}`, and `{agent_data}` (and `{reference}` / `{context}` when the case populates them) — see SKILL.md's *Evaluation Configuration Schema → Agent trace field model* for details.
+The scaffolded `eval_config.yaml` ships a commented-out `thresholds:` block; uncomment it once you know the bar. It runs `custom_response_quality`, a local LLM judge in `response_quality.py` beside the config. It calls Gemini through `google-genai` with either `GEMINI_API_KEY` or ADC, and reads each case's `reference` when present. It scores 1 to 5 on one scale, not claims, and ignores `rubric_groups`. <!-- remove when the template judge scores claims --> To grade on the managed Eval Service instead, replace it with a built-in or a `prompt_template` metric.
 
-To make a custom metric gate the run, add it to the top-level `thresholds` map with a minimum mean score in the metric's own scale (e.g. `project_response_rubric: 4` for the 1-5 judge above). Only metrics with a threshold can fail on score, and a count like `agent_turn_count` usually shouldn't have one.
+## Fields a metric sees
 
-### Schema reference
+For traces from `eval generate` or `eval dataset synthesize`:
+- `{prompt}`: the user message, or the first user turn.
+- `{response}`: the agent's final text. In code metrics, `instance['response']` is `{"role": "model", "parts": [{"text": "..."}]}`.
+- `{agent_data}`: the full `turns` and `events` trace, for judging tool calls and intermediate steps.
 
-Each entry in `custom_metrics` must conform to one of two Gemini platform evaluation metric schemas. `custom_function` or `custom_function_file` selects the code-based schema (in-process by default, `CodeExecutionMetric` with `execution: remote`); otherwise it's `LLMMetric`. An entry that carries neither, and whose `name` is a built-in metric, is a *managed metric parameterization* instead (see below).
+`reference`, `context` and `rubric_groups` come only from what you write on the case; `eval generate` copies them onto the trace and never invents them. `rubric_groups` is not a placeholder; `dataset_schema.md`, *Per-case rubrics*, lists which metrics read it.
 
-#### Code Execution Metric (`CodeExecutionMetric`)
+## Built-in metrics
 
-Evaluates responses using custom Python code.
+`agents-cli eval metric list` prints the current set. "Single-turn" means the metric returns a 400 on a trace with 2 or more turns (`Single-turn metric '<name>_v1' received agent_eval_data with N turns`). Single-turn adaptive-rubric metrics grade the case's own `rubric_groups` when it has them.
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| `name` | yes | Unique identifier for the metric. |
-| `custom_function` | one of | Python source containing `def evaluate(instance):`. Receives an evaluation instance, returns a numeric score or a `{'score', 'explanation'}` dict. |
-| `custom_function_file` | one of | Path to a `.py` file containing `def evaluate(instance):`, **resolved relative to the eval config file's directory** (absolute paths honored). Keeps the metric a real, lintable/testable module instead of an inline blob. Mutually exclusive with `custom_function`. Works with both `execution` modes (for `remote`, the file's source is uploaded). |
-| `execution` | no | Where the function runs. `"local"` (default) — executed in the CLI process (and does not use the project's `.venv`); no GCP project or region required; **runs with the CLI's privileges**, so only use trusted code. `"remote"` — uploaded and executed inside the `CodeExecutionMetric` sandbox; requires a configured GCP project + region. |
+- Any trace, `rubric_groups` ignored: `multi_turn_task_success`, `multi_turn_trajectory_quality`, `multi_turn_tool_use_quality`.
+- Single-turn: `final_response_quality`, `final_response_reference_free` (500s without `rubric_groups`), `tool_use_quality` (needs `function_call` events), `general_quality` (start here for non-agent eval), `text_quality`, `instruction_following`, `hallucination`, `final_response_match` (needs `reference`), `grounding` (needs `context`), `safety`.
 
-Local `custom_function_file` metrics load with the file's directory on `sys.path` and `__file__` set, so they can import other modules in that directory as top-level imports. With `execution: remote`, only the single file's source text is uploaded.
+`multi_turn_general_quality` and `multi_turn_text_quality` need a `conversation_history` field that `eval generate` doesn't write, so they return a 400 on agent traces. Use `multi_turn_task_success` or `multi_turn_trajectory_quality`.
 
-> **Local metrics grade cases concurrently.** Build the client once per thread, never inside `evaluate()`, which re-does ADC and the TLS handshake every case. Per thread rather than per process: one client cannot serve several threads behind a client certificate. `tests/eval/response_quality.py` has the shape to copy.
+## Code metrics
 
-> **`evaluate()` can run up to five times for one case**, since transient failures are retried. Avoid side effects that must happen exactly once.
+Code metrics are Python whatever the project's language. Fields:
 
-**Minimal `custom_function_file` example** — point the metric at a sibling `.py` file instead of an inline blob:
+| Field | Meaning |
+|---|---|
+| `name` | Unique id |
+| `custom_function` | Inline Python defining `def evaluate(instance):`, returning a number or `{'score', 'explanation'}` |
+| `custom_function_file` | A `.py` file defining `evaluate`, resolved relative to the config file. Use instead of `custom_function` to keep the metric lintable and testable. Local runs load it as a module with `__file__` set and its directory on `sys.path`, so it can import sibling modules; with `execution: remote`, only the single file's source text is uploaded |
+| `execution` | `local` (default): runs in the CLI process (does not use the project's `.venv`) with its privileges, no project or region needed, so run only trusted code. `remote`: runs in the managed `CodeExecutionMetric` sandbox, needs a project and region, has no network |
 
-```yaml
-# tests/eval/eval_config.yaml
-metrics_to_run:
-  - turn_count
-custom_metrics:
-  - name: turn_count
-    custom_function_file: metrics.py   # resolved next to this config file
-```
+Gotchas:
+- Local metrics grade cases concurrently. Build a client once per thread, never inside `evaluate()`; `response_quality.py` shows the shape.
+- `evaluate()` can run up to 5 times for one case, because transient failures are retried. Keep side effects idempotent.
+
+A local LLM judge combines your own prompt with per-case criteria, and is the way to grade `rubric_groups` on multi-turn traces:
 
 ```python
-# tests/eval/metrics.py  (same directory as the config)
-def evaluate(instance):
-    turns = (instance.get("agent_data") or {}).get("turns", [])
-    return {"score": len(turns)}
-```
-
-Run with `agents-cli eval run --config tests/eval/eval_config.yaml`.
-
-**LLM judge in a custom function**: the way to combine your own judge prompt with per-case criteria, and how to grade multi-turn `rubric_groups`:
-
-```python
-# tests/eval/rubric_judge.py: keep execution local: the remote sandbox has no network
+# rubric_judge.py, referenced as custom_function_file; keep execution local
 import json
+import threading
 
 from google import genai
+
+_local = threading.local()
+
+
+def _client() -> genai.Client:
+    # One client per grading thread, as in response_quality.py
+    if getattr(_local, "client", None) is None:
+        _local.client = genai.Client()
+    return _local.client
 
 
 def evaluate(instance):
@@ -149,7 +114,7 @@ def evaluate(instance):
         f"Criteria: {rubrics}\nConversation: {json.dumps(instance['agent_data'])}\n"
         'Return JSON: {"score": <fraction of criteria met>, "explanation": "<what failed>"}'
     )
-    out = genai.Client().models.generate_content(
+    out = _client().models.generate_content(
         model="gemini-3.8-flash",
         contents=prompt,
         config={"response_mime_type": "application/json"},
@@ -157,23 +122,22 @@ def evaluate(instance):
     return json.loads(out.text)
 ```
 
-#### LLM-as-a-Judge Metric (`LLMMetric`)
+## LLM-judge metrics
 
-Evaluates responses using an LLM judge driven by a prompt template.
+| Field | Meaning |
+|---|---|
+| `name` | Unique id |
+| `prompt_template` | Judge prompt using `{prompt}`, `{response}`, `{agent_data}`, and `{reference}` or `{context}` when the case has them |
+| `judge_model` | Judge model, for example `gemini-3.8-flash` |
+| `judge_model_sampling_count` | Samples per score, 1 to 32; built-in and code metrics ignore it |
+| `judge_model_system_instruction` | System instruction for the judge |
+| `judge_model_generation_config` | Generation config, for example `temperature` |
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| `name` | yes | Unique identifier for the metric. |
-| `prompt_template` | yes | Prompt template used by the judge model. With agents-cli's file-based `EvaluationDataset` use `{prompt}`, `{response}`, and `{agent_data}` (the full trajectory). `{reference}` and `{context}` resolve only when the eval case has those fields populated. |
-| `rubric_group_name` | n/a | **Rejected by agents-cli.** It makes the service demand rubric verdicts a custom prompt cannot emit (`400 No rubric verdicts found in LLM response`). Grade `rubric_groups` with a managed metric plus `metric_spec_parameters.rubric_group_key`. |
-| `judge_model` | no | Judge model (e.g., `gemini-3.8-flash`). |
-| `judge_model_sampling_count` | no | Number of judge samples to compute the score (1–32). |
-| `judge_model_system_instruction` | no | System instruction for the judge model. |
-| `judge_model_generation_config` | no | Generation config for the judge LLM (e.g., `temperature`). |
+agents-cli rejects `rubric_group_name`: the service then demands rubric verdicts a custom prompt can't emit. Grade `rubric_groups` with a built-in plus `rubric_group_key` instead.
 
-#### Managed Metric Parameters (`metric_spec_parameters`)
+## Built-in metric parameters
 
-Parameters for a built-in metric, passed through a `custom_metrics` entry that has no `prompt_template` and no `custom_function`. Use a metric ID from the tables above. `rubric_group_key` picks which of the case's `rubric_groups` to grade against, and is required only when a case defines more than one.
+A `custom_metrics` entry with a built-in name and neither `prompt_template` nor a function passes `metric_spec_parameters` to that built-in. `rubric_group_key` picks which of the case's `rubric_groups` to grade, and is required only when a case has more than one.
 
 ```yaml
 metrics_to_run:
@@ -183,3 +147,11 @@ custom_metrics:
     metric_spec_parameters:
       rubric_group_key: case_criteria
 ```
+
+## Eval region
+
+`eval run`, `eval grade`, `eval submit` and `eval results` grade at `global`, not the manifest region; `eval analyze` is `global` only. Pass `--region` for data residency. An unsupported region fails with `400 FAILED_PRECONDITION: Unsupported region for Vertex Evaluation Service`.
+
+Local inference (`eval generate` without `--url`, `eval dataset synthesize`) reads `GOOGLE_CLOUD_LOCATION` from the agent's `.env` and takes no `--region`.
+
+No eval region meets your residency rules? Grade with local code metrics (`custom_function`, `execution: local`). They need no region, and the function can call an LLM judge in a compliant region.

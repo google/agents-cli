@@ -1,63 +1,22 @@
-# Coding Agent Guide
+# Coding agent guide
 
-## Prerequisites
+This project was scaffolded by agents-cli. The agent code lives in `{{cookiecutter.agent_directory}}/`, and `agents-cli info` prints the project's language and deployment target.
 
-Install the CLI (one-time):
-```bash
-uv tool install google-agents-cli
-```
-
----
-
-## Development Phases
-
-### Phase 1: Understand Requirements
-Before writing any code, understand the project's requirements, constraints, and success criteria.
-
-### Phase 2: Build and Implement
-Implement agent logic in `{{cookiecutter.agent_directory}}/`. Use `agents-cli playground` for interactive testing. Iterate based on user feedback.
-
-### Phase 3: The Evaluation Loop (Main Iteration Phase)
-Start with 1-2 eval cases, run `agents-cli eval run`, iterate by making changes and rerunning it until satisfied. Expect 5-10+ iterations. Once you have a baseline, reach for `agents-cli eval compare` (regression diffs), `agents-cli eval analyze` (cluster failure modes), and `agents-cli eval optimize` (auto-tune prompts). See the **Evaluation Guide** for metrics, dataset schema, LLM-as-judge config, and common gotchas.
-
-### Phase 4: Pre-Deployment Tests
-Run `uv run pytest tests/unit tests/integration`. Fix issues until all tests pass.
-
-### Phase 5: Deploy to Dev
-**Requires explicit human approval.** Run `agents-cli deploy` only after user confirms. See the **Deployment Guide** for details.
-
-### Phase 6: Production Deployment
-Ask the user: Option A (simple single-project) or Option B (full CI/CD pipeline with `agents-cli infra cicd`).
-
-## Development Commands
-
-| Command | Purpose |
-|---------|---------|
-| `agents-cli playground` | Interactive local testing |
-| `uv run pytest tests/unit tests/integration` | Run unit and integration tests |
-| `agents-cli eval dataset synthesize` | Synthesize multi-turn eval scenarios for your agent |
-| `agents-cli eval run` | Run the agent over the eval dataset and grade the traces |
-| `agents-cli eval generate` / `agents-cli eval grade` | Decoupled form: produce traces, then grade them |
-| `agents-cli eval compare` | Compare two grade-results files (regression check) |
-| `agents-cli eval analyze` | Cluster failure modes from grade results |
-| `agents-cli eval metric list` | List built-in metrics available in the SDK |
-| `agents-cli eval optimize` | Auto-tune agent prompts using eval data |
-| `agents-cli lint` | Check code quality |
-| `agents-cli infra single-project` | Set up project infrastructure (Terraform) |
-| `agents-cli deploy` | Deploy to dev |
-| `agents-cli scaffold enhance` | Add deployment target or CI/CD to project |
-| `agents-cli scaffold upgrade` | Upgrade project to latest version |
-
----
-
-## Operational Guidelines for Coding Agents
-
-- **Code preservation**: Only modify code directly targeted by the user's request. Preserve all surrounding code, config values (e.g., `model`), comments, and formatting.
-- **NEVER change the model** unless explicitly asked.
-- **Model 404 errors**: Fix `GOOGLE_CLOUD_LOCATION` (e.g., `global` instead of `us-east1`), not the model name.
-{% if 'adk' in cookiecutter.tags -%}
-- **ADK tool imports**: Import the tool instance, not the module: `from google.adk.tools.load_web_page import load_web_page`
-{% endif -%}
-- **Run Python with `uv`**: `uv run python script.py`. Run `agents-cli install` first.
-- **Stop on repeated errors**: If the same error appears 3+ times, fix the root cause instead of retrying.
-- **Terraform conflicts** (Error 409): Use `terraform import` instead of retrying creation.
+- Resuming? Read `.agents-cli-spec.md` first: it is the approved spec.
+- Before each stage, call the Skill tool with the matching agents-cli skill: `google-agents-cli-workflow` to plan a new capability (memory, OAuth, triggers, sub-agents); `google-agents-cli-scaffold` to create, scaffold or upgrade the project; `google-agents-cli-eval` to evaluate it; `google-agents-cli-deploy` to deploy, add a deployment target or CI/CD, or provision infrastructure; `google-agents-cli-observability` to observe it; `google-agents-cli-publish` to publish it.
+{%- if 'adk' in cookiecutter.tags %} For ADK API code, call the Skill tool with `google-agents-cli-adk-code`.{% endif %} No Skill tool: read that skill's `SKILL.md` instead.
+{%- if 'adk' in cookiecutter.tags %}
+- `{{cookiecutter.agent_directory}}/agent.py` exports `root_agent` and `app = App(root_agent=root_agent, name="{{cookiecutter.agent_package}}")`: `run`, eval and `scaffold enhance` need both names.
+{%- endif %}
+- Tools you write go in their own module beside the agent file (`tools.py`) and return bad input, missing data and no match as results the model can explain, not exceptions.
+- Change only what was asked. Keep config values, comments, formatting, `.env` entries and the files the template generated: they wire serving, sessions and A2A.
+- Keep the model the code names unless the user asks to change it. On a model 404, set `GOOGLE_CLOUD_LOCATION` in `.env` (try `global`) and keep the model name.
+- Smoke-test each change with `agents-cli run "<prompt>"`. Check behavior with `agents-cli eval run`, not with unit tests that assert on model output.
+- The eval dataset and config are already in `tests/eval/`. Start with 1-2 cases and expect 5-10 or more fix-and-rerun iterations.
+- Before any deploy: rerun `agents-cli eval run`, paste every case's score, ask "Ready to deploy to dev?" and wait for an explicit yes. Judge by the scores: the exit code only gates on configured thresholds and errored cases.
+- Ask before creating or pushing to a git repository, and before deleting a deployment or cloud data.
+- Before any `--apply` or `terraform apply`, show the user the plan summary and wait for an explicit yes: `infra single-project --apply` and `infra cicd --apply` run `terraform apply -auto-approve`.
+- API keys and secrets go in Secret Manager. Infrastructure goes in Terraform.
+- A Terraform 409 or "already exists" means `terraform import`, not a new resource.
+- `agents-cli <command> --help` is authoritative, and its last line names the source file that implements the command.
+- Run Python with `uv run`, after `agents-cli install`. Run `uv run pytest tests/unit tests/integration` before deploying.

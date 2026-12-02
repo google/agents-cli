@@ -1,53 +1,64 @@
-# Cloud Run Infrastructure
+# Cloud Run
 
-> **Assumes `/google-agents-cli-scaffold` scaffolding.** If your project isn't scaffolded yet, see `/google-agents-cli-scaffold` first.
+## Service settings
 
-## Scaling & Resource Defaults
+The scaffold writes the service to `deployment/terraform/single-project/service.tf` (and `cicd/service.tf`). Read it for the current values of `cpu_idle` (CPU allocation), `min_instance_count` (cold starts), `max_instance_request_concurrency` and `session_affinity`. `agents-cli deploy` takes the same knobs as flags; `agents-cli deploy --help` lists them with defaults.
 
-Agents CLI scaffolds Cloud Run infrastructure in `deployment/terraform/single-project/service.tf` (and the `cicd/` variant). Check that file for current resource limits, scaling configuration, concurrency, and session affinity settings.
+Requests or connections that outlive the 300s default need `--timeout` (up to 3600). An existing service keeps its timeout when the flag is unset.
 
-Key settings to be aware of: `cpu_idle` (CPU allocation strategy), `min_instance_count` (cold start avoidance), `max_instance_request_concurrency` (concurrency per instance), and `session_affinity` (sticky routing).
+For a `gcloud run deploy` option `deploy` doesn't expose, run `agents-cli deploy --dry-run`, copy the printed `gcloud` command and add the option.
 
-For how to size cpu/memory/workers/concurrency together (and avoid OOM), see **Sizing a deployment** in the `/google-agents-cli-deploy` skill.
+## Sizing
 
-## Dockerfile
+Scale `--concurrency`, `--memory` and `--max-instances` together. Each in-flight request holds its context in memory, so raising concurrency without memory is the usual OOM cause. Tune with the scaffolded load test: high max latency means more concurrency, OOM restarts mean more memory or less concurrency.
+
+```bash
+agents-cli deploy --cpu 4 --concurrency 16 --memory 16Gi --max-instances 20
+```
+
+## Image and endpoints
 
 Without `--image`, `agents-cli deploy` runs a source deploy (`gcloud run deploy --source .`): it uploads the project to a `run-sources-*` bucket, Cloud Build builds the `Dockerfile` into the `cloud-run-source-deploy` Artifact Registry repository, and the console shows the deployment type as Source. Pass `--image` with a prebuilt image for a Container deploy.
 
-Scaffolded projects include a `Dockerfile`:
-* Python uses a single-stage build with `uv` for dependency management.
-* Go uses a multi-stage build — a `golang` builder image compiles the binary, which is copied into a slim runtime image.
+The project-root `Dockerfile` builds the image: a single-stage `uv` build for Python, a multi-stage build for Go. A Python project serves `uvicorn app.fast_api_app:app` on port 8080; a Go project serves the binary from `main.go`. Check those files for the routes.
 
-Check the project root `Dockerfile` for the exact configuration.
+## Sessions
 
-## Served Endpoints
+When the framework's template offers a session store, it's picked when the target is added; the framework's skill lists the options (on ADK, `--session-type`: in memory, Cloud SQL or managed sessions).
 
-A scaffolded Python project serves `uvicorn app.fast_api_app:app` on port 8080; a Go project serves the binary built from `main.go`. Which routes that app exposes depends on the framework, so check `app/fast_api_app.py` or `main.go`.
+Cloud SQL deployed without Terraform (for example `gcloud run deploy --add-cloudsql-instances`) needs `roles/cloudsql.client` on the runtime service account, or connections fail with `cloudsql.instances.get` errors. Terraform-managed setups grant it already.
 
-> **ADK projects.** The app serves the ADK HTTP surface (`/run_sse`, `/apps/...`) plus A2A (JSON-RPC + agent card — A2A is built into every ADK agent). A2A differs between languages — Python and TypeScript serve both under `/a2a/{app_name}`; Go serves the agent card at the root (`/.well-known/agent-card.json`) and JSON-RPC under `/a2a/` (`/a2a/v1/invoke`, plus `/a2a/invoke` for the v0 protocol); Java and Kotlin serve the agent card at the root and JSON-RPC at `/a2a/remote/v1/message:send`, which takes only the non-streaming `message/send` method.
+## Auth, ingress and IAP
 
-## Session Types
+The service deploys with `--no-allow-unauthenticated`, so every request needs an identity token. `agents-cli run --url` mints one. For curl, send `Authorization: Bearer $(gcloud auth print-identity-token)`. A 403 while testing usually means the header is missing.
 
-> **ADK projects.** The session wiring below (`shared://session`, `app_utils/services.py`) is ADK scaffold behavior. The Cloud SQL infrastructure it uses is framework-agnostic.
+To test through a local proxy:
 
-| Type | Configuration | Use Case |
-|------|--------------|----------|
-| **In-memory** | Default (`shared://session` resolved by `app_utils/services.py` (in-memory)) | Local dev only; lost on instance restart |
-| **Cloud SQL** | `--session-type cloud_sql` at scaffold time | Production persistent sessions (Postgres 15, IAM auth) |
-| **Agent Runtime in Gemini platform** | Managed sessions (`agentengine://{resource_name}`) | When using Agent Runtime as session backend |
+```bash
+gcloud run services proxy SERVICE_NAME --region REGION --project PROJECT
+# in another shell
+agents-cli run --url http://127.0.0.1:8080 --mode a2a "Hello"
+```
 
-The concrete session URI for `cloud_sql` / `agent_platform_sessions` is now built inside `app_utils/services.py`, not `fast_api_app.py`.
+Ingress defaults to `all`. Restrict it with `agents-cli deploy --ingress internal` (VPC only) or `--ingress internal-and-cloud-load-balancing` (VPC plus Cloud Load Balancing); projects whose org policy `constraints/run.allowedIngress` rejects `all` need one of these. The `run.app` URL, and `gcloud run services proxy` which goes through it, then answer 404 from outside the VPC. Update `ingress` in `service.tf` too when Terraform owns the service, or `terraform apply` resets it.
 
-Cloud SQL session infrastructure (instance, database, Cloud SQL Unix socket volume mount) is configured in `deployment/terraform/single-project/service.tf`.
+`agents-cli deploy --iap` puts Identity-Aware Proxy in front of the service, so only authorized Google accounts reach it. Manage access in the [IAP settings](https://cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run#manage_user_or_group_access).
 
-> **Manual Deployment Warning:** When using Cloud SQL without Terraform (e.g., direct `gcloud run deploy` with `--add-cloudsql-instances`), you MUST manually grant `roles/cloudsql.client` to the runtime service account, otherwise the connection will fail with authorization errors.
+VPC connectors aren't configured. Add them in custom Terraform (`references/terraform.md`).
 
-## Network & Ingress
+## Rollback
 
-Default ingress is `all`. `agents-cli deploy --ingress internal` (VPC only) or `--ingress internal-and-cloud-load-balancing` (VPC plus Cloud Load Balancing) restricts it; projects whose org policy `constraints/run.allowedIngress` rejects `all` need one of these. The `run.app` URL, and `gcloud run services proxy` which goes through it, then answer 404 from outside the VPC.
+The main path is git: fix, commit and push, and CI/CD deploys through staging to prod. For an immediate rollback, shift traffic to an earlier revision:
 
-The generated `service.tf` sets `ingress = "INGRESS_TRAFFIC_ALL"`, so change it too when you deploy with `--ingress`, or `terraform apply` resets it.
+```bash
+gcloud run revisions list --service=SERVICE_NAME --region=REGION
+gcloud run services update-traffic SERVICE_NAME --to-revisions=REVISION_NAME=100 --region=REGION
+```
 
-IAP (Identity-Aware Proxy) can be enabled by running `agents-cli deploy --iap` (Cloud Run only), which adds Google identity authentication without code changes. IAP is configured by the deploy flag, not by a generated Terraform variable.
+## Troubleshooting
 
-VPC connectors are not configured by default. Add them in custom Terraform if needed for private resource access (see `references/terraform-patterns.md`).
+| Symptom | Fix |
+|---|---|
+| Slow cold starts | `min_instance_count > 0` in `service.tf`, or `deploy --min-instances 1` |
+| 503 errors | Check memory and CPU limits, raise max instances, read the crash logs |
+| Agent not responding | `gcloud logging read "resource.type=cloud_run_revision AND resource.labels.service_name=SERVICE" --project=PROJECT --limit=50` |

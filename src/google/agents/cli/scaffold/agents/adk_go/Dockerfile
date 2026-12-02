@@ -49,12 +49,15 @@ RUN if [ -n "$AGENT_GATEWAY_ROOT_CERTIFICATES" ]; then \
 {%- endif %}
 
 # Runtime stage
-FROM gcr.io/distroless/static-debian12
+FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /agent /agent
 
 ARG COMMIT_SHA=""
 ENV COMMIT_SHA=${COMMIT_SHA}
+
+ARG AGENT_VERSION=0.0.0
+ENV AGENT_VERSION=${AGENT_VERSION}
 
 {%- if cookiecutter.agent_gateway %}
 

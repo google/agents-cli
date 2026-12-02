@@ -1,107 +1,77 @@
-# Evaluation Dataset Schema
+# Eval dataset schema
 
-Canonical formats for evaluation datasets in the Gemini platform evaluation
-SDK. The summary below covers the type tree as of the version this skill
-targets — for the live, authoritative definitions see the public SDK source:
-[`types/evals.py`](https://github.com/googleapis/python-aiplatform/blob/main/agentplatform/_genai/types/evals.py)
-and [`types/common.py`](https://github.com/googleapis/python-aiplatform/blob/main/agentplatform/_genai/types/common.py).
+- [Two kinds of dataset](#two-kinds-of-dataset)
+- [Types](#types)
+- [Single-turn case](#single-turn-case)
+- [Multi-turn and multi-agent case](#multi-turn-and-multi-agent-case)
+- [Per-case rubrics](#per-case-rubrics)
+- [Common mistakes](#common-mistakes)
 
-## Core Types
+The format is the Gemini platform eval SDK's `EvaluationDataset`. The authoritative definitions are in [`types/evals.py`](https://github.com/googleapis/python-aiplatform/blob/main/agentplatform/_genai/types/evals.py) and [`types/common.py`](https://github.com/googleapis/python-aiplatform/blob/main/agentplatform/_genai/types/common.py).
+
+## Two kinds of dataset
+
+- Inference input, for `eval generate` and `eval run`: each case has either a top-level `prompt` (one user message), or `agent_data` whose turns end with a user message (prior turns are history; the agent answers the last one). You write these.
+- Grading input, for `eval grade`: complete traces with the agent's replies and tool calls. `eval generate` and `eval dataset synthesize` write these; you don't.
+
+`eval generate` runs each case in a new session, all under one fixed user ID (`eval-cli-user`), several cases at a time (`--concurrency`). So user-scoped state (ADK: `user:` keys), memory and per-user files one case writes are visible to the others. Keep cases independent of that, and test memory across sessions in its own dataset run with `--concurrency 1`.
+
+## Types
 
 ```
 EvaluationDataset
-└── eval_cases: list[EvalCase]       # List of evaluation cases
+└── eval_cases: list[EvalCase]
 
 EvalCase
-├── prompt: Content                          # Single-turn: the user query
-├── responses: list[ResponseCandidate]       # Single-turn: model response(s); list to support multi-candidate eval
-├── reference: ResponseCandidate             # Ground truth, needed by `final_response_match`
-├── context: str | Content                   # Source text, needed by `grounding`
-├── agent_data: AgentData                    # Multi-turn: full conversation trajectory
-├── rubric_groups: dict[str, RubricGroup]    # Per-case rubrics; graded by managed rubric metrics
-└── (extra fields allowed)                   # Custom fields for custom metrics
+├── eval_case_id: str
+├── prompt: Content                       # single-turn user query
+├── responses: list[ResponseCandidate]    # single-turn model response(s)
+├── reference: ResponseCandidate          # ground truth, for final_response_match
+├── context: str | Content                # source text, for grounding
+├── agent_data: AgentData                 # multi-turn trajectory
+├── rubric_groups: dict[str, RubricGroup] # per-case rubrics
+└── (extra fields allowed)                # for custom metrics
 
 ResponseCandidate
-└── response: Content                # The actual Content (role + parts)
+└── response: Content
 
 AgentData
-├── agents: dict[str, AgentConfig]   # Agent definitions
-└── turns: list[ConversationTurn]    # Ordered conversation turns
+├── agents: dict[str, AgentConfig]
+└── turns: list[ConversationTurn]
 
 ConversationTurn
-├── turn_index: int                  # 0-based turn number
-└── events: list[AgentEvent]         # Events within this turn
+├── turn_index: int                       # 0-based
+└── events: list[AgentEvent]
 
 AgentEvent
-├── author: str                      # "user", agent_id, or "tool"
-└── content: Content                 # Content with role and parts
+├── author: str                           # "user", an agent id, or "tool"
+├── content: Content
+└── state_delta: dict[str, Any]           # session state to seed
 ```
 
-> **Note on `responses` and `reference`.** Both wrap a `Content` inside a `ResponseCandidate` object. So a single-turn case writes `"responses": [{"response": {"role": "model", "parts": [...]}}]` and `"reference": {"response": {"role": "model", "parts": [...]}}` — NOT a bare `Content`. `prompt` and `agent_data.turns[].events[].content` are bare `Content` (not wrapped).
+In inference input, `eval generate` seeds every event's `state_delta` into the case's new session before it sends the last user message, so instructions and tools that read session state see it (on ADK, a `{key}` in the instruction). Put state on the first event of `agent_data.turns`; a single-turn case that needs state uses a one-turn `agent_data` whose user event carries `state_delta`, not `prompt`. On ADK, check the framework skill's eval notes first: ADK 2.11 servers reject seeded state. <!-- remove when eval generate seeds state as session state -->
 
-## Single-Turn Dataset
+`responses` and `reference` wrap a `Content` in a `ResponseCandidate`: `"reference": {"response": {"role": "model", "parts": [...]}}`. `prompt` and event `content` are bare `Content`.
 
-For simple prompt-response evaluation (e.g., QA, summarization).
+## Single-turn case
 
 ```json
 {
   "eval_cases": [
     {
       "eval_case_id": "capital_of_france",
-      "prompt": {
-        "role": "user",
-        "parts": [{"text": "What is the capital of France?"}]
-      },
-      "responses": [
-        {
-          "response": {
-            "role": "model",
-            "parts": [{"text": "The capital of France is Paris."}]
-          }
-        }
-      ],
-      "reference": {
-        "response": {
-          "role": "model",
-          "parts": [{"text": "Paris"}]
-        }
-      }
-    },
-    {
-      "eval_case_id": "summarize_article",
-      "prompt": {
-        "role": "user",
-        "parts": [{"text": "Summarize this article: ..."}]
-      },
-      "responses": [
-        {
-          "response": {
-            "role": "model",
-            "parts": [{"text": "The article discusses..."}]
-          }
-        }
-      ]
+      "prompt": {"role": "user", "parts": [{"text": "What is the capital of France?"}]},
+      "reference": {"response": {"role": "model", "parts": [{"text": "Paris"}]}}
     }
   ]
 }
 ```
 
-### Required fields by metric type
+`eval generate` fills `responses`. Add `reference` only for `final_response_match` or a judge that reads it.
 
-| Metric category | Required fields |
-|---|---|
-| Predefined (single-turn) | `prompt`, `responses` |
-| Computation-based | `responses`, `reference` |
-| Translation | `prompt` (source), `responses`, `reference` |
-| Custom LLM/code | Fields referenced in your template/function |
+## Multi-turn and multi-agent case
 
-## Multi-Turn / Multi-Agent Dataset
-
-For evaluating multi-turn agent conversations, including systems with
-multiple collaborating agents and tool calls. The `agents` map declares
-all participating agents; `turns` is the chronological conversation,
-where each `event` author is `"user"`, an agent ID from the `agents`
-map, or `"tool"`.
+`agents` declares every participant; `turns` is the conversation in order. For one agent, keep one entry in `agents`.
 
 ```json
 {
@@ -110,78 +80,23 @@ map, or `"tool"`.
       "eval_case_id": "flight_booking_via_specialist",
       "agent_data": {
         "agents": {
-          "router": {
-            "agent_id": "router",
-            "agent_type": "RouterAgent",
-            "instruction": "Route requests to the appropriate specialist."
-          },
-          "flight_bot": {
-            "agent_id": "flight_bot",
-            "agent_type": "SpecialistAgent",
-            "instruction": "Search and book flights.",
-            "tools": [{
-              "function_declarations": [{
-                "name": "search_flights",
-                "description": "Search flights by destination",
-                "parameters": {
-                  "type": "OBJECT",
-                  "properties": {
-                    "destination": {"type": "STRING"}
-                  }
-                }
-              }]
-            }]
-          }
+          "router": {"agent_id": "router", "instruction": "Route requests to the right specialist."},
+          "flight_bot": {"agent_id": "flight_bot", "instruction": "Search and book flights."}
         },
         "turns": [
           {
             "turn_index": 0,
             "events": [
-              {
-                "author": "user",
-                "content": {
-                  "parts": [{"text": "Book a flight to NYC"}]
-                }
-              },
-              {
-                "author": "router",
-                "content": {
-                  "parts": [{"text": "Routing to flight_bot."}]
-                }
-              }
+              {"author": "user", "content": {"parts": [{"text": "Book a flight to NYC"}]}},
+              {"author": "router", "content": {"parts": [{"text": "Routing to flight_bot."}]}}
             ]
           },
           {
             "turn_index": 1,
             "events": [
-              {
-                "author": "flight_bot",
-                "content": {
-                  "parts": [{
-                    "function_call": {
-                      "name": "search_flights",
-                      "args": {"destination": "NYC"}
-                    }
-                  }]
-                }
-              },
-              {
-                "author": "flight_bot",
-                "content": {
-                  "parts": [{
-                    "function_response": {
-                      "name": "search_flights",
-                      "response": {"flights": [{"id": "AA123", "price": 320}]}
-                    }
-                  }]
-                }
-              },
-              {
-                "author": "flight_bot",
-                "content": {
-                  "parts": [{"text": "Found AA123 to NYC for $320."}]
-                }
-              }
+              {"author": "flight_bot", "content": {"parts": [{"function_call": {"name": "search_flights", "args": {"destination": "NYC"}}}]}},
+              {"author": "flight_bot", "content": {"parts": [{"function_response": {"name": "search_flights", "response": {"id": "AA123", "price": 320}}}]}},
+              {"author": "flight_bot", "content": {"parts": [{"text": "Found AA123 to NYC for $320."}]}}
             ]
           }
         ]
@@ -191,46 +106,45 @@ map, or `"tool"`.
 }
 ```
 
-For a single-agent multi-turn case, omit the extra agent definitions
-and use one entry in `agents`.
+As inference input, end `turns` on a user event.
 
-## Per-Case Rubrics (`rubric_groups`)
+## Per-case rubrics
 
-`EvalCase.rubric_groups` attaches case-specific criteria, graded one pass/fail verdict per rubric by a managed rubric metric (see `metrics-guide.md`). Write them on the inference-input dataset; `eval generate` carries them onto the trace.
+`rubric_groups` attaches criteria to one case. A managed rubric metric grades each rubric pass or fail, and the score is the fraction passed. Write them on the inference dataset; `eval generate` carries them onto the trace.
 
 ```json
 {
-  "eval_cases": [
-    {
-      "eval_case_id": "booking_confirmation",
-      "prompt": {"role": "user", "parts": [{"text": "Book my flight to Paris."}]},
-      "rubric_groups": {
-        "booking_rubrics": {
-          "rubrics": [
-            {"rubric_id": "confirmation_check", "content": {"property": {"description": "The model must confirm the booking and provide a reference number."}}}
-          ]
-        }
-      }
+  "eval_case_id": "booking_confirmation",
+  "prompt": {"role": "user", "parts": [{"text": "Book my flight to Paris."}]},
+  "rubric_groups": {
+    "booking_rubrics": {
+      "rubrics": [
+        {"rubric_id": "confirmation_check", "content": {"property": {"description": "The model must confirm the booking and provide a reference number."}}}
+      ]
     }
-  ]
+  }
 }
 ```
 
-List a managed rubric metric in `metrics_to_run`; with more than one group per case, select it with `metric_spec_parameters.rubric_group_key` (see *Managed Metric Parameters* in `metrics-guide.md`). Results carry `rubric_verdicts` per metric (`evaluated_rubric.rubric_id`, `verdict`, `reasoning`); the score is the fraction passed.
+List the metric in `metrics_to_run`. With more than one group per case, select one with `rubric_group_key` (`metrics-guide.md`, *Built-in metric parameters*). Results carry `rubric_verdicts` per metric.
+
+Which metrics read `rubric_groups`:
+- Single-turn managed rubric metrics, such as `final_response_quality`, grade them. They return a 400 on a case with 2 or more turns.
+- `multi_turn_task_success`, `multi_turn_trajectory_quality` and `multi_turn_tool_use_quality` accept multi-turn cases but ignore `rubric_groups` (`multi_turn_task_success` accepts the key and grades its own rubrics).
+- The scaffolded `custom_response_quality` judge ignores them.
+- On a multi-turn case, only a local code metric that reads `instance['rubric_groups']` grades them (`metrics-guide.md`, *Code metrics*, has one).
 
 Service constraints:
+- A key missing from the case: 400 `rubric_group_key '<name>' not found in instance.rubric_groups`.
+- Several groups and no key: 400 `Multiple rubric groups provided in instance but no rubric_group_key specified in metric spec`.
+- Metrics apply to every case, so keep single-turn and multi-turn cases in separate dataset and config pairs.
 
-- 400 when the key is not on the case: `rubric_group_key '<name>' not found in instance.rubric_groups`.
-- 400 with more than one group and no key: `Multiple rubric groups provided in instance but no rubric_group_key specified in metric spec`.
-- Single-turn only: a single-turn metric on a multi-turn trace 400s with `Single-turn metric '<name>_v1' received agent_eval_data with N turns`, and `multi_turn_task_success` accepts the key but grades its own rubrics (hash IDs). Grade multi-turn criteria with a local `custom_function_file` judge (`metrics-guide.md`); it receives `rubric_groups` in `instance`.
-- Metrics apply to every case, so split single-turn and multi-turn cases into separate dataset + config pairs.
-
-## Common Mistakes
+## Common mistakes
 
 | Mistake | Fix |
 |---|---|
-| Using `role="assistant"` | Use `role="model"` (Gemini platform convention) |
-| Missing `turn_index` | Always set sequential 0-based indices |
-| Tool response without `function_response` | Wrap in a `function_response` part |
-| Using `prompt` field for multi-turn | Use `agent_data` with the full trajectory |
-| Mixing `prompt` and `agent_data` in one case | Use one or the other per `EvalCase` |
+| `role="assistant"` | `role="model"` |
+| Missing `turn_index` | Sequential, 0-based |
+| Tool output as text | Wrap it in a `function_response` part |
+| `prompt` for a multi-turn case | `agent_data` with the turns |
+| `prompt` and `agent_data` in one case | One or the other |

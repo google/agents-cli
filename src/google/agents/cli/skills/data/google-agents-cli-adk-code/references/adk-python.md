@@ -1,391 +1,89 @@
-# ADK Python Cheatsheet
+# ADK Python API
 
-## 1. Core Concepts & Project Structure
+Checked against `google-adk` 2.11.0, the version the scaffold lock pins. Items marked 2.x are newer than most training data.
 
-### Essential Primitives
+## Contents
 
-*   **`Agent`**: The core intelligent unit. Can be `LlmAgent` (LLM-driven) or `BaseAgent` (custom/workflow).
-*   **`Tool`**: Callable function providing external capabilities (`FunctionTool`, `AgentTool`, etc.).
-*   **`Session`**: A stateful conversation thread with history (`events`) and short-term memory (`state`).
-*   **`State`**: Key-value dictionary within a `Session` for transient conversation data.
-*   **`Runner`**: The execution engine; orchestrates agent activity and event flow.
-*   **`Event`**: Atomic unit of communication; carries content and side-effect `actions`.
+1. Agents and composition
+2. Delegation and task mode (2.x)
+3. Models
+4. Tools
+5. Human in the loop
+6. State, sessions, artifacts, memory
+7. Cost levers
+8. Callbacks and plugins
+9. A2A and A2UI
+10. Event-driven agents
+11. Managed agents (2.4+)
+12. Forcing a tool call
 
-### Standard Project Layout
+## 1. Agents and composition
 
-```text
-your_project_root/
-├── <agent_name>/ or app/    # Agent code directory
-│   ├── __init__.py
-│   ├── agent.py            # Contains root_agent definition
-│   ├── tools.py            # Custom tool functions
-│   └── .env                # Environment variables
-├── tests/
-│   ├── eval/
-│   │   ├── eval_config.yaml    # Eval criteria and thresholds
-│   │   └── datasets/           # Eval datasets (JSON)
-│   ├── integration/
-│   └── unit/
-└── pyproject.toml or requirements.txt
-```
+`Agent` is an alias of `LlmAgent` (`google.adk.agents`). A parent reads a sub-agent's `description` to decide whether to delegate.
 
----
+- `{key}` in an instruction reads session state and raises `KeyError` when the key is missing; `{key?}` substitutes an empty string. Initialize required keys in a `before_agent_callback` (section 8). For literal braces write `\{key}` or `${key}` (2.10+, kept as written, backslash included); `{{key}}` still substitutes.
+- `output_schema=MyModel` (Pydantic) works alongside `tools`. A `gemini-*` model on Gemini platform enforces the schema natively; elsewhere ADK adds a `set_model_response` tool for the final answer. `ctx.state[output_key]` then holds a dict. If the model keeps calling its tool instead of answering, stop tool calls once the tool results it needs are in the request (a `before_model_callback` that sets `tool_config` to `mode="NONE"`, as section 12 sets `"ANY"`), or split the tool step and the typed answer into two agents.
+- Rules that steer the model's decisions (scope, what counts as an answer, what to refuse) belong in its instruction even when a tool, callback or node also checks them; fixed rules go in `static_instruction` (section 7).
+- `SequentialAgent`, `ParallelAgent` and `LoopAgent` are deprecated in 2.x in favor of a graph `Workflow` (`adk-python-workflows.md`); start new code on `Workflow`. The edges, with `START` and `JoinNode` from `google.adk.workflow`:
+  - chain: `[(START, a), (a, b), (b, c)]`
+  - fan-out with join: `[(START, (a, b)), ((a, b), join), (join, c)]`, where `join = JoinNode(name="join")`
+  - loop: `[(START, step), (step, check), (check, step, "again"), (check, done, "exit")]`
 
-## 2. Agent Definitions (`LlmAgent`)
+  Keep the old agents only for an orchestrated block that must sit under an `LlmAgent` as a sub-agent: a `Workflow` can't be an `LlmAgent` sub-agent yet.
 
-### Basic Setup
+An agent instance can have only one parent. Build sub-agents with factory functions and call them: `sub_agents=[create_researcher()]`. A module-level instance reused in two trees raises "agent already has a parent"; passing the function itself raises `ValidationError: Input should be a valid dictionary or instance of BaseAgent`.
+
+## 2. Delegation and task mode (2.x)
+
+- `sub_agents=[...]`: the model transfers control to a sub-agent, chosen by its `description`.
+- `AgentTool(agent)` (`from google.adk.tools import AgentTool`): call an agent as a tool; the parent keeps control.
+- Task mode: set `mode` on a sub-agent for schema-typed delegation. The coordinator gets a `request_task_{name}` tool; the sub-agent returns typed output through an injected `finish_task` tool.
 
 ```python
-from google.adk.agents import Agent
+from pydantic import BaseModel
 
-def get_weather(city: str) -> dict:
-    """Returns weather for a city."""
-    return {"status": "success", "weather": "sunny", "temp": 72}
+class ResearchOutput(BaseModel):
+    summary: str
 
-my_agent = Agent(
-    name="weather_agent",
+researcher = Agent(
+    name="researcher",
     model="gemini-3.8-flash",
-    instruction="You help users check the weather. Use the get_weather tool.",
-    description="Provides weather information.",  # Important for multi-agent delegation
-    tools=[get_weather]
+    mode="task",                        # 'chat' (default) | 'task' | 'single_turn'
+    output_schema=ResearchOutput,
+    description="Researches a topic.",  # required for delegation
+    instruction="Research the topic, then call finish_task.",
 )
+coordinator = Agent(name="coordinator", model="gemini-3.8-flash", sub_agents=[researcher])
 ```
 
-### Key Configuration Options
+`task` is multi-turn with structured I/O; `single_turn` runs without a user turn. With no schemas set, the defaults are `goal`/`background` in and `result` out. Task delegation is off inside a graph `Workflow`; there `mode="task"` makes a stage run its own turns until it completes.
 
-```python
-from google.genai import types as genai_types
-from google.adk.agents import Agent
+## 3. Models
 
-agent = Agent(
-    name="my_agent",
-    model="gemini-3.8-flash",
-    instruction="Your instructions here. Use {state_key} for dynamic injection.",
-    description="Description for delegation.",
+- AI Studio: in `.env`, comment the `GOOGLE_*` lines and set `GEMINI_API_KEY`. Gemini platform: `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_GENAI_USE_ENTERPRISE=true`.
+- The scaffold wraps the model in `Gemini(model=MODEL, retry_options=...)` (`from google.adk.models import Gemini`). A stalled call hangs the turn until the client gives up; bound it with `generate_content_config=types.GenerateContentConfig(http_options=types.HttpOptions(timeout=60_000))` (milliseconds) on the agent. `Gemini(..., client_kwargs={"location": "us-central1"})` pins one agent's region without touching `GOOGLE_CLOUD_LOCATION`.
+- Other providers: `LiteLlm` (`google.adk.models.lite_llm`).
 
-    # LLM generation parameters
-    generate_content_config=genai_types.GenerateContentConfig(
-        temperature=0.2,
-        max_output_tokens=1024,
-    ),
+## 4. Tools
 
-    # Save final output to state
-    output_key="agent_response",
-
-    # Control history sent to LLM
-    include_contents='default',  # 'default' or 'none'
-
-    # Delegation control
-    disallow_transfer_to_parent=False,
-    disallow_transfer_to_peers=False,
-
-    # Sub-agents for delegation
-    sub_agents=[specialist_agent],
-
-    # Tools
-    tools=[my_tool],
-
-    # Callbacks
-    before_agent_callback=my_callback,
-    after_agent_callback=my_callback,
-    before_model_callback=my_callback,
-    after_model_callback=my_callback,
-    before_tool_callback=my_callback,
-    after_tool_callback=my_callback,
-)
-```
-
-### Structured Output with Pydantic
-
-> **Warning**: Using `output_schema` disables tool calling and delegation.
-
-```python
-from pydantic import BaseModel, Field
-from typing import Literal
-
-class Evaluation(BaseModel):
-    grade: Literal["pass", "fail"] = Field(description="The evaluation result.")
-    comment: str = Field(description="Explanation of the grade.")
-
-evaluator = Agent(
-    name="evaluator",
-    model="gemini-3.8-flash",
-    instruction="Evaluate the input and provide structured feedback.",
-    output_schema=Evaluation,
-    output_key="evaluation_result",
-)
-```
-
-### Instruction Best Practices
-
-```python
-# Use dynamic state injection with {state_key} placeholders
-instruction = """
-You are a {role} assistant.
-User preferences: {user_preferences}
-
-Rules:
-- Always use tools when available
-- Never make up information
-"""
-```
-
----
-
-## 3. Orchestration with Workflow Agents
-
-Workflow agents provide deterministic control flow without LLM orchestration.
-
-> These are `BaseAgent`-family composites (`SequentialAgent`, `ParallelAgent`, `LoopAgent`). For the new graph-based Workflow API introduced in ADK 2.0, see `references/adk-python-workflows.md`.
-
-### SequentialAgent
-
-Executes sub-agents in order. State changes propagate to subsequent agents.
-
-```python
-from google.adk.agents import SequentialAgent, Agent
-
-summarizer = Agent(
-    name="summarizer",
-    model="gemini-3.8-flash",
-    instruction="Summarize the input.",
-    output_key="summary"
-)
-
-question_gen = Agent(
-    name="question_generator",
-    model="gemini-3.8-flash",
-    instruction="Generate questions based on: {summary}"
-)
-
-pipeline = SequentialAgent(
-    name="pipeline",
-    sub_agents=[summarizer, question_gen],
-)
-```
-
-### ParallelAgent
-
-Executes sub-agents concurrently. Use distinct `output_key`s to avoid race conditions.
-
-```python
-from google.adk.agents import ParallelAgent, SequentialAgent, Agent
-
-fetch_a = Agent(name="fetch_a", ..., output_key="data_a")
-fetch_b = Agent(name="fetch_b", ..., output_key="data_b")
-
-merger = Agent(
-    name="merger",
-    instruction="Combine data_a: {data_a} and data_b: {data_b}"
-)
-
-pipeline = SequentialAgent(
-    name="full_pipeline",
-    sub_agents=[
-        ParallelAgent(name="fetchers", sub_agents=[fetch_a, fetch_b]),
-        merger
-    ]
-)
-```
-
-### LoopAgent
-
-Repeats sub-agents until `max_iterations` or an event with `escalate=True`.
-
-```python
-from google.adk.agents import LoopAgent
-
-refinement_loop = LoopAgent(
-    name="refinement_loop",
-    sub_agents=[evaluator, refiner, escalation_checker],
-    max_iterations=5,
-)
-```
-
-For a production LoopAgent with EscalationChecker, BuiltInPlanner, and grounding citations, look it up in the topic index in `references/recipes.md`.
-
----
-
-## 4. Multi-Agent Systems & Communication
-
-### Communication Methods
-
-1.  **Shared State**: Agents read/write `session.state`. Use `output_key` for convenience.
-
-2.  **LLM Delegation**: Agent transfers control to a sub-agent based on reasoning.
-    ```python
-    coordinator = Agent(
-        name="coordinator",
-        instruction="Route to sales_agent for sales, support_agent for help.",
-        sub_agents=[sales_agent, support_agent],
-    )
-    ```
-
-3.  **AgentTool**: Invoke another agent as a tool (parent stays in control).
-    ```python
-    from google.adk.tools import AgentTool
-
-    root = Agent(
-        name="root",
-        tools=[AgentTool(specialist_agent)],
-    )
-    ```
-
-4.  **Task Delegation (ADK 2.0)**: Set `mode` on a sub-agent for structured, schema-typed delegation — the coordinator gets a `request_task_{name}` tool; the sub-agent returns typed output via the auto-injected `finish_task` tool.
-    ```python
-    from pydantic import BaseModel
-
-    class ResearchOutput(BaseModel):
-        summary: str
-
-    researcher = Agent(
-        name="researcher",
-        model="gemini-3.8-flash",
-        mode="task",                        # 'chat' (default) | 'task' | 'single_turn'
-        output_schema=ResearchOutput,
-        description="Researches a topic.",  # required for delegation
-        instruction="Research the topic, then call finish_task.",
-    )
-    coordinator = Agent(name="coordinator", model="gemini-3.8-flash", sub_agents=[researcher])
-    ```
-    Modes: `task` (multi-turn, structured I/O) · `single_turn` (autonomous, no user turn). Sub-agents need a `description`; default I/O schemas (`goal`/`background` in, `result` out) are used if none set. Disabled inside graph `Workflow`s.
-
----
-
-## 5. Building Custom Agents (`BaseAgent`)
-
-For custom orchestration logic beyond workflow agents.
-
-```python
-from google.adk.agents import BaseAgent
-from google.adk.agents.invocation_context import InvocationContext
-from google.adk.events import Event, EventActions
-from typing import AsyncGenerator
-
-class ConditionalRouter(BaseAgent):
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
-        # Read state
-        user_type = ctx.session.state.get("user_type", "regular")
-
-        # Custom routing logic
-        if user_type == "premium":
-            agent = self.premium_agent
-        else:
-            agent = self.regular_agent
-
-        # Run selected agent
-        async for event in agent.run_async(ctx):
-            yield event
-
-class EscalationChecker(BaseAgent):
-    """Stops a LoopAgent when condition is met."""
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
-        result = ctx.session.state.get("evaluation")
-        if result and result.get("grade") == "pass":
-            yield Event(author=self.name, actions=EventActions(escalate=True))
-        else:
-            yield Event(author=self.name)
-```
-
----
-
-## 6. Models Configuration
-
-### Google Gemini (Default)
-
-```python
-# AI Studio (dev): in the project .env, comment the GOOGLE_* lines and
-# uncomment GEMINI_API_KEY (GOOGLE_API_KEY is also accepted).
-
-# Gemini platform (prod)
-# Set: GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION, GOOGLE_GENAI_USE_ENTERPRISE=True
-
-agent = Agent(model="gemini-3.8-flash", ...)
-```
-
-### Other Models via LiteLLM
-
-```python
-from google.adk.models.lite_llm import LiteLlm
-
-agent = Agent(model=LiteLlm(model="openai/gpt-4o"), ...)
-agent = Agent(model=LiteLlm(model="anthropic/claude-sonnet-4-20250514"), ...)
-agent = Agent(model=LiteLlm(model="ollama_chat/llama3:instruct"), ...)
-```
-
-### Gemini platform native models
-
-```python
-from google.adk.models import Gemini
-
-# Gemini hosted on Gemini platform (set GOOGLE_GENAI_USE_ENTERPRISE=True)
-agent = Agent(model=Gemini(model="gemini-3.8-flash"), ...)
-```
-
-Provider guides: [Anthropic](https://adk.dev/agents/models/anthropic/index.md), [Ollama](https://adk.dev/agents/models/ollama/index.md), [vLLM](https://adk.dev/agents/models/vllm/index.md), [LiteLLM](https://adk.dev/agents/models/litellm/index.md)
-
----
-
-## 7. Tools: The Agent's Capabilities
-
-### Function Tool Basics
+Put function tools you write in `tools.py` beside `agent.py` and import them there. ADK sends a function tool's docstring to the model; leave `tool_context: ToolContext` out of it.
 
 ```python
 from google.adk.tools import ToolContext
 
-def search_database(
-    query: str,
-    limit: int,
-    tool_context: ToolContext  # Optional, for state access
-) -> dict:
-    """Searches the database for records matching the query.
-
-    Args:
-        query: The search query string.
-        limit: Maximum number of results to return.
-
-    Returns:
-        dict with 'status' and 'results' keys.
-    """
-    # Access state if needed
-    user_id = tool_context.state.get("user_id")
-
-    # Tool logic here
-    results = db.search(query, limit=limit, user=user_id)
-
-    return {"status": "success", "results": results}
-```
-
-**Tool Rules:**
-- Use clear docstrings (sent to LLM)
-- Type hints required, NO default values
-- Return a dict (JSON-serializable)
-- Don't mention `tool_context` in docstring
-
-### ToolContext Capabilities
-
-```python
 async def my_tool(query: str, tool_context: ToolContext) -> dict:
-    # Read/write state
-    tool_context.state["key"] = "value"
-
-    # Trigger escalation (stops LoopAgent)
-    tool_context.actions.escalate = True
-
-    # Artifacts — see Artifacts section below for full API
-    await tool_context.save_artifact("file.txt", part)
-
-    # Memory search
-    results = await tool_context.search_memory("query")
-
+    """Looks up records matching the query."""
+    if not query.strip():
+        return {"status": "error", "message": "The query is empty: ask the user what to look up."}
+    tool_context.state["last_query"] = query  # also: actions, save_artifact, search_memory
     return {"status": "success"}
 ```
 
-### Built-in Tools
+Return every failure as a dict like the error branch above: bad input, a missing key or record, an unreachable source, and a search with no hit above its relevance floor (say so; don't return loosely matching text). An exception a tool raises ends the run unless an `on_tool_error_callback` (section 8) returns a dict in its place.
+
+Skills the agent loads at runtime: `SkillToolset(skills=[load_skill_from_dir(path)])` (`from google.adk.tools.skill_toolset import SkillToolset`, `from google.adk.skills import load_skill_from_dir`) gives the model tools to list and load `SKILL.md` folders. Rebinding them mid-session: look it up in the topic index of `recipes.md`.
+
+Built-ins. Import the tool instance, not its module (`from google.adk.tools import load_web_page` gives the module):
 
 ```python
 from google.adk.tools import google_search
@@ -393,114 +91,42 @@ from google.adk.tools import VertexAiSearchTool
 from google.adk.tools.load_web_page import load_web_page
 from google.adk.code_executors import BuiltInCodeExecutor
 
-# Google Search grounding
-agent = Agent(tools=[google_search], ...)
-
-# Grounding with Search in Gemini platform (your own data)
-agent = Agent(tools=[VertexAiSearchTool(data_store_id="projects/P/locations/L/collections/default_collection/dataStores/DS")], ...)
-
-# Web page loading
-agent = Agent(tools=[load_web_page], ...)
-
-# Code execution (model-internal)
-agent = Agent(code_executor=BuiltInCodeExecutor(), ...)
-
-# Managed sandbox (Code Interpreter in Gemini platform). For a per-user sandbox an agent works
-# in across sessions, this primitive is not it — see the topic index in references/recipes.md
-# from google.adk.code_executors import VertexAiCodeExecutor
-# agent = Agent(code_executor=VertexAiCodeExecutor(optimize_data_file=True, stateful=True), ...)
-
+search = VertexAiSearchTool(data_store_id="projects/P/locations/L/collections/default_collection/dataStores/DS")
+agent = Agent(tools=[load_web_page], code_executor=BuiltInCodeExecutor(), ...)
 ```
 
-> **`google_search` is model-internal grounding, not a regular tool.** Mixing it with FunctionTools disables Automatic Function Calling (AFC) for all tools. If you need search alongside custom tools, consider a sub-agent architecture or a custom search function — see the [deep-search recipe](https://github.com/google/adk-recipes/tree/main/core/python/deep-search) for a working pattern. For eval implications, see the eval guide's `builtin-tools-eval` reference.
+`google_search` is model-internal grounding, not a function tool. On the same agent as function tools it disables automatic function calling for all of them. Put it on its own sub-agent and wrap that in `AgentTool`, as [deep-search](https://github.com/google/adk-recipes/tree/main/core/python/deep-search) does.
 
-### Tool Confirmation
+Confirmation before a tool runs:
 
 ```python
 from google.adk.tools import FunctionTool
 
-# Simple confirmation
 sensitive_tool = FunctionTool(delete_record, require_confirmation=True)
 
-# Conditional confirmation
 def needs_approval(amount: float, **kwargs) -> bool:
     return amount > 1000
 
 transfer_tool = FunctionTool(transfer_money, require_confirmation=needs_approval)
 ```
 
-### Human-in-the-Loop (pause & resume)
+Auth inside a function tool: `tool_context.request_credential(AuthConfig(...))`, then `tool_context.get_auth_response(AuthConfig(...))`. OAuth user consent: study the matching recipe (`recipes.md`). OpenAPI specs: `OpenAPIToolset` (llms.txt).
 
-Pause a run to ask the user something, then resume. This is a general runtime feature (not workflow-specific). Enable resumption at the app level:
+MCP needs the `mcp` extra: scaffolded projects ship `google-adk[gcp,otel-gcp,bigquery-analytics]`, so add `mcp` and re-sync.
 
-```python
-from google.adk.apps import App, ResumabilityConfig
-
-app = App(name="my_app", root_agent=root_agent,
-          resumability_config=ResumabilityConfig(is_resumable=True))
-```
-
-- **Let the model ask:** add the built-in `request_input` tool (`from google.adk.tools import request_input`) to `tools=` — the model calls it when it needs clarification.
-- **Approval gate inside a tool:** `tool_context.request_confirmation(hint="Approve this transfer?")`, or `FunctionTool(fn, require_confirmation=...)` (above).
-- **Custom long-running tool:** wrap a function with `LongRunningFunctionTool(fn)` to pause until an external result arrives.
-
-The user's reply is read from `ctx.resume_inputs` (available on `ToolContext` and `CallbackContext`). Inside graph workflows the same mechanism is node-based — see `adk-python-workflows.md` §7.
-
-### Tool Authentication
-
-| Auth Type | Pattern |
-|-----------|---------|
-| API Key | `token_to_scheme_credential("apikey", "query", "apikey", "KEY")` → `auth_scheme, auth_credential` |
-| Service Account | `service_account_dict_to_scheme_credential(config, scopes=[...])` → `auth_scheme, auth_credential` |
-| OAuth2 / OIDC | `AuthCredential(auth_type=AuthCredentialTypes.OAUTH2, oauth2=OAuth2Auth(client_id=..., client_secret=...))` |
-| Custom FunctionTool | `tool_context.request_credential(AuthConfig(...))` to initiate, `tool_context.get_auth_response(AuthConfig(...))` to retrieve |
-
-Helpers: `from google.adk.tools.openapi_tool.auth.auth_helpers import token_to_scheme_credential, service_account_dict_to_scheme_credential`. Pass `auth_scheme` + `auth_credential` to `OpenAPIToolset(...)`. [Full docs](https://adk.dev/tools-custom/authentication/)
-
-### OpenAPI Tools
-
-```python
-from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_toolset import OpenAPIToolset
-
-toolset = OpenAPIToolset(spec_str=open("openapi.json").read(), spec_str_type="json")
-agent = Agent(name="api_agent", tools=[toolset], ...)
-```
-
-Pass `auth_scheme` + `auth_credential` from the auth helpers above for authenticated APIs. Tool names derive from `operationId` (snake_case, max 60 chars). [Full docs](https://adk.dev/tools-custom/openapi-tools/index.md)
-
-### MCP Tools
-
-Connect to MCP servers to use external tools (needs the `mcp` extra: scaffolded projects ship `google-adk[gcp,otel-gcp]`, so add `mcp` and re-sync). Use `StdioConnectionParams` for local dev, `StreamableHTTPConnectionParams` for remote HTTP servers.
+A local server: `McpToolset(connection_params=StdioConnectionParams(server_params=StdioServerParameters(command=..., args=[...])), tool_filter=[...])`, with `StdioServerParameters` from `mcp`.
 
 ```python
 from google.adk.tools.mcp_tool import McpToolset
-from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams, StreamableHTTPConnectionParams
-from mcp import StdioServerParameters
+from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams
 
-# Local MCP server via stdio
-agent = Agent(
-    name="my_agent",
-    tools=[
-        McpToolset(
-            connection_params=StdioConnectionParams(
-                server_params=StdioServerParameters(
-                    command="npx",
-                    args=["-y", "@modelcontextprotocol/server-filesystem", "/absolute/path"],
-                ),
-            ),
-            tool_filter=["list_directory", "read_file"],  # optional: restrict exposed tools
-        )
-    ],
-    ...
-)
-
-# Remote MCP server, e.g. Cloud Run with --no-allow-unauthenticated. ID tokens
-# expire in ~1h, so mint per call via `header_provider` (ADK calls it on every
-# tool call); a static `headers` dict goes stale. Audience = root, not /mcp.
+# Private Cloud Run MCP server. ID tokens expire in about an hour, so mint one
+# per call with header_provider; a static headers dict goes stale.
+# The audience is the service root, not /mcp.
 from google.auth.transport.requests import Request
 from google.oauth2.id_token import fetch_id_token
 
-McpToolset(
+remote = McpToolset(
     connection_params=StreamableHTTPConnectionParams(url=f"{MCP_SERVER_URL}/mcp"),
     header_provider=lambda ctx: {
         "Authorization": f"Bearer {fetch_id_token(Request(), MCP_SERVER_URL)}"
@@ -508,155 +134,92 @@ McpToolset(
 )
 ```
 
-**Gotchas:**
-- Paths must be absolute, not relative.
-- Agent definition must be synchronous (not async) for deployment.
-- Node.js/npx required for npm-based MCP servers — add to Dockerfile if containerizing.
+MCP paths must be absolute, the agent definition must stay synchronous for deployment, and npm-based servers need Node in the Dockerfile.
 
----
+## 5. Human in the loop
 
-## 8. Context, State, and Memory
-
-| Need | Solution |
-|---|---|
-| Within one conversation (task data, form state) | Session state — see [State Prefixes](#state-prefixes) and [Session Service Options](#session-service-options) below |
-| Across conversations (remember interactions, learn over time) | Memory Bank — see [Memory](#memory-long-term-knowledge) below |
-
-### State Prefixes
+Pausing a run for user input is a runtime feature. Enable it on the `App`:
 
 ```python
-# Session-specific (default)
-state["booking_step"] = 2
+from google.adk.apps import App, ResumabilityConfig
 
-# User-persistent (across sessions)
-state["user:preferred_language"] = "en"
-
-# App-wide (all users)
-state["app:total_queries"] = 1000
-
-# Temporary (current invocation only)
-state["temp:intermediate_result"] = data
+app = App(name="app", root_agent=root_agent,
+          resumability_config=ResumabilityConfig(is_resumable=True))
 ```
 
-### Session Service Options
+- Let the model ask: add `request_input` (`from google.adk.tools import request_input`) to `tools`.
+- Gate inside a tool: `tool_context.request_confirmation(hint="Approve this transfer?")`, or `FunctionTool(..., require_confirmation=...)`.
+- Wait for an external result: wrap the function in `LongRunningFunctionTool(fn)`.
+- Read the reply from `ctx.resume_inputs` (on `ToolContext` and `CallbackContext`). Graph workflows use the node form (`adk-python-workflows.md`).
+- A client answers a confirmation pause with a user message holding a `FunctionResponse` with the paused call's `id`, `name="adk_request_confirmation"` and `response={"confirmed": True}` (or `False`).
 
-```python
-from google.adk.sessions import InMemorySessionService
-# For dev: InMemorySessionService()
-# For prod: VertexAiSessionService(), DatabaseSessionService()
-```
+## 6. State, sessions, artifacts, memory
 
-### Session Rewind
+State prefixes: `user:` (across sessions), `app:` (all users), `temp:` (one invocation). The scaffold picks the session service from the deployment target (`adk-deploy.md`).
 
-Roll back a session to the state before a specific invocation (useful for debugging or user-initiated undo):
+Roll a session back to before an invocation (restores session state and artifacts, not `user:`/`app:` state):
 
 ```python
 from google.adk.runners import InMemoryRunner
 
 runner = InMemoryRunner(agent=root_agent, app_name="my_app")
-
-# Rewind to state before a given invocation
 await runner.rewind_async(
     user_id=user_id,
     session_id=session.id,
-    rewind_before_invocation_id=invocation_id,  # exclusive: state before this call
+    rewind_before_invocation_id=invocation_id,
 )
 ```
 
-> **Note**: Restores session-level state and artifacts only; app/user-scoped state is unaffected.
+Artifacts: a `user:` filename prefix on `tool_context.save_artifact` persists across sessions.
 
-### Artifacts (File Storage)
-
-Store and retrieve binary data (PDFs, images, audio) scoped to session or user:
-
-```python
-from google.adk.artifacts import InMemoryArtifactService, GcsArtifactService
-from google.genai import types
-
-# Configure runner with artifact service
-runner = Runner(
-    agent=root_agent,
-    app_name="app",
-    session_service=session_service,
-    artifact_service=InMemoryArtifactService(),  # or GcsArtifactService(bucket_name="my-bucket")
-)
-
-# In a tool or callback:
-async def save_file(data: bytes, tool_context: ToolContext) -> dict:
-    part = types.Part(inline_data=types.Blob(mime_type="application/pdf", data=data))
-    version = await tool_context.save_artifact("report.pdf", part)       # session-scoped
-    await tool_context.save_artifact("user:profile.png", part)           # user-scoped
-    artifact = await tool_context.load_artifact("report.pdf")            # latest version
-    artifact_v0 = await tool_context.load_artifact("report.pdf", version=0)
-    names = await tool_context.list_artifacts()
-    return {"status": "saved", "version": version}
-```
-
-**Namespace prefixes:** plain name = session-scoped · `"user:"` = persistent across sessions
-
-### Memory (Long-term Knowledge)
-
-#### InMemoryMemoryService (Dev)
-
-In-memory implementation for local development. Memories don't persist across restarts.
-
-```python
-from google.adk.memory import InMemoryMemoryService
-
-memory_service = InMemoryMemoryService()
-# Add session to memory after conversation
-await memory_service.add_session_to_memory(session)
-# Search later
-results = await memory_service.search_memory(app_name=app_name, user_id=user_id, query="query")
-```
-
-#### Memory Bank (Long-term Memory)
-
-Managed cross-session memory that persists user preferences, remembers facts across sessions, and learns from conversations over time. See the [`cross-session-memory` recipe](https://github.com/google/adk-recipes/tree/main/core/python/cross-session-memory) for a complete implementation.
+Memory Bank (managed cross-session memory). Wiring it into the served app: `adk-deploy.md`, *Sessions, artifacts, memory*. Full setup: [cross-session-memory](https://github.com/google/adk-recipes/tree/main/core/python/cross-session-memory).
 
 ```python
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.tools.preload_memory_tool import PreloadMemoryTool
 
-# PreloadMemoryTool retrieves memories at the start of each turn and injects
-# them into the system instruction. Alternative: LoadMemoryTool() — the model
-# calls it on-demand when it decides memories are needed.
+# PreloadMemoryTool injects memories each turn; LoadMemoryTool lets the model fetch on demand.
 root_agent = Agent(
     ...,
     tools=[PreloadMemoryTool()],
     after_agent_callback=generate_memories_callback,
 )
 
-# Alternative: callback_context.add_events_to_memory(events=...) to send only
-# a subset of events, which is better for incremental processing.
 async def generate_memories_callback(callback_context: CallbackContext):
-    """Sends the session's events to Memory Bank for memory generation."""
+    """Sends the session to Memory Bank. add_events_to_memory(events=...) sends a subset."""
     await callback_context.add_session_to_memory()
     return None
 ```
 
-### Context Caching
+Local memory: `InMemoryMemoryService` forgets on restart. `SqliteMemoryService` (2.11, `google.adk.memory`) persists to a file: pass `memory_service_uri="sqlite:///memory.db"` to the scaffold's `get_fast_api_app(...)` call, or `--memory_service_uri` to `adk web`. Use Memory Bank in production.
 
-Cache large context windows (system prompt + docs) to reduce latency and cost. Transparent to agent code.
+## 7. Cost levers
+
+`App` (`google.adk.apps`) wraps the root agent with app-wide config; keep its name equal to the agent directory (`adk-eval.md`). To run it in code, pass `app=` to `Runner` or `InMemoryRunner` rather than `agent=`, so plugins and app config apply (example in `adk-deploy.md`, BigQuery remote function). Resumability is section 5.
+
+Measure each lever before keeping it: call the Skill tool with `google-agents-cli-eval` and follow its `references/hillclimb.md`, *Cost or latency goal*; count tokens as `adk-eval.md`, *Measure tokens and latency*, shows. Change the model tier only with the user's agreement.
+
+- Implicit caching: Gemini 2.5 and later discount a repeated prompt prefix with no config. A `{key}` in `instruction` whose value changes breaks that prefix.
+- `static_instruction` on `Agent`: sent verbatim as the system instruction. Once set, `instruction` moves to a user turn before the latest message, so put fixed rules in `static_instruction` and `{key}` parts in `instruction`.
+- `ContextCacheConfig` on `App`: explicit Gemini caches of the system instruction, tools and earlier turns. It starts on a session's second turn, once the prefix reaches 4,096 tokens on Gemini 3 (2,048 on 2.5). `min_tokens` skips it when the previous prompt was smaller, `ttl_seconds` is the cache lifetime (billed as storage) and `cache_intervals` caps invocations per cache before a refresh. It pays for long static instructions or tool schemas over many turns, not for short prompts, single turns or low traffic. Claude and LiteLLM models use the same config to mark cache breakpoints.
+- `EventsCompactionConfig`: `token_threshold` with `event_retention_size` summarizes when a prompt crosses the threshold; `compaction_interval` with `overlap_size` summarizes every N invocations. Each summary calls the root agent's model unless you pass a cheaper `summarizer`, and changes the history, which invalidates the explicit cache.
+- Thinking: on Gemini 3 set `thinking_level`; thinking tokens bill as output. `gemini-3.8-flash` defaults to `medium` and takes `low`, `medium` or `high`. Leave `thinking_budget` to Gemini 2.5: Gemini 3 deprecates it, and setting both is an error. A `BuiltInPlanner`'s `thinking_config` overrides this one.
 
 ```python
 from google.adk.apps import App
 from google.adk.agents.context_cache_config import ContextCacheConfig
 
 app = App(
-    name="my_app",
+    name="app",
     root_agent=root_agent,
+    # Gemini 3 caches nothing below 4,096 tokens; raise min_tokens to skip small prompts.
     context_cache_config=ContextCacheConfig(
-        min_tokens=2048,     # only cache if context exceeds this
-        ttl_seconds=1800,    # cache lifetime (default 1800)
-        cache_intervals=10,  # re-cache every N invocations
+        min_tokens=4096, ttl_seconds=1800, cache_intervals=10,
     ),
 )
 ```
 
-### Context Compaction
-
-Prevent context overflow on long sessions by compacting older events into summaries. Use **token-based** compaction: it triggers on actual prompt-token volume, so it handles unpredictable inputs (pasted code, large tool results) better than a fixed turn count.
+For sessions that outgrow the context window, use compaction instead of the explicit cache:
 
 ```python
 from google.adk.apps import App
@@ -665,34 +228,35 @@ from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
 from google.adk.models import Gemini
 
 app = App(
-    name="my_app",
+    name="app",
     root_agent=root_agent,
+    # Token-based compaction copes with large pasted inputs better than a turn count.
     events_compaction_config=EventsCompactionConfig(
-        token_threshold=32000,   # compact once prompt tokens reach this
-        event_retention_size=5,  # keep the last 5 raw events un-compacted
-        # Optional: custom summarizer model
-        summarizer=LlmEventSummarizer(llm=Gemini(model="gemini-3.8-flash")),
+        token_threshold=32000,
+        event_retention_size=5,
+        summarizer=LlmEventSummarizer(llm=Gemini(model="gemini-3.5-flash-lite")),  # cheaper than the agent's model
     ),
 )
 ```
 
-### App Name
-
-The `App(name=...)` parameter **must match the basename of the agent directory** (default: `app`; `my_agent` for `src/my_agent`). A mismatch causes "Session not found" errors during evaluation because the runner infers the app name from the directory path.
-
 ```python
-# CORRECT — matches the "app" directory
-app = App(name="app", root_agent=root_agent)
+from google.adk.agents import Agent
+from google.genai import types
 
-# WRONG — causes eval failures
-app = App(name="my_custom_agent", root_agent=root_agent)
+root_agent = Agent(
+    name="my_agent",                              # keep the scaffolded root agent name
+    model=Gemini(model="gemini-3.8-flash"),
+    static_instruction=FIXED_RULES,               # stable, cacheable prefix
+    instruction="The user's plan is {plan?}.",    # per turn, outside the prefix
+    generate_content_config=types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_level="low"),
+    ),
+)
 ```
 
----
+## 8. Callbacks and plugins
 
-## 9. Callbacks
-
-### Callback Types
+ADK passes callback arguments by keyword, so the parameter names must match exactly.
 
 ```python
 from google.adk.agents.callback_context import CallbackContext
@@ -701,51 +265,30 @@ from google.adk.models.llm_response import LlmResponse
 from google.adk.tools import BaseTool, ToolContext
 from google.genai import types as genai_types
 
-# Callbacks are invoked by keyword — parameter names must match exactly.
-
-# Agent lifecycle
 async def before_agent_callback(callback_context: CallbackContext) -> None:
     callback_context.state["started"] = True
 
 async def after_agent_callback(callback_context: CallbackContext) -> genai_types.Content | None:
-    # Return None to continue, or Content to override
-    return None
+    return None  # or Content to replace the agent's output
 
-# Model interaction
 async def before_model_callback(callback_context: CallbackContext, llm_request: LlmRequest) -> LlmResponse | None:
-    # Return None to continue, or LlmResponse to skip model call
-    return None
+    return None  # or an LlmResponse to skip the model call
 
 async def after_model_callback(callback_context: CallbackContext, llm_response: LlmResponse) -> LlmResponse | None:
-    # Return None to continue, or modified LlmResponse
-    return None
+    return None  # or a modified LlmResponse
 
-# Tool execution
 async def before_tool_callback(tool: BaseTool, args: dict, tool_context: ToolContext) -> dict | None:
-    # Return None to continue, or dict to skip tool and use as result
-    return None
+    return None  # or a dict used as the tool result, skipping the tool
 
 async def after_tool_callback(tool: BaseTool, args: dict, tool_context: ToolContext, tool_response: dict) -> dict | None:
-    # Return None to continue, or modified dict
-    return None
+    return None  # or a modified result
 ```
 
-### Common Pattern
+Initialize every state key an instruction template reads in `before_agent_callback` (`if key not in callback_context.state: ...`), so the first turn has no `KeyError`.
 
-```python
-# Initialize state before agent runs
-async def init_state(callback_context: CallbackContext) -> None:
-    if "preferences" not in callback_context.state:
-        callback_context.state["preferences"] = {}
+Guardrails: filter input in `before_model_callback` and output in `after_model_callback`; return an `LlmResponse` to block or replace. Grade them with the `safety` metric.
 
-agent = Agent(before_agent_callback=init_state, ...)
-```
-
----
-
-## 10. Plugins
-
-Global callback hooks across all agents/tools/LLMs. Use for cross-cutting concerns (logging, guardrails); use callbacks for per-agent logic.
+Plugins apply one hook set to every agent, model call and tool under a `Runner`, and run before agent-level callbacks.
 
 ```python
 from google.adk.plugins.base_plugin import BasePlugin
@@ -753,264 +296,78 @@ from google.adk.apps import App
 
 class MyPlugin(BasePlugin):
     async def before_model_callback(self, *, callback_context, llm_request):
-        return None  # return None to observe, return value to intervene
+        return None
 
-# Register via App — plugins run BEFORE agent-level callbacks
-app = App(name="my_app", root_agent=root_agent, plugins=[MyPlugin()])
-runner = Runner(app=app, session_service=...)
+app = App(name="app", root_agent=root_agent, plugins=[MyPlugin()])
 ```
 
-Built-in plugins: `ReflectAndRetryToolPlugin` (retry failed tools), `BigQueryAgentAnalyticsPlugin` (log to BQ), `ContextFilterPlugin` (reduce context size), `GlobalInstructionPlugin` (shared system prompt), `SaveFilesAsArtifactsPlugin`, `LoggingPlugin`, `DebugLoggingPlugin`, `MultimodalToolResultsPlugin`.
+`on_model_error_callback(callback_context, llm_request, error)` and `on_tool_error_callback(tool, args, tool_context, error)` also work on an `LlmAgent`; returning `None` lets the error propagate. A plugin's tool hooks name the arguments `tool_args` instead of `args`, and `result` instead of `tool_response` in `after_tool_callback`. Plugin-only hooks: `on_user_message_callback`, `before_run_callback`, `after_run_callback`, `on_event_callback`. Built-ins live in `google.adk.plugins`; `BigQueryAgentAnalyticsPlugin` is in `adk-observability.md`.
 
-Hooks: `before/after_agent_callback`, `before/after_model_callback`, `before/after_tool_callback`, `on_model_error_callback`, `on_tool_error_callback`, `on_user_message_callback`, `before/after_run_callback`, `on_event_callback`. [Full docs](https://adk.dev/plugins/index.md)
+## 9. A2A and A2UI
 
-### Safety Guardrails
+The `adk_python` template already serves A2A; keep the generated wiring. To call a remote A2A agent, use `RemoteA2aAgent(name=..., description=..., agent_card=f"{url}{AGENT_CARD_WELL_KNOWN_PATH}")`, both from `google.adk.agents.remote_a2a_agent`.
 
-Use `before_model_callback` to filter input or `after_model_callback` to filter output. Return `None` to pass through, or return a modified `LlmResponse` to block/replace. Evaluate with the `safety` metric. [Full docs](https://adk.dev/safety/index.md)
+A2UI (declarative UI over A2A, public preview, `a2ui-agent-sdk`): https://adk.dev/integrations/a2ui/index.md.
 
----
+## 10. Event-driven agents
 
-## 11. A2A Protocol
-
-Requires `pip install google-adk[a2a]`.
-
-```python
-# Expose an agent as an A2A service
-# Prefer scaffolding over manual code — scaffold a normal `adk_python` agent; A2A is built in (see /google-agents-cli-scaffold)
-from google.adk.a2a.utils.agent_to_a2a import to_a2a
-from a2a.types import AgentCard
-to_a2a(root_agent, port=8001)
-
-# Consume a remote A2A agent
-from google.adk.agents.remote_a2a_agent import RemoteA2aAgent, AGENT_CARD_WELL_KNOWN_PATH
-remote = RemoteA2aAgent(
-    name="remote_agent",
-    description="...",
-    agent_card=f"http://remote-host:8001{AGENT_CARD_WELL_KNOWN_PATH}",
-)
-```
-
-### A2UI
-
-Agents can return declarative UI via [a2ui](https://github.com/google/A2UI) (cards, forms, charts; rendered client-side over A2A) instead of plain text. Public preview; current release v0.9.1 (v1.0 release candidate). Docs: https://github.com/google/A2UI/tree/main/docs · ADK guide: https://adk.dev/integrations/a2ui/index.md
-
-```python
-# pip install a2ui-agent-sdk
-from a2ui.core.schema.manager import A2uiSchemaManager
-from a2ui.basic_catalog.provider import BasicCatalog
-from a2ui.a2a import create_a2ui_part, parse_response_to_parts
-
-# 1. Build the system prompt from a component catalog
-manager = A2uiSchemaManager(...)        # loads catalog(s) + few-shot examples
-instruction = manager.generate_system_prompt(...)
-
-# 2. Use it as the agent instruction
-root_agent = Agent(name="ui_agent", model="gemini-3.8-flash", instruction=instruction)
-
-# 3. Validate the model's JSON output, then wrap as an A2A DataPart
-#    (MIME application/a2ui+json) via a2ui.a2a before streaming to the client.
-```
-
-Runnable samples: https://github.com/google/A2UI/tree/main/samples/agent/adk
-
----
-
-## 12. Event-Driven / Ambient Agents
-
-Ambient agents process events (Pub/Sub, Eventarc, schedules) autonomously. ADK provides built-in trigger endpoints that handle payload decoding, session creation, concurrency, and retries.
-
-> **Deployment:** `trigger_sources` registers `/apps/{app}/trigger/*` on the standard FastAPI app, so it works on **all** targets. On **Cloud Run** / **GKE** the endpoints are public HTTP routes you point a Pub/Sub push subscription or Eventarc trigger at. On **Agent Runtime in Gemini platform** the same routes are reachable through its `/api` passthrough (`https://{location}-aiplatform.googleapis.com/reasoningEngines/v1/{resource}/api/apps/{app}/trigger/pubsub`). The scaffolded `fast_api_app.py` does not pass `trigger_sources` by default — add it to enable these endpoints.
+`trigger_sources` adds `/apps/{app}/trigger/pubsub` and `/apps/{app}/trigger/eventarc` to the FastAPI app. They decode base64 and CloudEvents, create one session per event, cap concurrency and retry with backoff. The scaffolded `fast_api_app.py` doesn't pass it; add it to the existing `get_fast_api_app(...)` call:
 
 ```python
 from google.adk.cli.fast_api import get_fast_api_app
 
 app = get_fast_api_app(
-    agents_dir=AGENTS_DIR,
+    agents_dir=AGENT_DIR,
     web=False,
-    trigger_sources=["pubsub", "eventarc"],  # enables /apps/{app}/trigger/pubsub and /apps/{app}/trigger/eventarc
+    trigger_sources=["pubsub", "eventarc"],
 )
 ```
 
-```bash
-# CLI equivalent for local dev
-adk api_server --trigger_sources "pubsub,eventarc" path/to/your/agent
-```
+Local equivalent: `adk api_server --trigger_sources "pubsub,eventarc" path/to/agent`. Tune with `ADK_TRIGGER_MAX_CONCURRENT` (default 10), `ADK_TRIGGER_MAX_RETRIES` (3), `ADK_TRIGGER_RETRY_BASE_DELAY` (1.0 s) and `ADK_TRIGGER_RETRY_MAX_DELAY` (30.0 s).
 
-Trigger endpoints handle: base64 decoding, CloudEvent parsing, per-event session creation (UUID), concurrency semaphore, and exponential backoff on transient errors.
+- Trigger sessions are in-memory unless you configure `DatabaseSessionService`. Pub/Sub and Eventarc allow 10 minutes per event.
+- Schedules: Cloud Scheduler publishes to a Pub/Sub topic whose push subscription targets the trigger route. No scheduling code.
+- Non-GCP sources: `adk api_server --auto_create_session` and the `/run` endpoint.
+- How each deployment target exposes these routes: `adk-deploy.md`. Worked example: [ambient-expense-agent](https://github.com/google/adk-recipes/tree/main/core/python/ambient-expense-agent).
 
-| Setting | Default | Environment Variable |
-|---------|---------|----------------------|
-| Max concurrent invocations | 10 | `ADK_TRIGGER_MAX_CONCURRENT` |
-| Max retry attempts | 3 | `ADK_TRIGGER_MAX_RETRIES` |
-| Base backoff delay | 1.0s | `ADK_TRIGGER_RETRY_BASE_DELAY` |
-| Max backoff delay | 30.0s | `ADK_TRIGGER_RETRY_MAX_DELAY` |
+## 11. Managed agents (2.4+)
 
-Sessions are ephemeral by default (`InMemorySessionService`); use `DatabaseSessionService` for audit trails. Pub/Sub and Eventarc have a 10-minute processing limit. For non-GCP sources, use `adk api_server --auto_create_session` with the `/run` endpoint instead.
-
-**Scheduled / cron execution:** Use Cloud Scheduler to publish to a Pub/Sub topic on a cron schedule, then connect the topic to the agent's `/apps/{app}/trigger/pubsub` endpoint. This is how you implement "run daily at 8 PM" — no custom scheduling code needed.
-
-Since ambient agents have no interactive user, route outputs via structured logging (JSON stdout → Cloud Logging → Cloud Monitoring alerts), Pub/Sub, or tool-based integrations (email, Jira, Slack).
-
-**Before implementing an ambient agent, clone and study the production recipe** — it covers trigger wiring, middleware, structured logging, and Terraform. Look it up in the topic index in `references/recipes.md`. [Full docs](https://adk.dev/runtime/ambient-agents/).
-
----
-
-## 13. Managed Agents (server-hosted, first-party)
-
-> **Requires ADK ≥ 2.4.0.** `ManagedAgent` connects to Google's first-party, server-hosted agents (e.g. the Antigravity agent) via the Managed Agents API: reasoning, tools, and execution all run in Google's managed environment, so there's no local sandbox to provision. It's a `BaseAgent`, so a standard `Runner` runs it like any other agent.
-
-### When to use it
-
-- **Managed agent** — powerful out-of-the-box capabilities (server-side web search, code execution) without operating the environment yourself. Trade-off: predefined server-side toolset, no client-side tools, runs only in the managed environment.
-- **`LlmAgent` (§2)** — when you need control over the model, instructions, custom/MCP tools, or where execution happens.
-
-### Setup
-
-Two backends — satisfy the prerequisites for whichever you use, then supply an `agent_id`:
-- **Gemini API:** set `GEMINI_API_KEY`. Use an out-of-the-box id (e.g. `antigravity-preview-05-2026`) or create your own (see below).
-- **Gemini platform:** authenticate with ADC (`gcloud auth application-default login`). The Managed Agents API is served only from the `global` location, and `ManagedAgent` enforces it.
-
-### Create & use
+`ManagedAgent` connects to a Google-hosted agent (for example the Antigravity agent) through the Managed Agents API. Reasoning, tools and execution run server-side, so there's no sandbox to run. It is a `BaseAgent`. Wrap it in your ADK agent: with `mode="single_turn"` in an `Agent`'s `sub_agents`, ADK adds it to that agent's tools, and the parent keeps your own tools and fixed steps. It also works as a workflow node or `root_agent`.
 
 ```python
 from google import genai
-from google.adk.agents import ManagedAgent
+from google.adk.agents import Agent, ManagedAgent
 from google.adk.tools import google_search
 
-# Create your own agent (google-genai SDK, NOT ADK — ManagedAgent has no create()).
-# Get-or-create keeps it idempotent; or skip entirely and use an out-of-the-box id like "antigravity-preview-05-2026".
+# Creating an agent is a google-genai call; ManagedAgent has no create().
 client = genai.Client()
-if "researcher" not in {a.id for a in (client.agents.list().agents or [])}:  # id must be unique, no gemini-/google-/... prefixes
+if "researcher" not in {a.id for a in (client.agents.list().agents or [])}:
     client.agents.create(
         id="researcher", base_agent="antigravity-preview-05-2026",
         system_instruction="Answer with fresh, grounded info from the web.",
     )
 
-# Connect + use. A ManagedAgent is a BaseAgent: set it as root_agent, drop it in a
-# workflow, or wrap it as AgentTool. Only server-side tools are allowed.
 managed = ManagedAgent(
     name="researcher", agent_id="researcher",
-    environment={"type": "remote"},        # tools run in the managed sandbox
-    tools=[google_search],                 # or types.Tool(code_execution=types.ToolCodeExecution())
+    description="Researches a question on the web and returns a cited answer.",
+    environment={"type": "remote"},
+    tools=[google_search],  # server-side tools only
+    mode="single_turn",  # becomes a tool of the parent
+)
+
+root_agent = Agent(
+    name="my_agent",  # keep the scaffolded root agent name
+    model="gemini-3.8-flash",
+    instruction="Answer account questions with lookup_account. Send open research questions to researcher.",
+    tools=[lookup_account],  # your own tools stay in the parent
+    sub_agents=[managed],
 )
 ```
 
-### Limits
+- Backends: the Gemini API (`GEMINI_API_KEY`) or Gemini platform (ADC; the API is served only from `global`, which `ManagedAgent` enforces). They behave slightly differently, so test on your target.
+- On the `ManagedAgent`, client-side tools (Python callables, `McpToolset`) raise `NotImplementedError`; put them on the parent. ADK built-ins, raw `types.Tool` configs and `RemoteMcpServer` work.
+- Agent ids must be unique and can't start with reserved prefixes such as `gemini-` or `google-`.
 
-- **Client-side tools raise `NotImplementedError`:** Python functions/callables and client-side MCP (`McpToolset`). Server-side tools work — ADK built-ins, raw `types.Tool` configs, and server-side remote MCP via `RemoteMcpServer`.
-- **Backends differ:** the Gemini API and Gemini platform behave slightly differently today — test against your target backend.
+## 12. Forcing a tool call
 
-Docs: [Gemini API agents](https://ai.google.dev/gemini-api/docs/agents) · [Gemini platform managed agents](https://docs.cloud.google.com/gemini-enterprise-agent-platform/build/managed-agents) · [Interactions API](https://ai.google.dev/gemini-api/docs/interactions-overview) · [building custom agents](https://ai.google.dev/gemini-api/docs/custom-agents). Samples: [basic](https://github.com/google/adk-python/tree/main/contributing/samples/managed_agent/basic), [code execution](https://github.com/google/adk-python/tree/main/contributing/samples/managed_agent/code_execution).
-
----
-
-## Quick Reference
-
-### Running Agents Programmatically
-
-```python
-from google.adk.runners import Runner
-from google.adk.sessions import InMemorySessionService
-from google.genai import types
-
-session_service = InMemorySessionService()
-await session_service.create_session(app_name="app", user_id="user", session_id="s1")
-runner = Runner(agent=my_agent, app_name="app", session_service=session_service)
-
-async for event in runner.run_async(
-    user_id="user", session_id="s1",
-    new_message=types.Content(role="user", parts=[types.Part.from_text(text="Hello!")]),
-):
-    if event.is_final_response():
-        print(event.content.parts[0].text)
-```
-
-### Running a Live (Voice) Agent
-
-> Live agents use `run_live` + `LiveRequestQueue`, not `run_async`. For models,
-> voice config, transcription, and serving see `references/adk-python-live.md`.
-
-```python
-from google.adk.agents.live_request_queue import LiveRequestQueue
-from google.adk.agents.run_config import RunConfig
-from google.genai import types
-
-queue = LiveRequestQueue()  # the session must already exist
-queue.send_content(types.Content(parts=[types.Part(text="Hello!")]))
-
-async for event in runner.run_live(
-    user_id="user", session_id="s1", live_request_queue=queue,
-    run_config=RunConfig(response_modalities=["AUDIO"]),
-):
-    if event.turn_complete:
-        break
-queue.close()
-```
-
-### ADK Built-in Tool Imports (Precision Required)
-
-```python
-# CORRECT - imports the tool instance
-from google.adk.tools.load_web_page import load_web_page
-
-# WRONG - imports the module, not the tool
-from google.adk.tools import load_web_page
-```
-
-Pass the imported tool directly to `tools=[load_web_page]`, not `tools=[load_web_page.load_web_page]`.
-
-### Factory Functions for Sub-agents
-
-Use factory functions (not module-level instances) to avoid "agent already has a parent" errors. Always **call** the factory — passing the function reference fails with `ValidationError: Input should be a valid dictionary or instance of BaseAgent`.
-
-```python
-def create_researcher():
-    return Agent(name="researcher", ...)
-
-root_agent = SequentialAgent(
-    sub_agents=[create_researcher(), create_analyst()],  # call the functions!
-    ...
-)
-```
-
-Data flows between sequential sub-agents via conversation history and `output_key` state.
-
-### Further Reading
-
-- [ADK Documentation](https://adk.dev/llms.txt)
-- [ADK Recipes](https://github.com/google/adk-recipes)
-- `references/recipes.md` — topic index of the reference recipes, and how to clone one
-
----
-
-## Inspecting ADK Source Code
-
-When you need to look up ADK internals, inspect the installed package directly:
-
-```bash
-# Find the ADK package location (use "uv run python" if using uv)
-python -c "import google.adk; print(google.adk.__path__[0])"
-```
-
-### ADK Package Directory Map
-
-```
-google/adk/
-├── agents/           # Agent types (LlmAgent, BaseAgent, SequentialAgent, etc.)
-├── tools/            # Tool implementations (FunctionTool, google_search, etc.)
-├── sessions/         # Session services (InMemory, Database, VertexAI)
-├── memory/           # Memory services
-├── runners.py        # Runner and execution engine
-├── events/           # Event types and actions
-├── models/           # Model integrations (Gemini, LiteLLM, etc.)
-├── code_executors/   # Code execution (BuiltInCodeExecutor, etc.)
-├── evaluation/       # Eval framework (criteria, evaluators, etc.)
-├── cli/              # ADK CLI internals (used by agents-cli playground, eval, etc.)
-├── flows/            # LLM flow implementations
-├── artifacts/        # Artifact services
-└── auth/             # Authentication helpers
-```
-
-Use Glob/Grep/Read on the installed package to find exact implementations, method signatures, and configuration options.
-
-For the full ADK documentation index, use `curl https://adk.dev/llms.txt`.
+A model, especially a thinking one, may answer without calling a tool. Fix the tool docstring and the instruction first. To force a call, set `llm_request.config.tool_config` to `mode="ANY"` with `allowed_function_names` from a `before_model_callback`, and only until that tool's result is in `llm_request.contents`. `ANY` in `generate_content_config` forces a call on every turn, so the agent never gives a final answer. Don't force calls on an agent with `output_schema`: where the schema is enforced natively, the API rejects forced calls with `400 INVALID_ARGUMENT`.

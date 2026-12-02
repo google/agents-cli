@@ -32,8 +32,8 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Serves GET /apps/{app_name}/app-info, ADK Python's agent metadata endpoint, which
- * `agents-cli eval` reads to describe the agents in the traces it grades.
+ * Serves GET /apps/{app_name}/app-info, ADK Python's agent metadata endpoint, which `agents-cli
+ * eval` reads to describe the agents in the traces it grades.
  */
 @RestController
 public class AppInfoController {
@@ -68,8 +68,7 @@ public class AppInfoController {
     BaseAgent root = Agent.ROOT_AGENT;
     Map<String, AgentInfo> agents = new LinkedHashMap<>();
     collectLlmAgents(root, agents, Collections.newSetFromMap(new IdentityHashMap<>()));
-    return ResponseEntity.ok(
-        new AppInfo(appName, root.name(), root.description(), "java", agents));
+    return ResponseEntity.ok(new AppInfo(appName, root.name(), root.description(), "java", agents));
   }
 
   /** Adds each LLM agent below {@code agent}, including those behind agent tools, by name. */

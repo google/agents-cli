@@ -2,6 +2,16 @@
 
 A Java agent built with Google's Agent Development Kit (ADK).
 
+> **Experimental template.** Not supported yet:
+>
+> - Deploy targets other than Cloud Run
+> - Live mode (`agents-cli run --mode adk_live`)
+> - Session storage other than in-memory
+> - BigQuery analytics and Memory Bank
+> - `agents-cli eval optimize` and `agents-cli eval dataset synthesize`
+> - Multi-turn eval cases: the server does not keep the earlier turns
+> - Traces in Cloud Trace
+
 ## Project Structure
 
 ```

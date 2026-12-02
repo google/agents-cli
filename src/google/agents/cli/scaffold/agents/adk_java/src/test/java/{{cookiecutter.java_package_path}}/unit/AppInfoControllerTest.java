@@ -24,15 +24,12 @@ import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
-/**
- * Unit tests for AppInfoController.
- */
+/** Unit tests for AppInfoController. */
 class AppInfoControllerTest {
 
   @Test
   void describesTheRootAgent() {
-    ResponseEntity<AppInfo> response =
-        new AppInfoController().appInfo(Agent.APP_NAME);
+    ResponseEntity<AppInfo> response = new AppInfoController().appInfo(Agent.APP_NAME);
 
     assertEquals(HttpStatus.OK, response.getStatusCode());
     AppInfo appInfo = response.getBody();

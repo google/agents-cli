@@ -15,7 +15,8 @@
 plugins {
     java
     application
-    checkstyle
+    // Code style checks: `./gradlew spotlessCheck`, or `./gradlew spotlessApply` to format.
+    id("com.diffplug.spotless") version "8.12.0"
 }
 
 repositories {
@@ -90,10 +91,11 @@ val loadTest by tasks.registering(Test::class) {
     outputs.upToDateWhen { false }
 }
 
-checkstyle {
-    // google_checks.xml ships inside the Checkstyle jar.
-    config = resources.text.fromArchiveEntry(
-        configurations.checkstyle.get().filter { it.name.startsWith("checkstyle-") },
-        "google_checks.xml",
-    )
+spotless {
+    java {
+        // Spotless caps google-java-format at 1.28.0 on JDK 17 and requires >=1.30.0 on JDK 25+.
+        googleJavaFormat(
+            if (JavaVersion.current() >= JavaVersion.VERSION_21) "1.35.0" else "1.28.0"
+        )
+    }
 }

@@ -30,9 +30,9 @@ from google.agents.cli._click import LazyGroup
 from google.agents.cli._output import Console
 from google.agents.cli._project import (
     ProjectConfig,
-    find_project_root,
     read_project_config,
     require_agent_directory,
+    require_project_root,
 )
 from google.agents.cli._runner import run
 from google.agents.cli._uv_index import sync_failure_message, uv_index_env
@@ -156,12 +156,7 @@ def cmd_synthesize(
       - Google Cloud authentication (`agents-cli login`)
     """
     logging.warning("`eval dataset synthesize` is experimental and may change.")
-    project_root = find_project_root()
-    if not project_root:
-        raise click.ClickException(
-            "Could not find project root: no pyproject.toml found in the "
-            "current directory or any parent."
-        )
+    project_root = require_project_root()
     cfg = read_project_config(str(project_root))
     handler = dispatch_language(
         "eval dataset synthesize", LANGUAGE_HANDLERS, cfg.language

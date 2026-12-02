@@ -21,8 +21,9 @@ evaluation, deployment, and observability.
 
 1.  **Asks for your language**
 
-    Python or Go, with ADK as the framework. For LangChain or the Claude Agent
-    SDK, it scaffolds from a first-party template.
+    Python or Go, with ADK as the framework (plus experimental Java, Kotlin and
+    TypeScript templates). For LangChain or the Claude Agent SDK, it scaffolds
+    from a first-party template.
 
 1.  **Designs the agent with you**
 
@@ -69,8 +70,8 @@ Agents CLI installs 7 skills:
 
 | Skill | What your coding agent learns |
 |-------|-------------------------------|
-| `google-agents-cli-workflow` | Development lifecycle, code preservation, model selection |
-| `google-agents-cli-adk-code` | ADK Python and Go APIs: agents, tools, orchestration, callbacks |
+| `google-agents-cli-workflow` | Development lifecycle in ADK Python, ADK Go or a framework from a first-party extension, code preservation, model selection |
+| `google-agents-cli-adk-code` | ADK Python, Go, and experimental Java, Kotlin and TypeScript code: agents, tools, callbacks, state, workflows, Live, recipes |
 | `google-agents-cli-scaffold` | Project scaffolding: `create`, `enhance`, `upgrade` |
 | `google-agents-cli-eval` | Evaluation lifecycle: datasets, metrics, generate and grade, compare, analyze, optimize |
 | `google-agents-cli-deploy` | Deployment: Agent Runtime in Gemini platform, Cloud Run, GKE, CI/CD |
@@ -153,12 +154,15 @@ For a full walkthrough, see the [manual workflow tutorial](hands-on-tutorial.md)
 
 ## Templates and status
 
-Status as of October 2026.
+Status as of December 2026.
 
 | Language | Template | Status | Notes |
 |----------|----------|--------|-------|
 | Python | `adk_python` (alias `adk`) | Default | ADK; A2A built in |
 | Go | `adk_go` | Supported | ADK Go; API key needs a code change |
+| Java | `adk_java` | Experimental | ADK Java; Cloud Run with in-memory sessions |
+| Kotlin | `adk_kotlin` | Experimental | ADK Kotlin; Cloud Run with in-memory sessions |
+| TypeScript | `adk_ts` | Experimental | ADK TypeScript; Cloud Run with in-memory sessions |
 | Python | First-party template path | See [First-party frameworks](extensions/first-party.md) | LangGraph, Claude Agent SDK |
 | Your choice | Your own template | Supported | `--agent github.com/org/repo/path@tag`; see [Authoring](extensions/authoring.md) |
 

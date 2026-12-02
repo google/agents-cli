@@ -1,83 +1,38 @@
-# User Simulation for Dynamic Evaluation
+# User simulation
 
-> **ADK Python projects only.** `agents-cli eval dataset synthesize` loads and runs the agent through ADK, so it is unavailable on other frameworks and languages. The rest of the eval loop (`eval generate`, `eval grade`, metrics, dataset schema) is framework- and language-agnostic.
+`agents-cli eval dataset synthesize` asks the Eval Service to generate user scenarios from the agent's instructions and tool descriptions, then plays each against an LLM-backed simulated user. A scenario is a `starting_prompt` plus a free-text `conversation_plan`; the command writes them for you.
 
-> File paths below reference the scaffolded layout. Adjust for your project structure if not using `/google-agents-cli-scaffold`.
+Use it when fixed prompts can't cover the conversation: the agent may ask for information in any order, or the user may change their mind. For repeatable regression cases, write `agent_data.turns` by hand instead (`dataset_schema.md`); `eval generate` doesn't play `user_scenario` cases.
 
-## When to Use
+It runs only on ADK Python projects and fails with an unsupported-language error on other languages; there, write multi-turn cases by hand.
 
-Use user simulation when fixed prompts are impractical — the agent may ask for information in different orders or respond in unexpected ways. Instead of hand-recording every user/agent turn, let `agents-cli eval dataset synthesize` ask the Eval Service in Gemini platform to generate **user scenarios** for your agent and then play each scenario against an LLM-backed user simulator. The resulting traces (with full `agent_data.turns` populated) drop straight into `agents-cli eval grade`.
-
-A user scenario is a `starting_prompt` (the user's opening message) plus a free-text `conversation_plan` (how the simulated user should behave for the rest of the conversation). You don't author these yourself in the agents-cli flow — `eval dataset synthesize` generates them from your agent's tools and instructions.
-
-> **For deterministic, hand-authored eval cases** (e.g., regression coverage), use the recorded-turns format instead: write `agent_data.turns` directly in your dataset and run `agents-cli eval generate` to play it back. See `references/dataset_schema.md`. `agents-cli eval generate` requires either a top-level `prompt` or `agent_data` on every case; it does **not** play hand-authored `user_scenario` cases.
-
----
-
-## Running `eval dataset synthesize`
+## Run it
 
 ```bash
-# Synthesize 3 scenarios (default), simulate them, write traces to artifacts/traces/traces_<ts>.json
+# 3 scenarios, up to 5 turns each, traces to artifacts/traces/
 agents-cli eval dataset synthesize
 
-# Steer scenario generation with an instruction and environment context
-agents-cli eval dataset synthesize \
-  -n 5 \
-  --max-turns 8 \
+# Steer the scenarios
+agents-cli eval dataset synthesize -n 5 --max-turns 8 \
   --instruction "Customer asking about refunds" \
   --environment-context "E-commerce support; orders are visible by order_id"
 
-# Use a custom model for scenario generation (default: service default)
-agents-cli eval dataset synthesize --model gemini-2.5-pro
+agents-cli eval grade --config <eval_config.yaml>
 ```
 
-CLI flags exposed by `agents-cli eval dataset synthesize`:
+`agents-cli eval dataset synthesize --help` lists the flags. `--model` sets the scenario-generation model, not the simulated user's. `--max-turns` is a cap; the simulated user can stop earlier. `eval_config.yaml` doesn't configure the simulator.
 
-| Flag | What it controls |
-|------|------------------|
-| `-n / --count` | Number of scenarios to generate (default 3) |
-| `--instruction` | Natural-language steering for scenario generation |
-| `--environment-context` | World context the simulator can rely on (e.g., available data) |
-| `--model` | Model used for **scenario generation** (server-side; not the simulated user model) |
-| `--max-turns` | Cap on user↔agent turns per scenario (default 5) |
-| `-o / --output` | Output path; defaults to `artifacts/traces/traces_<ts>.json` |
+## Region
 
-`synthesize` runs your agent locally and reads its config from the agent's `.env` (the whole file — `GOOGLE_GENAI_USE_ENTERPRISE`, `GEMINI_API_KEY`, `GOOGLE_CLOUD_*`, app vars); there are no `--project` / `--region` flags. On Gemini platform, `GOOGLE_CLOUD_LOCATION` also picks the endpoint for the **server-side scenario-generation** call, which only supports a subset of eval regions — keep it `global` (the scaffold default) unless you know your region is supported.
+`synthesize` runs the agent locally with its own `.env` and takes no `--project` or `--region`. Its scenario-generation call is server-side at `GOOGLE_CLOUD_LOCATION`, which the eval service supports only in some regions, so keep it `global` unless you know your region is supported.
 
-**Simulator internals are NOT user-configurable from agents-cli.** The LLM-backed user simulator that plays the user side runs inside `_synthesize_runner.py` with hardcoded ADK defaults (`gemini-2.5-flash` for the user voice, default thinking config, no `custom_instructions`). Only `--max-turns` reaches it (as `LlmBackedUserSimulatorConfig.max_allowed_invocations`). There is no `eval_config.yaml` key, no `--simulator-model` flag, and no way to override `custom_instructions` or `model_configuration` short of editing `_synthesize_runner.py` directly.
+## Output
 
----
+One `EvaluationDataset` file. Each case has a generated `eval_case_id`, the `user_scenario`, and `agent_data.turns` with the full simulated conversation. It is already a trace: skip `eval generate` and run `eval grade`. Scenarios that fail land with empty `turns` and a warning; the rest still grade.
 
-## What `synthesize` writes
+## Metrics
 
-A single JSON `EvaluationDataset` file at the output path. Each case has:
-
-- `eval_case_id` — server-generated UUID
-- `user_scenario` — the generated `{starting_prompt, conversation_plan}` (preserved for traceability)
-- `agent_data.turns` — the full simulated conversation: user events, agent responses, tool calls, tool responses
-
-Because `agent_data.turns` is fully populated, the file is already a graded-ready trace. Skip `eval generate` and go straight to `eval grade`:
-
-```bash
-agents-cli eval dataset synthesize
-agents-cli eval grade   # reads artifacts/traces/ by default
-```
-
-If `synthesize` fails for some scenarios, the failing cases land in the output with empty `agent_data.turns` and a stderr warning; the rest still pass through to `eval grade`.
-
----
-
-## Compatible Metrics
-
-Synthesized traces are multi-turn and have no ground-truth response, so only the three multi-turn metrics apply (every other built-in 400s on a multi-turn trace, and reference-based metrics have nothing to match against):
-
-| Metric | Why it works |
-|--------|--------------|
-| `multi_turn_task_success` | Adaptive rubric judges whether the simulated user's goal was met |
-| `multi_turn_trajectory_quality` | Adaptive rubric on agent reasoning across turns |
-| `multi_turn_tool_use_quality` | Adaptive rubric on tool calls across turns |
-
-Example `tests/eval/eval_config.yaml` for grading synthesized traces:
+The traces are multi-turn with no reference, so grade them with the three multi-turn metrics:
 
 ```yaml
 metrics_to_run:
@@ -86,18 +41,7 @@ metrics_to_run:
   - multi_turn_tool_use_quality
 ```
 
-Run with:
-
-```bash
-agents-cli eval grade --config tests/eval/eval_config.yaml
-```
-
-The `eval_config.yaml` file is read by `eval run`, `eval grade`, and `eval submit`. `eval dataset synthesize` ignores it.
-
----
-
 ## Notes
 
-- **Scenario quality depends entirely on agent metadata.** `generate_conversation_scenarios` reads your agent's instructions and tool descriptions to generate plausible user behaviors. Vague tool descriptions produce vague scenarios. Tighten tool docstrings before running synthesize on a new agent.
-- **`--max-turns` is a hard cap.** The simulated user can stop earlier (when its goal is met or it gives up); `--max-turns` only prevents runaway loops.
-- **Re-running synthesize generates new scenarios.** There is no seed flag — each invocation produces fresh scenarios. For repeatable regression coverage, write `agent_data.turns` directly (see `references/dataset_schema.md`) instead of relying on `synthesize`.
+- Scenario quality follows the agent's instructions and tool descriptions. Tighten vague tool descriptions before the first run.
+- Each run generates new scenarios; there is no seed. Copy cases you want to keep into a hand-written dataset.

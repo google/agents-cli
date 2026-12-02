@@ -38,9 +38,17 @@ run:
 
 # Deploy the agent remotely
 {%- if cookiecutter.deployment_target == 'cloud_run' %}
+# Read GOOGLE_CLOUD_PROJECT from .env, without exporting it: the app loads .env itself.
+ifneq (,$(wildcard ./.env))
+    include .env
+endif
+# Deploys to GOOGLE_CLOUD_PROJECT (from .env or the environment), else the active
+# gcloud project, looked up only when deploy runs. It is passed explicitly, so
+# agents-cli deploy asks no confirmation.
+deploy: DEPLOY_PROJECT = $(or $(filter-out your-gcp-project-id your-project-id,$(GOOGLE_CLOUD_PROJECT)),$(shell gcloud config get-value project 2>/dev/null))
 # Usage: make deploy [IAP=true] [PORT=8080] - Set IAP=true to enable Identity-Aware Proxy, PORT to specify container port
 deploy:
-	agents-cli deploy $(if $(IAP),--iap) $(if $(PORT),--port $(PORT))
+	agents-cli deploy $(foreach p,$(DEPLOY_PROJECT),--project $(p)) $(if $(IAP),--iap) $(if $(PORT),--port $(PORT))
 {%- elif cookiecutter.deployment_target == 'gke' %}
 # Provisions the cluster with Terraform, builds the image and rolls it out.
 deploy:
@@ -77,7 +85,7 @@ load-test:
 
 # Run code quality checks
 lint:
-	npm run lint
+	npm run lint && npm run format:check && npm run typecheck
 
 # ==============================================================================
 # TypeScript-specific targets

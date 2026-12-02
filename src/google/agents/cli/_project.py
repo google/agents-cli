@@ -71,6 +71,10 @@ CREATE_PROJECT_HINT = (
     "    agents-cli create my-agent -y    # accept the defaults (adk_python template, agent_runtime target)"
 )
 
+NO_MANIFEST_FOUND = (
+    "No agents-cli-manifest.yaml found in the current directory or its parents."
+)
+
 
 def agent_package_name(agent_directory: str) -> str:
     """Return the package name (basename) of ``agent_directory``."""
@@ -388,20 +392,24 @@ def is_project_moved() -> bool:
 # ---------------------------------------------------------------------------
 
 
+def require_project_root(dir: Path | None = None) -> Path:
+    """Return the project root above ``dir`` (default: cwd), or raise if none."""
+    root = find_project_root(dir)
+    if not root:
+        raise click.ClickException(
+            f"{NO_MANIFEST_FOUND}\n"
+            "  Run this command from your project root, or create a project first:\n"
+            f"{CREATE_PROJECT_HINT}"
+        )
+    return root
+
+
 def chdir_project_root(dir: Path | None = None) -> None:
     """
     Locate the project root relative to the supplied directory and chdir to it.
     Raise if no root is found.
     """
-    if dir is None:
-        dir = Path.cwd()
-    root = find_project_root(dir)
-    if not root:
-        raise click.ClickException(
-            "No agents-cli-manifest.yaml found in the current directory or its parents.\n"
-            "  Run this command from your project root, or create a project first:\n"
-            f"{CREATE_PROJECT_HINT}"
-        )
+    root = require_project_root(dir)
     # Only announce the root when we actually move (i.e. run from a subdir).
     if root.resolve() != Path.cwd().resolve():
         click.echo(f"Using project root directory: {root}", err=True)

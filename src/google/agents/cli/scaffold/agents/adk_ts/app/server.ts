@@ -40,15 +40,25 @@ const server = new AdkApiServer({
   a2a: true,
 });
 
+let markReady!: () => void;
+const ready = new Promise<void>((resolve) => {
+  markReady = resolve;
+});
+
 // start() adds adk-devtools' request checks (the DNS-rebinding guard and the origin check) and its
 // routes, then calls listen(). Adding app-info there puts it behind those checks and serves it from
 // the first request. After start() would be too late: start() returns only once the A2A routes are
 // mounted, and the server answers requests before that.
 const listen = server.app.listen;
 server.app.listen = (...args: unknown[]) => {
+  // Hold A2A requests until start() finishes mounting A2A routes.
+  server.app.use(`/a2a/${APP_NAME}`, (_req: unknown, _res: unknown, next: () => void) => {
+    void ready.then(() => next());
+  });
   server.app.get('/apps/:appName/app-info', serveAppInfo);
   const appUrl = process.env.APP_URL;
-  if (appUrl) server.app.use(`/a2a/${APP_NAME}/.well-known/agent-card.json`, advertiseAppUrl(appUrl));
+  if (appUrl)
+    server.app.use(`/a2a/${APP_NAME}/.well-known/agent-card.json`, advertiseAppUrl(appUrl));
   return listen.apply(server.app, args);
 };
 try {
@@ -58,6 +68,7 @@ try {
   console.error(`Failed to start the server: ${(e as Error).message}`);
   process.exit(1);
 }
+markReady();
 
 // Cloud Run and GKE send SIGTERM before stopping the container; without a handler, node (PID 1)
 // keeps running until SIGKILL at the end of the grace period.
@@ -73,11 +84,15 @@ function advertiseAppUrl(appUrl: string) {
   return (_req: unknown, res: CardResponse, next: () => void): void => {
     const json = res.json.bind(res);
     res.json = (card: AgentCard) => {
-      const publicUrl = (url: string) => url.replace(/^https?:\/\/[^/]+/, appUrl.replace(/\/+$/, ''));
+      const publicUrl = (url: string) =>
+        url.replace(/^https?:\/\/[^/]+/, appUrl.replace(/\/+$/, ''));
       return json({
         ...card,
         url: publicUrl(card.url),
-        additionalInterfaces: card.additionalInterfaces?.map((i) => ({ ...i, url: publicUrl(i.url) })),
+        additionalInterfaces: card.additionalInterfaces?.map((i) => ({
+          ...i,
+          url: publicUrl(i.url),
+        })),
       });
     };
     next();
@@ -125,7 +140,8 @@ async function collectLlmAgents(
       name: agent.name,
       description: agent.description ?? '',
       // A provider's instruction depends on the session, so only its kind is reported.
-      instruction: typeof agent.instruction === 'string' ? agent.instruction : '<InstructionProvider>',
+      instruction:
+        typeof agent.instruction === 'string' ? agent.instruction : '<InstructionProvider>',
       tools: tools.flatMap((tool) => {
         const declaration = tool._getDeclaration();
         return declaration ? [{ functionDeclarations: [declaration] }] : [];
@@ -134,7 +150,8 @@ async function collectLlmAgents(
     };
     for (const tool of tools) {
       // AgentTool keeps its agent in a private field, so read it the way ADK Java's getAgent() does.
-      const toolAgent = tool instanceof AgentTool ? (tool as unknown as { agent: unknown }).agent : undefined;
+      const toolAgent =
+        tool instanceof AgentTool ? (tool as unknown as { agent: unknown }).agent : undefined;
       if (toolAgent instanceof BaseAgent) await collectLlmAgents(toolAgent, agents, visited);
     }
   }

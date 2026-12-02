@@ -49,25 +49,37 @@ def delete_path(path: Path) -> None:
 
 
 def make_folders_writable(root: Path) -> None:
-    """Let ``rmtree`` delete what read-only folders under ``root`` hold.
+    """Let ``rmtree`` delete what read-only folders and files under ``root`` hold.
 
-    Best effort: a folder it cannot change is left as it is.
+    Best effort: anything it cannot change is left as it is.
     """
     if root.is_symlink():
         return
-    _make_writable(root)
-    for folder, subfolders, _ in os.walk(root):
+    _make_folder_writable(root)
+    for folder, subfolders, files in os.walk(root):
         for name in subfolders:
             subfolder = os.path.join(folder, name)
             # chmod follows links, so a linked folder is skipped to keep the change
             # inside `root` (CWE-59). Each one is changed before os.walk lists it.
             if not os.path.islink(subfolder):
-                _make_writable(subfolder)
+                _make_folder_writable(subfolder)
+        for name in files:
+            file_path = os.path.join(folder, name)
+            # Git marks packfiles/objects read-only on Windows, where rmtree fails on them.
+            if not os.path.islink(file_path):
+                _make_file_writable(file_path)
 
 
-def _make_writable(folder: str | Path) -> None:
+def _make_folder_writable(folder: str | Path) -> None:
     with contextlib.suppress(OSError):
         os.chmod(folder, stat.S_IRWXU)
+
+
+def _make_file_writable(file_path: str | Path) -> None:
+    with contextlib.suppress(OSError):
+        mode = os.lstat(file_path).st_mode
+        if not (mode & stat.S_IWUSR):
+            os.chmod(file_path, mode | stat.S_IWUSR)
 
 
 def is_real_dir(path: Path) -> bool:

@@ -27,7 +27,7 @@ Compared to the always-on [Cloud Trace telemetry](cloud-trace.md), this plugin r
 ## Prerequisites
 
 *   Agent project generated with the `adk_python` template.
-*   `google-adk` with the `bigquery-analytics` extra. The `adk_python` template already depends on `google-adk[gcp,otel-gcp,bigquery-analytics]>=2.12.0`.
+*   `google-adk` with the `bigquery-analytics` extra. The `adk_python` template already depends on `google-adk[gcp,otel-gcp,bigquery-analytics]>=2.14.1`.
 *   A Google Cloud project with BigQuery API and BigQuery Storage API enabled (typically handled by Terraform).
 
 ---

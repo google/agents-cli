@@ -55,10 +55,14 @@ local-backend:
 
 # Deploy the agent remotely
 {%- if cookiecutter.deployment_target == 'cloud_run' %}
+# Deploys to GOOGLE_CLOUD_PROJECT (from .env or the environment), else the active
+# gcloud project, looked up only when deploy runs. It is passed explicitly, so
+# agents-cli deploy asks no confirmation.
+deploy: DEPLOY_PROJECT = $(or $(filter-out your-gcp-project-id your-project-id,$(GOOGLE_CLOUD_PROJECT)),$(shell gcloud config get-value project 2>/dev/null))
 # Usage: make deploy [PORT=8080]
 #   PORT=8080 - Specify container port
 deploy:
-	agents-cli deploy $(if $(PORT),--port $(PORT))
+	agents-cli deploy $(foreach p,$(DEPLOY_PROJECT),--project $(p)) $(if $(PORT),--port $(PORT))
 {%- elif cookiecutter.deployment_target == 'gke' %}
 # Provisions the cluster with Terraform, builds the image and rolls it out.
 deploy:
@@ -100,9 +104,9 @@ load-test:
 		-Pload.users=$(or $(USERS),10) \
 		-Pload.ramp=$(or $(RAMP),2)
 
-# Run code quality checks
+# Run code quality checks (without -q, which hides Spotless's findings)
 lint:
-	./gradlew -q checkstyleMain checkstyleTest
+	./gradlew spotlessCheck
 
 # Build the project
 build:

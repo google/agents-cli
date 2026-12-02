@@ -13,9 +13,15 @@
 # limitations under the License.
 
 import contextlib
+{%- if cookiecutter.agent_gateway %}
+import functools
+{%- endif %}
 import os
 from collections.abc import AsyncIterator
 
+{% if cookiecutter.agent_gateway -%}
+import aiohttp
+{% endif -%}
 from a2a.server.tasks import InMemoryTaskStore
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -33,6 +39,46 @@ from {{cookiecutter.agent_package}}.app_utils.reasoning_engine_adapter import (
 {%- endif %}
 
 load_dotenv()
+{%- if cookiecutter.agent_gateway %}
+
+# Exact hosts, not 169.254.0.0/16: Python's proxy_bypass (used by aiohttp)
+# ignores CIDR ranges, and only the metadata server should skip the gateway.
+_AGENT_GATEWAY_NO_PROXY_HOSTS = (
+    "169.254.169.254",
+    "metadata.google.internal",
+    "127.0.0.1",
+    "localhost",
+)
+
+
+def _configure_agent_gateway() -> None:
+    """Default aiohttp to HTTPS_PROXY, keeping metadata and loopback direct."""
+    existing: list[str] = []
+    for var in ("NO_PROXY", "no_proxy"):
+        for raw in os.environ.get(var, "").split(","):
+            if entry := raw.strip():
+                existing.append(entry)
+    # Appending to "*" breaks Python's wildcard bypass; sync lowercase no_proxy
+    # too because urllib ignores NO_PROXY whenever no_proxy is set on POSIX.
+    merged = (
+        "*"
+        if "*" in existing
+        else ",".join(dict.fromkeys([*existing, *_AGENT_GATEWAY_NO_PROXY_HOSTS]))
+    )
+    os.environ["NO_PROXY"] = merged
+    if "no_proxy" in os.environ:
+        os.environ["no_proxy"] = merged
+
+    # aiohttp defaults trust_env=False, so sessions that leave it unset (e.g.
+    # google-auth's async transport) would bypass the Agent Gateway egress proxy.
+    # Callers that pass trust_env=False explicitly keep their choice.
+    aiohttp.ClientSession.__init__ = functools.partialmethod(
+        aiohttp.ClientSession.__init__, trust_env=True
+    )
+
+
+_configure_agent_gateway()
+{%- endif %}
 allow_origins = (
     os.getenv("ALLOW_ORIGINS", "").split(",") if os.getenv("ALLOW_ORIGINS") else None
 )
@@ -42,6 +88,11 @@ otel_to_cloud = os.environ.get(
 ).lower() in ("true", "1")
 {%- else %}
 otel_to_cloud = True
+# Cloud Run marks about one request every 10 s per instance as sampled
+# (https://cloud.google.com/run/docs/trace), and a load balancer or caller can do
+# the same on GKE. The default sampler follows that flag and drops every span of
+# the other requests, so record a trace for each request.
+os.environ.setdefault("OTEL_TRACES_SAMPLER", "always_on")
 {%- endif %}
 
 AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

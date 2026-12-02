@@ -27,8 +27,8 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
- * Tests the agent card skills for each kind of root agent, so replacing ROOT_AGENT with a
- * workflow or a toolless agent keeps a useful card.
+ * Tests the agent card skills for each kind of root agent, so replacing ROOT_AGENT with a workflow
+ * or a toolless agent keeps a useful card.
  */
 class AgentCardTest {
 

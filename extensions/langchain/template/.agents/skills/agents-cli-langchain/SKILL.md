@@ -1,8 +1,8 @@
 ---
 name: agents-cli-langchain
 description: >
-  Use when working in this project — adding tools, editing the agent, running,
-  evaluating, serving or deploying it — or when guidance mentions ADK, LlmAgent,
+  Use when working in this project (adding tools, editing the agent, running,
+  evaluating, serving or deploying it), or when guidance mentions ADK, LlmAgent,
   google.adk, adk web, or an ADK runner. This project is LangChain/LangGraph
   scaffolded by agents-cli, so ADK-specific instructions do not apply.
 ---
@@ -10,9 +10,12 @@ description: >
 # LangChain project (agents-cli)
 
 The agent is a compiled LangGraph graph exported as `root_agent` from
-`app/agent.py`. There is no `google.adk` dependency and no ADK runner. Other
-`google-agents-cli-*` skills assume ADK; where they describe the agent itself,
-this skill wins.
+`app/agent.py`. There is no `google.adk` dependency and no ADK runner.
+
+For LangChain or LangGraph API code, use LangChain's skills. If they're
+missing, ask the user before running `npx skills add langchain-ai/langchain-skills`.
+agents-cli still handles scaffold, eval, deploy, observability and publishing;
+this skill covers where each differs from the agents-cli skills.
 
 **Experimental, and Agent Runtime is degraded.** Deploy to cloud_run or gke. On
 agent_runtime the app serves, but `publish gemini` is refused, the Console
@@ -50,15 +53,16 @@ LangChain (LCEL chains, `AgentExecutor`) is not supported: not compiled graphs.
 agents-cli install                  # uv sync
 agents-cli playground               # langgraph dev, port 8080
 agents-cli run "hello"              # invoke the graph in-process
-agents-cli eval generate --dataset tests/eval/datasets/basic-dataset.json -o tests/eval/output/
-agents-cli eval grade --traces tests/eval/output/<dataset>.json --config tests/eval/eval_config.yaml
+agents-cli eval run                 # generate traces, then grade them
 agents-cli deploy                   # unchanged
-agents-cli scaffold enhance -d cloud_run --cicd-runner github_actions   # add infra later
+agents-cli scaffold enhance -d cloud_run --cicd-runner <runner>   # add infra later
 ```
 
 `playground`, `run` and `eval generate` are overridden by
-`agents-cli-extension.yaml` at the project root. Prefix any command with
-`AGENTS_CLI_DISABLE_OVERRIDES=1` to reach the built-in instead.
+`agents-cli-extension.yaml` at the project root, and `eval run` uses the
+`eval generate` override. Run `eval grade` alone to regrade saved traces.
+Prefix any command with `AGENTS_CLI_DISABLE_OVERRIDES=1` to reach the built-in
+instead.
 
 ## Serving & Persistence
 
@@ -82,15 +86,19 @@ startup:
 
 - Renaming `root_agent` or `app`, which breaks `run`, eval and deploy.
 - Reaching for `eval dataset synthesize` or `eval optimize`: they need ADK.
-  Write cases into `tests/eval/datasets/` and use `eval generate` + `eval grade`.
+  Write cases into `tests/eval/datasets/` and use `eval run`.
 - Expecting `/run_sse` or ADK session routes; this server serves A2A.
 - Running `agents-cli run --url ...` against a deployed agent without
-  `AGENTS_CLI_DISABLE_OVERRIDES=1`, which invokes the local graph instead.
+  `AGENTS_CLI_DISABLE_OVERRIDES=1`: the `run` override rejects `--url` and
+  `--mode` with an error.
 - `run` and `eval generate` call Gemini on Gemini platform with ADC, so they need
   `GOOGLE_CLOUD_PROJECT` and credentials, or `GOOGLE_API_KEY` / `GEMINI_API_KEY`
   in `.env`.
 
 ## References
 
-- `references/langchain.md` — framework contract and per-command detail.
-- `references/samples.md` — agents worth copying from, by shape.
+- `references/langchain.md`: framework contract and per-command detail.
+- `references/samples.md`: agents worth copying from, by shape.
+- `references/eval.md`: how `eval generate` runs here, measuring tokens and latency, and cost levers.
+- `references/deploy.md`: deployment targets, sessions and publishing.
+- `references/observability.md`: telemetry, content capture and debugging traces.

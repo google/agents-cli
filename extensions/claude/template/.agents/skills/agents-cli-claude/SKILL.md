@@ -1,8 +1,8 @@
 ---
 name: agents-cli-claude
 description: >
-  Use when working in this project — adding tools, editing the agent, running,
-  evaluating, serving or deploying it — or when guidance mentions ADK, LlmAgent,
+  Use when working in this project (adding tools, editing the agent, running,
+  evaluating, serving or deploying it), or when guidance mentions ADK, LlmAgent,
   google.adk, adk web, or an ADK runner. This project is a Claude Agent SDK
   agent scaffolded by agents-cli, so ADK-specific instructions do not apply.
 ---
@@ -10,9 +10,9 @@ description: >
 # Claude Agent SDK project (agents-cli)
 
 The agent is a `ClaudeAgentOptions` exported as `root_agent` from
-`app/agent.py`. There is no `google.adk` dependency and no ADK runner. Other
-`google-agents-cli-*` skills assume ADK; where they describe the agent itself,
-this skill wins.
+`app/agent.py`. There is no `google.adk` dependency and no ADK runner.
+`agents-cli` handles scaffold, eval, deploy, observability and publish; this skill covers where
+Claude Agent SDK differs from the agents-cli skills.
 
 **Experimental.** Deploy to agent_runtime (limits: `references/claude.md`) or cloud_run.
 The model runs on Claude on Gemini platform and must be enabled in Model Garden.
@@ -69,15 +69,16 @@ keep `Bash` and file-editing tools out of a served agent unless the user asks.
 agents-cli install                  # uv sync
 agents-cli run "hello"              # run root_agent in process; prints a session id
 agents-cli run "and?" --session-id <id>   # continue that conversation
-agents-cli eval generate --dataset tests/eval/datasets/basic-dataset.json -o tests/eval/output/
-agents-cli eval grade --traces tests/eval/output/<dataset>.json --config tests/eval/eval_config.yaml
+agents-cli eval run                 # generate traces, then grade them
 agents-cli deploy
 agents-cli scaffold enhance -d cloud_run --cicd-runner github_actions   # add infra later
 ```
 
 `run`, `eval generate`, `publish gemini`, `playground`, `eval dataset` and
-`eval optimize` are overridden by `agents-cli-extension.yaml` at the project root.
-Prefix any command with `AGENTS_CLI_DISABLE_OVERRIDES=1` to reach the built-in instead.
+`eval optimize` are overridden by `agents-cli-extension.yaml` at the project root,
+and `eval run` uses the `eval generate` override. Run `eval grade` alone to
+regrade saved traces. Prefix any command with `AGENTS_CLI_DISABLE_OVERRIDES=1`
+to reach the built-in instead.
 
 ## Serving
 
@@ -93,14 +94,14 @@ and deployment.
 - Leaving `tools` unset: the agent then gets every built-in Claude Code tool.
 - Using a model id that is not enabled on Gemini platform for the project.
 - Reaching for `eval dataset synthesize` or `eval optimize`: they need ADK.
-  Write cases into `tests/eval/datasets/` and use `eval generate` + `eval grade`.
+  Write cases into `tests/eval/datasets/` and use `eval run`.
 - Expecting `/run_sse` or ADK's REST session routes; this server serves A2A and
   Agent Runtime's `:query` / `:streamQuery`.
 
 ## References
 
-- `references/claude.md` — how a turn runs, model access, project settings, sessions,
+- `references/claude.md`: how a turn runs, model access, project settings, sessions,
   calling other agents, telemetry and logs.
-- `references/migrate-claude-agent.md` — moving an existing Claude Agent SDK agent into
+- `references/migrate-claude-agent.md`: moving an existing Claude Agent SDK agent into
   this project and onto GCP.
-- `references/migrate-from-aws.md` — extra migration steps for an agent running on AWS.
+- `references/migrate-from-aws.md`: extra migration steps for an agent running on AWS.

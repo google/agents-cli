@@ -1,0 +1,41 @@
+# Gradle and build outputs
+.gradle
+.kotlin
+build
+dist
+test-results
+
+# Environment and credentials
+.env
+.env.*
+*.pem
+*-key.json
+credentials*.json
+
+# Git
+.git
+.gitignore
+
+# Infrastructure and local tooling
+deployment
+.terraform*
+*.tfstate*
+*.tfplan
+.adk
+extensions
+.agents-cli-original
+tools
+
+# IDE and OS
+.idea
+.vscode
+*.iml
+*.ipr
+*.iws
+.settings
+.project
+.classpath
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

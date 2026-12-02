@@ -1,163 +1,92 @@
-# Agent Runtime infrastructure
+# Agent Runtime
 
-> **Assumes `/google-agents-cli-scaffold` scaffolding.** If your project isn't scaffolded yet, see `/google-agents-cli-scaffold` first.
+## How deploy works
 
-## Deployment Architecture
+`agents-cli deploy` uploads the project and Agent Runtime builds the image from the project-root `Dockerfile` (required unless you pass a prebuilt `--image`; scaffolded projects ship one). The same image serves Cloud Run and GKE. File selection honors the project-root `.gcloudignore`, else the project-root `.gitignore`.
 
-Agent Runtime in Gemini platform uses **container-based deployment**: `agents-cli deploy` packages your project and Agent Runtime builds a container image from your project's `Dockerfile` (required at the project root; scaffolded projects ship one). To deploy an image you already built instead, pass `agents-cli deploy --image <artifact-registry-uri>`; no `Dockerfile` or source upload is needed. An existing agent can't switch between the two (Terraform-provisioned agents are source builds), so pick one per agent. On the first deploy of a new Agent Identity agent, the image starts once before its env vars and secrets are applied, so it must start without them.
+1. `deploy` packages the files and starts the create or update.
+2. Agent Runtime builds the image and creates or updates the agent.
+3. `deploy` writes `deployment_metadata.json` with the resource name.
+4. For A2A projects, `deploy` copies the served agent card to the engine's `spec.agent_card`, where Agent Registry reads it.
 
-File selection honors the project-root `.gcloudignore`, else the project-root `.gitignore` (nested `.gitignore` files are not consulted).
+To deploy an image you already built, pass `--image <artifact-registry-uri>`: no `Dockerfile` or upload is needed, the image must be readable by the Agent Runtime service agent (`roles/artifactregistry.reader`), and `--build-args` can't be combined with it. An existing agent can't switch between source and image deploys (Terraform-created agents are source builds), so pick one per agent. On the first deploy of a new Agent Identity agent the image starts once before env vars and secrets apply, so it must start without them.
 
-Each template builds the served application its own way:
+There is no `gcloud` command for Agent Runtime: deploy with `agents-cli deploy` and query with `agents-cli run --url`.
 
-- **Python** — the container runs `uvicorn app.fast_api_app:app`, the same entrypoint as Cloud
-  Run and GKE. Which routes that app exposes depends on the framework; check
-  `app/fast_api_app.py`. There is no top-level `AgentEngineApp`/`AdkApp` deployment
-  entrypoint — the container serves HTTP directly.
-- **Go** — the container runs the binary compiled from `main.go`, which composes ADK Go's
-  launcher sub-commands (`web`, `api`, `a2a`, `appinfo`). Agent Runtime is supported natively,
-  so there is no adapter layer.
+Deploys take 5 to 10 minutes. A timed-out or cancelled command keeps running server-side: run `agents-cli deploy --status` every minute until it reports success or failure. `--no-wait` starts the deploy and returns at once; `--status` then writes `deployment_metadata.json`, stores an A2A project's agent card (as a normal deploy does) and prints the normal success output. If the agent was created but the metadata is missing, write the resource name into the file's `remote_agent_runtime_id` by hand.
 
-`agents-cli deploy` labels the deployment with the `framework` recorded in
-`agents-cli-manifest.yaml`, and `--framework` overrides it. Terraform has its own copy, the
-`agent_framework` default in `deployment/terraform/*/variables.tf`, so editing the manifest
-alone leaves the tfvar stale and the next `terraform apply` puts the old label back. Edit
-both. The label picks the console playground and decides whether ADK class methods are
-declared; it does not constrain the container.
+`--update-only` fails instead of creating a new agent when none exists. Use it when Terraform created the agent and `deploy` must only update it.
 
-> **ADK Python projects.** `fast_api_app.py` builds the FastAPI `app` via
-> `get_fast_api_app(web=True, lifespan=...)`. The lifespan builds one `Runner`
-> from the shared session/artifact services (`app_utils/services.py`) and mounts
-> A2A routes (`attach_a2a_routes`); `attach_reasoning_engine_routes(app)` adds
-> the reasoning_engine contract routes (the adapter constructs an `AdkApp`
-> internally to dispatch the native `:streamQuery`/`:query` contract). So the
-> container serves the ADK HTTP surface (`/run_sse`, `/apps/...`), the A2A routes
-> under `/a2a/{app_name}` (JSON-RPC + agent card), and the reasoning_engine
-> adapter routes `/api/reasoning_engine` + `/api/stream_reasoning_engine` (used
-> by the console playground and ADK registration with Gemini).
+## Languages and frameworks
 
-> **ADK Go projects.** `main.go` composes launcher sub-commands instead of building a web
-> app. The `agentengine` sub-launcher (`google.golang.org/adk/v2/cmd/launcher/web/agentengine`,
-> constructed as `agentengine.NewLauncher(rootAgent.Name())`) is the counterpart
-> to Python's reasoning_engine adapter — it is what makes the console playground
-> work. The container serves the ADK HTTP surface at the root (hence
-> `-path_prefix /`), the agent card at `/.well-known/agent-card.json` and A2A
-> JSON-RPC at `/a2a/v1/invoke`. There is no `webui` sub-launcher on this target.
+Python and Go projects deploy. The Python container runs `uvicorn app.fast_api_app:app`; the Go container runs the binary built from `main.go`. Check those files for the routes the app serves.
 
-### The `/api` HTTP passthrough
+`deploy` labels the agent with the manifest's `framework`; `--framework` overrides it. The label picks the Console playground and the runtime contract the agent declares. Terraform keeps its own copy, `agent_framework` in `deployment/terraform/*/variables.tf`, so edit both or the next `terraform apply` restores the old label.
 
-Agent Runtime exposes the container's HTTP routes externally under an
-`/api` prefix, so deployed agents are reachable without a public Cloud Run URL:
+Some frameworks lose Agent Runtime features, such as the Console playground, the Console session view or `publish gemini`; the framework's skill says which, and which target to use instead.
+
+## The `/api` passthrough
+
+Agent Runtime exposes the container's HTTP routes under `/api`:
 
 ```
 https://{location}-aiplatform.googleapis.com/reasoningEngines/v1/{resource}/api/{container_path}
 ```
 
-where `{resource}` is the full `projects/.../reasoningEngines/...` name. For
-example, the A2A agent card (container route `/a2a/{app_name}/.well-known/agent-card.json`)
-is reachable at:
-
-```
-https://{location}-aiplatform.googleapis.com/reasoningEngines/v1/{resource}/api/a2a/{app_name}/.well-known/agent-card.json
-```
-
-`{app_name}` is `create_params.app_name` in `agents-cli-manifest.yaml`;
-projects created before that key existed use the basename of
-`agent_directory`, e.g. `my_agent` for `src/my_agent` (`app_name` is recorded
-in `deployment_metadata.json`). This is
-the exact URL `deploy` advertises on success and `run` constructs for
-`--mode a2a` against an Agent Runtime URL — both
-authenticate with your Google credentials. On Agent Runtime, `publish` defaults
-to **ADK** registration (`:streamQuery` against the reasoning-engine resource
-name) rather than this card URL; pass `--registration-type a2a` if your container
-serves only A2A.
-
-## Deploying
-
-Deploy with `agents-cli deploy` (run `agents-cli deploy --help` for the full flag reference). CI/CD pipelines invoke the same command.
-
-**Deployment flow:**
-1. `agents-cli deploy` packages the project files (honoring `.gcloudignore`/`.gitignore`)
-2. Agent Runtime builds the container image and creates/updates the Agent Runtime instance
-3. Writes `deployment_metadata.json` with the engine resource ID
-4. For A2A projects, copies the served agent card to the engine's `spec.agent_card`, where Agent Registry reads it
-
-## Terraform Resource
-
-Agent Runtime uses `google_vertex_ai_reasoning_engine` in `deployment/terraform/single-project/service.tf` (and the `cicd/service.tf` variant for CI/CD-managed deployments). Check those files for current scaling, concurrency, and resource limit settings.
-
-Key difference from Cloud Run: the `lifecycle.ignore_changes` (covering `container_spec`, `source_code_spec`, `deployment_spec`, and `agent_card`) is critical — the image, source, and A2A agent card are updated by `agents-cli deploy` / CI/CD, not Terraform. The resource uses the `google-beta` provider because only it has `spec.agent_card`.
-
-If your `service.tf` doesn't list `spec[0].agent_card` in `ignore_changes` (projects scaffolded with older agents-cli versions), a `terraform apply` that changes the engine's `spec` clears the agent card, and Agent Registry stops listing the agent as A2A. Run `agents-cli scaffold upgrade` to pick up the updated `service.tf`, or rerun `agents-cli deploy` after such an apply to write the card back.
+`{resource}` is the full `projects/.../reasoningEngines/...` name. The A2A card of a Python project is at `.../api/a2a/{app_name}/.well-known/agent-card.json`, where `{app_name}` is `create_params.app_name` in `agents-cli-manifest.yaml` (projects from before that key use the basename of the agent directory, `my_agent` for `src/my_agent`). `deploy` prints this URL on success, and `run --url ... --mode a2a` builds it from an Agent Runtime URL. Both authenticate with your Google credentials. Event triggers (Pub/Sub push, Eventarc) reach container routes through the same prefix.
 
 ## deployment_metadata.json
 
-Written by `agents-cli deploy` after a successful deployment:
+`deploy` records `remote_agent_runtime_id` (the full `projects/.../reasoningEngines/...` name), `deployment_target`, `is_a2a`, `language`, `agent_directory`, `app_name` and a timestamp. Later deploys read it to update instead of create; `run --url` and `publish gemini` read the resource name from it. Cloud Run doesn't use it.
 
-```json
-{
-  "remote_agent_runtime_id": "projects/PROJECT/locations/LOCATION/reasoningEngines/ENGINE_ID",
-  "deployment_target": "agent_runtime",
-  "is_a2a": true,
-  "agent_directory": "app",
-  "deployment_timestamp": "2025-02-25T10:30:00.000+00:00"
-}
-```
+Keep it out of git: add `deployment_metadata.json` to `.gitignore`. `deploy` trusts a recorded ID without checking its project, so a committed dev ID points the staging and prod CI deploys at the dev agent. Without the file, CI finds each environment's agent by display name. <!-- remove when the template gitignores deployment_metadata.json and deploy rejects an ID from another project -->
 
-Used by: subsequent deploys (update vs create), `agents-cli run --url`, and `agents-cli publish` (reads the runtime ID for the default ADK registration on Agent Runtime, and constructs the A2A card URL only when A2A registration is explicitly chosen). Cloud Run does not use this file.
+## Terraform
 
-If deployment times out but the engine was created, manually populate this file with the engine resource ID.
+The agent is `google_vertex_ai_reasoning_engine` in `deployment/terraform/single-project/service.tf` (and `cicd/service.tf`). Its `lifecycle.ignore_changes` covers `container_spec`, `source_code_spec`, `deployment_spec` and `agent_card`, because `deploy` and CI/CD update the image and the A2A agent card, not Terraform. Keep that block. The resource uses the `google-beta` provider, the only one with `spec.agent_card`. A `service.tf` from an older agents-cli lacks `spec[0].agent_card` in `ignore_changes`: a `terraform apply` that changes `spec` then clears the card and Agent Registry stops listing the agent as A2A. Run `agents-cli scaffold upgrade`, or rerun `agents-cli deploy` after such an apply.
 
-## CI/CD Differences from Cloud Run
+Env vars come from `agents-cli deploy` for imperative deploys and from `service.tf` for Terraform-managed ones. A `deploy` update keeps env vars already on the agent, `service.tf`'s included; the values you pass win for their keys.
 
-| Aspect | Agent Runtime | Cloud Run |
-|--------|-------------|-----------|
-| **Build** | Dockerfile → image (built by Agent Runtime) | Dockerfile → image (`gcloud builds`) |
-| **Deploy command** | `agents-cli deploy` | `gcloud run deploy --image ...` |
-| **Artifact** | Container image | Container image in Artifact Registry |
-| **Language toolchain version** | Configurable in Dockerfile | Configurable in Dockerfile |
-| **Load testing** | Scaffolded load test against the Agent Runtime endpoint | Scaffolded load test, direct HTTP to the Cloud Run URL |
+CI/CD pipelines run the same `agents-cli deploy`; Cloud Run and GKE pipelines pass `--image` to it.
 
-## Playground & Remote Testing
+## Test
 
 ```bash
-# Local mode (uses local agent instance)
-agents-cli playground
-
-# Query your deployed Agent Runtime remotely (ADK projects; use --mode a2a otherwise)
-agents-cli run --url https://LOCATION-aiplatform.googleapis.com/v1/projects/PROJECT/locations/LOCATION/reasoningEngines/ID --mode adk "Hello, what can you do?"
+agents-cli run --url https://LOCATION-aiplatform.googleapis.com/v1/projects/PROJECT/locations/LOCATION/reasoningEngines/ID --mode a2a "Hello"
 ```
 
-`--mode` is required with `--url`: use `adk` for the ADK streaming API (`:streamQuery`) or `a2a` for the A2A protocol. Add `-v` for full JSON event payloads. Auth is auto-detected via Google Cloud credentials.
+Add `-v` for full event payloads, `-H "Key: Value"` to override auth.
 
-To query Agent Runtime programmatically:
+## Sizing
 
-```python
-import agentplatform
+Scale `--concurrency`, `--memory` and `--max-instances` together (defaults in `agents-cli deploy --help`). `--min-instances` defaults to 0, so the first request after idle waits for a cold start; set it to 1 or more when latency matters, and the instances bill while idle. Each in-flight request holds its context in memory, so raising concurrency without memory is the usual OOM cause. Tune with the scaffolded load test: high max latency means more concurrency, OOM restarts mean more memory or less concurrency.
 
-client = agentplatform.Client(location="us-east1")
-agent = client.runtimes.get(name="projects/PROJECT/locations/LOCATION/reasoningEngines/ENGINE_ID")
-
-async for event in agent.async_stream_query(message="Hello!", user_id="test"):
-    print(event)
+```bash
+agents-cli deploy --cpu 4 --concurrency 16 --memory 16Gi --min-instances 1 --max-instances 20
 ```
 
-## Session & Artifact Services
+A Terraform-created agent starts with the sizes in `service.tf`; later deploys keep any size you don't pass. Light agents can raise concurrency to 16 to 32 after a load test: [Optimize and scale](https://docs.cloud.google.com/gemini-enterprise-agent-platform/scale/runtime/optimize-and-scale#underutilized-workers).
 
-> **ADK projects.** The two paragraphs below are the ADK scaffold's session and
-> artifact wiring. The environment-variable sources at the end of this section
-> apply to any framework.
+## Networking
 
-Agent Runtime always uses in-memory sessions at scaffold time; at runtime `app_utils/services.py` upgrades to `VertexAiSessionService` when Agent Runtime injects `GOOGLE_CLOUD_AGENT_ENGINE_ID`. `get_fast_api_app` receives the `shared://session` URI, resolved by `services.py`.
+Agent Runtime can't reach your VPC by default. Create a [network attachment](https://cloud.google.com/vpc/docs/create-manage-network-attachments) and deploy with `--network-attachment`; add `--dns-peering-domain`, `--dns-peering-project` and `--dns-peering-network` for private DNS. PSC settings are fixed after creation: changing them means deleting and redeploying the agent, which loses its resource ID and managed sessions, so ask the user first. [PSC interface docs](https://cloud.google.com/gemini-enterprise-agent-platform/scale/runtime/private-service-connect-interface).
 
-Artifacts use `GcsArtifactService` when `LOGS_BUCKET_NAME` is set, otherwise `InMemoryArtifactService`.
+## Identity
 
-Environment variables set during deployment come from `agents-cli deploy` (the CLI's `deploy/agent_runtime.py`) for SDK deploys, and from `deployment/terraform/single-project/service.tf` (or the `cicd/` variant) for Terraform-managed deploys. Check those for current values.
+The manifest's `create_params.agent_runtime.identity_default` picks a new agent's identity. With `agent_identity` (new projects), the agent runs as its own [Agent Identity](https://docs.cloud.google.com/gemini-enterprise-agent-platform/scale/runtime/agent-identity) principal, which `deploy` prints, and ignores `--service-account`. A `deploy` that creates the agent grants the principal baseline roles; Terraform grants `agent_identity_roles`. Grant anything else, Secret Manager included, to that principal. With `service_account` or no key, the agent runs as `--service-account`, else the Reasoning Engine service agent.
 
-### Memory Bank
+`--agent-identity` or `--no-agent-identity` switches an existing agent; passing neither keeps its identity. Agent Gateway binding needs Agent Identity.
 
-To enable cross-session memory on Agent Runtime, configure `memory_bank_config` via `context_spec`. See the ADK [`cross-session-memory` recipe](https://github.com/google/adk-recipes/tree/main/core/python/cross-session-memory) for the full pattern.
+## Frontend
 
-## Networking (PSC Interface)
+Agent Runtime has no IAP. For a custom UI, deploy the frontend separately (Cloud Run or Cloud Storage) and call the Agent Runtime API from it.
 
-Agent Runtime cannot reach your VPC by default. To enable private connectivity, create a [network attachment](https://cloud.google.com/vpc/docs/create-manage-network-attachments) and deploy with `--network-attachment`. Add `--dns-peering-domain`, `--dns-peering-project`, and `--dns-peering-network` if you need private DNS resolution. PSC config is immutable after deployment — delete and redeploy to change it. See the [GCP docs](https://cloud.google.com/gemini-enterprise-agent-platform/scale/runtime/private-service-connect-interface) for prerequisites and setup.
+## Rollback
+
+Agent Runtime has no revisions. Fix the code and redeploy, or push the fix through CI/CD.
+
+## Logs
+
+```bash
+gcloud logging read "resource.type=aiplatform.googleapis.com/ReasoningEngine" --project=PROJECT --limit=50
+```

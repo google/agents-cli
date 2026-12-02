@@ -123,15 +123,12 @@ def _lint_python(*, fix: bool, mypy: bool, skip_codespell: bool, skip_ty: bool) 
 
 
 def _lint_java(*, fix: bool, mypy: bool, skip_codespell: bool, skip_ty: bool) -> None:
-    """Run Java code quality checks with Checkstyle (``gradle checkstyleMain checkstyleTest``)."""
-    # Checkstyle only reports issues, so --fix is ignored with a warning too.
+    """Run Java code quality checks with Spotless (``gradle spotlessCheck``)."""
     _warn_unsupported_flags(
-        "Java", fix=fix, mypy=mypy, skip_ty=skip_ty, skip_codespell=skip_codespell
+        "Java", mypy=mypy, skip_ty=skip_ty, skip_codespell=skip_codespell
     )
-    run(
-        [gradle_executable(Path.cwd()), "checkstyleMain", "checkstyleTest"],
-        check_err_msg="Checkstyle found issues",
-    )
+    task = "spotlessApply" if fix else "spotlessCheck"
+    run([gradle_executable(Path.cwd()), task], check_err_msg="Spotless found issues")
 
 
 def _lint_go(*, fix: bool, mypy: bool, skip_codespell: bool, skip_ty: bool) -> None:
@@ -171,17 +168,22 @@ def _golangci_lint_invocation() -> list[str]:
 def _lint_typescript(
     *, fix: bool, mypy: bool, skip_codespell: bool, skip_ty: bool
 ) -> None:
-    """Run TypeScript code quality checks with the project's ``npm run lint`` (ESLint)."""
+    """Run TypeScript code quality checks with ESLint, Prettier, and ``tsc``."""
     _warn_unsupported_flags(
         "TypeScript", mypy=mypy, skip_ty=skip_ty, skip_codespell=skip_codespell
     )
-    # The lint script runs the project's own ESLint, so sync dependencies first
+    # The scripts run the project's local tools, so sync dependencies first
     # like `uv sync` does for Python.
     run(["npm", "install"], check_err_msg="Failed to install dependencies")
-    cmd = ["npm", "run", "lint"]
+    lint_cmd = ["npm", "run", "lint"]
     if fix:
-        cmd.extend(["--", "--fix"])
-    run(cmd, check_err_msg="ESLint found issues")
+        lint_cmd.extend(["--", "--fix"])
+    run(lint_cmd, check_err_msg="ESLint found issues")
+    run(
+        ["npm", "run", "format" if fix else "format:check"],
+        check_err_msg="Prettier found issues",
+    )
+    run(["npm", "run", "typecheck"], check_err_msg="TypeScript typecheck failed")
 
 
 def _lint_kotlin(*, fix: bool, mypy: bool, skip_codespell: bool, skip_ty: bool) -> None:

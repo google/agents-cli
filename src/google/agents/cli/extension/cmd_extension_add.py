@@ -46,11 +46,15 @@ from google.agents.cli.extension._paths import (
 )
 from google.agents.cli.extension._refs import (
     LATEST,
+    LOCAL_PREFIX,
     PYPI_PREFIX,
     ExtensionRef,
     RefParseError,
+    is_local_reference,
     is_pypi_reference,
+    is_release_tag,
     parse_ref,
+    parse_version_ref,
 )
 from google.agents.cli.extension._resolver import (
     CopyChangedError,
@@ -95,7 +99,7 @@ def _parse_or_fail(extension_dir: Path) -> ExtensionSpec | None:
         ) from e
 
 
-def _check_compat(spec: ExtensionSpec | None) -> None:
+def _check_compat(spec: ExtensionSpec | None, ref: ExtensionRef) -> None:
     """Gate a freshly vendored extension against the running CLI version.
 
     `error` mode raises so the install fails; `warn` mode logs and proceeds.
@@ -111,10 +115,26 @@ def _check_compat(spec: ExtensionSpec | None) -> None:
     if spec.error_on_incompatible:
         raise click.ClickException(
             f"{msg} Not installing (on_incompatible: error). "
-            "Pin a compatible ref with --ref (for pypi@, ==<version> in the "
-            "reference), or upgrade the CLI."
+            f"{_incompatible_pin_hint(ref)}"
         )
     logging.warning("%s Installing anyway (on_incompatible: warn).", msg)
+
+
+def _incompatible_pin_hint(ref: ExtensionRef) -> str:
+    if ref.kind == "pypi":
+        return (
+            "Pin a compatible version or version range in the reference (e.g. "
+            f"{PYPI_PREFIX}<package>==1.2.0 or '{PYPI_PREFIX}<package>>=1.2,<2'), "
+            "or upgrade the CLI."
+        )
+    if ref.kind == "local":
+        return "Update the local extension or upgrade the CLI."
+    if ref.version_range is not None or is_release_tag(ref.ref) or ref.tier == "verified":
+        return "Pin a compatible release with --version, or upgrade the CLI."
+    return (
+        "Pin a compatible ref with --ref (or a release with --version), "
+        "or upgrade the CLI."
+    )
 
 
 def _check_reserved_commands(spec: ExtensionSpec | None) -> None:
@@ -178,7 +198,16 @@ def _check_command_conflicts(spec: ExtensionSpec | None, scope: str) -> None:
     default=None,
     help=(
         "Pin a branch, tag, or SHA (for pypi@, write pypi@<package>==<version> "
-        f"instead). {LATEST} pins the newest vX.Y.Z tag."
+        f"or 'pypi@<package>>=1.2,<2' instead). {LATEST} pins the newest vX.Y.Z tag."
+    ),
+)
+@click.option(
+    "--version",
+    default=None,
+    help=(
+        "Pin the newest vX.Y.Z release matching a version or range, such as "
+        f"1.9 or '>=1.9,<2', or {LATEST} for the newest release (for pypi@, "
+        "write pypi@<package>==<version> or 'pypi@<package>>=1.2,<2' instead)."
     ),
 )
 @require_confirmation("Install this extension?")
@@ -186,26 +215,42 @@ def cmd_add(
     reference: str,
     global_: bool,
     ref_override: str | None,
+    version: str | None,
     auto_approve: bool,
 ) -> None:
     """Add an extension from git, a local path, or PyPI."""
     scope = "user" if global_ else "project"
-    # Before parse_ref, which would reject a --ref like '>=1' as a bad version.
-    if ref_override is not None and is_pypi_reference(reference):
-        raise click.UsageError(
-            "--ref does not apply to a pypi@ extension: write the version into the "
-            f"reference, e.g. {PYPI_PREFIX}<package>==1.2.0."
-        )
+    if ref_override is not None and version is not None:
+        raise click.UsageError("Pass either --ref or --version, not both.")
+    if ref_override is not None or version is not None:
+        flag = "--ref" if ref_override is not None else "--version"
+        if is_pypi_reference(reference):
+            raise click.UsageError(
+                f"{flag} does not apply to a pypi@ extension: write the version or "
+                f"version range into the reference, e.g. {PYPI_PREFIX}<package>==1.2.0 "
+                f"or '{PYPI_PREFIX}<package>>=1.2,<2'."
+            )
+        if is_local_reference(reference):
+            kind_noun = "branches or tags" if ref_override is not None else "releases"
+            raise click.UsageError(
+                f"{flag} does not apply to a {LOCAL_PREFIX} extension: a local folder "
+                f"has no {kind_noun}. Drop {flag}."
+            )
     try:
-        ref = parse_ref(reference, ref_override=ref_override)
+        ref = (
+            parse_version_ref(reference, version=version)
+            if version is not None
+            else parse_ref(reference, ref_override=ref_override)
+        )
     except RefParseError as e:
         raise click.ClickException(str(e)) from e
-    if ref.kind == "local" and ref_override is not None:
-        raise click.UsageError(
-            "--ref does not apply to a local@ extension: a local folder has no "
-            "branches or tags. Drop --ref."
-        )
-    ref = move_if_deprecated(ref, pin=ref_override)
+
+    if ref_override is not None:
+        pin = ref_override
+    else:
+        pin = ref.ref if version else None
+
+    ref = move_if_deprecated(ref, pin=pin)
 
     root = scope_root(scope)
     if root is None:
@@ -246,7 +291,7 @@ def cmd_add(
     try:
         spec = _parse_or_fail(extension_dir)
         _check_other_scope(name, scope, other_scope, spec, skills_dir)
-        _check_compat(spec)
+        _check_compat(spec, ref)
         _check_reserved_commands(spec)
         _check_command_conflicts(spec, scope)
         removed_skills = _replace_skills_or_fail(

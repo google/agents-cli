@@ -24,6 +24,6 @@ RAG_RECIPE_MESSAGE = (
     "  - rag-vector-search  Vector Search in Gemini platform + KFP ingestion pipeline\n"
     "  - rag-agent-search   Search in Gemini platform + managed GCS data connector\n"
     "under core/ in https://github.com/google/adk-recipes\n\n"
-    "See the agents-cli workflow skill (Phase 1: Study Reference Recipes) for the\n"
+    "See references/recipes.md in the google-agents-cli-adk-code skill for the\n"
     "clone-and-study steps."
 )

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Checks for values passed to git as arguments.
+"""Checks and shared helpers for invoking git.
 
 A value read from a project file or typed by the user can reach git as an
 option (e.g. ``--upload-pack=<cmd>``, which runs a command). Callers check
@@ -20,11 +20,26 @@ values with these before building a git command, and also put ``--`` before
 positional arguments where the git subcommand accepts it.
 """
 
+import os
 import re
+import subprocess
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Literal
+
+from google.agents.cli._runner import run_resolved
 
 # Only a full 40-char SHA is unambiguous. A short/partial hex string could
 # instead be a branch or tag named like hex (e.g. "cafe123").
 _COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+# Only branches and tags vouch for a pinned commit: GitHub also advertises
+# refs/pull/*, which anyone can point at a commit in their fork.
+BRANCH_AND_TAG_REFSPECS = (
+    "+refs/heads/*:refs/remotes/origin/*",
+    "+refs/tags/*:refs/tags/*",
+)
+BRANCH_AND_TAG_REF_PREFIXES = ("refs/remotes/origin", "refs/tags")
 
 
 def is_commit_sha(value: str) -> bool:
@@ -39,3 +54,69 @@ def is_option_like(value: str) -> bool:
     No valid git ref name starts with "-".
     """
     return value.startswith("-")
+
+
+def run_git(
+    *args: str,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run git with captured UTF-8 output and terminal prompts disabled."""
+    merged_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
+    return run_resolved(
+        ["git", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=merged_env,
+    )
+
+
+def is_commit_on_branch_or_tag(repo_dir: Path | str, sha: str) -> bool:
+    """True when ``sha`` is reachable from a fetched branch or tag of ``repo_dir``."""
+    result = run_git(
+        "-C",
+        str(repo_dir),
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname)",
+        "--contains",
+        sha,
+        "--",
+        *BRANCH_AND_TAG_REF_PREFIXES,
+    )
+    # git exits non-zero for a commit the repo doesn't hold.
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def parse_ls_remote_ref(
+    stdout: str, ref: str
+) -> tuple[str, Literal["branch", "tag", "ambiguous"]] | None:
+    """Match only ``refs/heads/<ref>`` or ``refs/tags/<ref>`` (preferring ``^{}``)."""
+    branch_ref = f"refs/heads/{ref}"
+    tag_ref = f"refs/tags/{ref}"
+    peeled_tag_ref = f"{tag_ref}^{{}}"
+
+    branch_sha: str | None = None
+    tag_sha: str | None = None
+    peeled_tag_sha: str | None = None
+
+    for line in stdout.splitlines():
+        sha, sep, name = line.partition("\t")
+        if not sep or not is_commit_sha(sha):
+            continue
+        if name == branch_ref:
+            branch_sha = sha
+        elif name == peeled_tag_ref:
+            peeled_tag_sha = sha
+        elif name == tag_ref:
+            tag_sha = sha
+
+    resolved_tag = peeled_tag_sha or tag_sha
+    if branch_sha is not None and resolved_tag is not None:
+        return branch_sha, "ambiguous"
+    if branch_sha is not None:
+        return branch_sha, "branch"
+    if resolved_tag is not None:
+        return resolved_tag, "tag"
+    return None

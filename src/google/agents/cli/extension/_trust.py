@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import click
 
+from google.agents.cli._git import is_release_tag
 from google.agents.cli.extension._pypi import PypiError, index_label, uses_public_index
-from google.agents.cli.extension._refs import ExtensionRef, is_release_tag
+from google.agents.cli.extension._refs import ExtensionRef
 
 
 def confirm_trust(ref: ExtensionRef, *, auto_approve: bool) -> bool:

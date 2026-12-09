@@ -3,6 +3,21 @@
 All notable changes to this project will be documented in this file.
 
 
+## [1.18.0] - 2026-12-09
+
+- **New projects and bundled eval judges now default to `gemini-4-hydrogen`.**
+  - Templates and skills follow its API changes: thinking defaults to `high` and adds `xhigh` (`minimal` and `thinking_budget` are rejected), custom `temperature`, `top_p` and `top_k` are ignored, and only implicit context caching is supported.
+  - The ADK Live skill documents `gemini-4-live` as the AI Studio default. The Gemini platform Live API stays on `gemini-3.8-live`.
+- **CI/CD pipelines in new projects run PR checks as a separate `pr_checks_sa` service account without deploy roles.**
+  - Cloud Build PR triggers need a `/gcbrun` comment for external contributors, and build logs go to Cloud Logging only.
+  - GitHub Actions PR checks use the new `GCP_PR_CHECKS_SERVICE_ACCOUNT` secret, and `cicd_runner_sa` only accepts runs from `main`.
+  - Action needed: existing projects must run `terraform apply` again and update `pr_checks.yaml`. Manual prod deploys from branches other than `main` no longer authenticate.
+- Fix `403 PERMISSION_DENIED` on `aiplatform.sessions.create` for managed sessions. Terraform templates (Agent Runtime service accounts and `agent_platform_sessions`) and `agents-cli deploy` to Cloud Run with Agent Identity and `agent_platform_sessions` now grant `roles/aiplatform.sessionUser`.
+- `agents-cli create` with a remote git template records the resolved commit as `base_template_sha` in `agents-cli-manifest.yaml`, and `agents-cli scaffold upgrade` backfills it on older manifests.
+- `agents-cli scaffold enhance --base-template <name>` now saves the new template, so later `enhance` and `upgrade` runs no longer go back to the old one.
+- Templates can no longer copy files from outside the CLI package through `frontend_type` or `base_template` (`../`, absolute paths or symlinks).
+- `agents-cli eval grade`, `eval run`, `eval analyze` and `eval results` accept `-o` as short for `--output`, like `eval generate` and `eval dataset`.
+
 ## [1.17.0] - 2026-12-02
 
 - **Experimental support for ADK Java (`adk_java`), ADK Kotlin (`adk_kotlin`), and ADK TypeScript (`adk_ts`) templates has been introduced.**

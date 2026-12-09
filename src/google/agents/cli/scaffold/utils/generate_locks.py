@@ -278,6 +278,9 @@ def generate_typescript_lock_file() -> None:
 
         project_dir = tmp_dir / project_name
 
+        # Drop the stale lockfile so peer dependency bumps resolve cleanly.
+        (project_dir / "package-lock.json").unlink(missing_ok=True)
+
         # Run npm install to generate lock file
         run_resolved(
             ["npm", "install", "--package-lock-only"],

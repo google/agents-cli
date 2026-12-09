@@ -70,6 +70,13 @@ resource "github_actions_secret" "gcp_service_account" {
   depends_on      = [github_repository.repo, data.github_repository.existing_repo]
 }
 
+resource "github_actions_secret" "gcp_pr_checks_service_account" {
+  repository      = var.repository_name
+  secret_name     = "GCP_PR_CHECKS_SERVICE_ACCOUNT"
+  plaintext_value = google_service_account.pr_checks_sa.email
+  depends_on      = [github_repository.repo, data.github_repository.existing_repo]
+}
+
 resource "github_actions_variable" "staging_project_id" {
   repository    = var.repository_name
   variable_name = "STAGING_PROJECT_ID"

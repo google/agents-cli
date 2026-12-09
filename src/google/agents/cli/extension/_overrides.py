@@ -24,11 +24,11 @@ import click
 
 from google.agents.cli._output import print_error
 from google.agents.cli._project import find_project_root
+from google.agents.cli._releases import LATEST
 from google.agents.cli._runner import DISABLE_OVERRIDES_ENV, run_extension_command
 from google.agents.cli.extension._deprecation import (
     warn_if_installed_from_agents_cli_repo,
 )
-from google.agents.cli.extension._refs import LATEST
 from google.agents.cli.extension._spec import ExtensionCommand
 
 if TYPE_CHECKING:

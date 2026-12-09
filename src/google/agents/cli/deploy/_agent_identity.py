@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import click
 import requests
@@ -37,6 +37,7 @@ AGENT_IDENTITY_ROLES = (
     "roles/monitoring.metricWriter",
 )
 
+SESSION_USER_ROLE = "roles/aiplatform.sessionUser"
 SECRET_ACCESSOR_ROLE = "roles/secretmanager.secretAccessor"
 
 _SECRET_MANAGER_URL = "https://secretmanager.googleapis.com/v1"
@@ -57,9 +58,13 @@ def should_use_agent_identity(
 
 
 def grant_roles_to_principal(
-    project: str, principal: str, *, denied_read_is_error: bool = True
+    project: str,
+    principal: str,
+    *,
+    roles: Sequence[str] = AGENT_IDENTITY_ROLES,
+    denied_read_is_error: bool = True,
 ) -> None:
-    """Grant `AGENT_IDENTITY_ROLES` to `principal` on `project`.
+    """Grant `roles` to `principal` on `project`.
 
     `principal` is a full IAM member string, e.g.
     `principal://agents.global.org-123.system.id.goog/resources/...`. Roles it
@@ -80,7 +85,7 @@ def grant_roles_to_principal(
             project=project,
             principal=principal,
             missing_permission="resourcemanager.projects.getIamPolicy",
-            roles=AGENT_IDENTITY_ROLES,
+            roles=roles,
         )
         if denied_read_is_error:
             raise click.ClickException(message) from err
@@ -91,7 +96,7 @@ def grant_roles_to_principal(
         for binding in policy.bindings
         if principal in binding.members and not binding.condition.expression
     }
-    missing = [role for role in AGENT_IDENTITY_ROLES if role not in held]
+    missing = [role for role in roles if role not in held]
     if not missing:
         click.echo("  ✅ Agent identity ready")
         return

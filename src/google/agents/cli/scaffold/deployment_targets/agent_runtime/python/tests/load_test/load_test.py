@@ -60,18 +60,19 @@ class ChatStreamUser(HttpUser):
 
         # Create session first
         user_id = f"user_{uuid.uuid4()}"
-        session_response = self.client.post(
+        with self.client.post(
             f"{API_PREFIX}/apps/{{cookiecutter.agent_package}}/users/{user_id}/sessions",
             name="/api/apps/.../sessions",
             headers=headers,
             json={"state": {"preferred_language": "English", "visit_count": 1}},
-        )
-        if session_response.status_code != 200:
-            session_response.failure(
-                f"Session creation failed: {session_response.status_code}"
-            )
-            return
-        session_id = session_response.json()["id"]
+            catch_response=True,
+        ) as session_response:
+            if session_response.status_code != 200:
+                session_response.failure(
+                    f"Session creation failed: {session_response.status_code}"
+                )
+                return
+            session_id = session_response.json()["id"]
 
         # Send chat message
         data = {

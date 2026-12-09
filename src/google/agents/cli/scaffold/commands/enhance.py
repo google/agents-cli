@@ -26,7 +26,6 @@ from typing import Any
 import click
 import yaml
 from click.core import ParameterSource
-from packaging import version as pkg_version
 from rich.prompt import IntPrompt, Prompt
 
 from google.agents.cli._output import Console, configure_logging
@@ -44,7 +43,8 @@ from google.agents.cli.extension._deprecation import (
     warn_template_moved,
 )
 
-from ..utils import adk_shortcut, remote_template
+from ..utils import _remote_git, adk_shortcut, remote_template
+from ..utils._remote_git import supports_sha_pin
 from ..utils.backup import make_backup_pre_apply_hook
 from ..utils.cli_options import InteractionMode, shared_template_options
 from ..utils.generation_metadata import metadata_to_cli_args
@@ -91,9 +91,11 @@ def _should_skip_config_value(value: Any) -> bool:
 def build_args_from_config(
     project_config: ProjectConfig,
     auto_approve: bool = False,
-    cli_overrides: dict[str, str] | None = None,
+    cli_overrides: dict[str, Any] | None = None,
     *,
     target_version: str | None,
+    force: bool,
+    dry_run: bool,
 ) -> list[str]:
     """Build CLI arguments from project config.
 
@@ -144,6 +146,11 @@ def build_args_from_config(
                 args.append(cli_arg)
             elif value is not False and value is not None:
                 args.extend([cli_arg, str(value)])
+
+    if force:
+        args.append("--force")
+    if dry_run:
+        args.append("--dry-run")
 
     return args
 
@@ -219,67 +226,6 @@ def _should_use_different_version(
     )
 
 
-def _ensure_uvx_available(project_version: str) -> None:
-    """Ensure uvx is installed, raise with install instructions if not."""
-    try:
-        require_tool("uvx")
-    except ToolNotFoundError as e:
-        raise click.ClickException(
-            f"Project requires agents-cli version {project_version}, "
-            "but 'uvx' is not installed.\n"
-            "Install uv to use version-locked projects:\n"
-            "   curl -LsSf https://astral.sh/uv/install.sh | sh\n"
-            "   OR visit: https://docs.astral.sh/uv/getting-started/installation/"
-        ) from e
-
-
-def _execute_with_saved_config(
-    args: list[str], project_version: str | None, use_different_version: bool
-) -> bool:
-    """Execute enhance command with saved config args.
-
-    Returns:
-        True if execution succeeded, False otherwise
-    """
-    if use_different_version and project_version:
-        console.print(
-            f"📦 Using agents-cli version {project_version}...",
-            style="dim",
-        )
-        _ensure_uvx_available(project_version)
-        cmd = ["uvx", f"google-agents-cli@{project_version}", *args]
-    else:
-        console.print("✅ Using saved configuration", style="dim")
-        # Reinvoke ourselves via the module entry point: always importable when
-        # the CLI is installed, regardless of how it was originally launched.
-        cmd = [sys.executable, "-m", "google.agents.cli.main", *args]
-
-    logging.debug("Executing command: %s", shlex.join(cmd))
-
-    # Set env var to prevent infinite loop in nested execution
-    env = os.environ.copy()
-    env[_ENV_USING_SAVED_CONFIG] = "1"
-
-    try:
-        run_resolved(cmd, check=True, env=env)
-        return True
-    except subprocess.CalledProcessError as e:
-        if use_different_version:
-            console.print(
-                f"❌ Failed to execute with locked version {project_version}: {e}",
-                style="bold red",
-            )
-            logging.warning(
-                "Continuing with current version, but compatibility is not guaranteed"
-            )
-        else:
-            console.print(
-                f"❌ Failed to execute with saved config: {e}",
-                style="bold red",
-            )
-        return False
-
-
 def check_and_execute_with_saved_config(
     *,
     project_dir: pathlib.Path,
@@ -300,8 +246,8 @@ def check_and_execute_with_saved_config(
         mode: Interaction mode; ``interactive`` shows the customize prompts,
             ``auto_approve`` reuses saved config non-interactively.
         cli_overrides: CLI args to pass through (e.g., cicd_runner from original command)
-        force: If True, include --force in subprocess args (skipped for old versions)
-        dry_run: If True, include --dry-run in subprocess args (skipped for old versions)
+        force: If True, include --force in subprocess args
+        dry_run: If True, include --dry-run in subprocess args
         migrated_base_template: Resolved ``adk@<name>`` URL or moved template spec,
             recorded before the subprocess
 
@@ -323,11 +269,21 @@ def check_and_execute_with_saved_config(
     use_different_version = _should_use_different_version(
         project_version, current_version
     )
+    # Stay on the current CLI so releases without SHA pinning don't ignore the pin.
+    if (
+        _remote_git.ENFORCE_SHA_PIN
+        and use_different_version
+        and project_config.base_template_sha
+        and project_version
+        and not supports_sha_pin(project_version)
+    ):
+        use_different_version = False
     # The subprocess runs the project's own CLI, which renders from the template
     # the project was made from, as upgrade's old snapshot does: the moved one may
     # need a newer CLI. Interactive mode renders here, so it keeps the moved one.
     recorded = project_config.base_template
     moved_template = _moved_recorded_template(recorded)
+    deferred_migration: str | None = None
     if recorded and moved_template and migrated_base_template == moved_template:
         if not mode.interactive and use_different_version:
             logging.info(
@@ -336,11 +292,13 @@ def check_and_execute_with_saved_config(
                 project_version,
                 recorded,
             )
+            deferred_migration = migrated_base_template
             migrated_base_template = None
         else:
             warn_template_moved(recorded, moved_template)
     if migrated_base_template:
         project_config.base_template = migrated_base_template
+        project_config.base_template_sha = ""
 
     display_params = get_display_params_from_config(project_config)
     if not display_params:
@@ -358,27 +316,41 @@ def check_and_execute_with_saved_config(
         return _prompt_customize_overrides(project_config)
 
     # non-interactive mode: use saved config as-is via subprocess
-    args = build_args_from_config(
+    if migrated_base_template:
+        adk_shortcut.record_migrated_base_template(project_dir, migrated_base_template)
+
+    if use_different_version and project_version:
+        locked_args = build_args_from_config(
+            project_config,
+            mode.auto_approve,
+            cli_overrides,
+            target_version=project_version,
+            force=force,
+            dry_run=dry_run,
+        )
+        if _run_locked_version_replay(locked_args, project_version):
+            return True
+        if not _remote_git.ENFORCE_SHA_PIN or not project_config.base_template_sha:
+            return False
+        # Pinned projects retry on the current CLI rather than returning False
+        # and falling through to an unpinned path.
+        if deferred_migration:
+            if recorded:
+                warn_template_moved(recorded, deferred_migration)
+            project_config.base_template = deferred_migration
+            project_config.base_template_sha = ""
+            adk_shortcut.record_migrated_base_template(project_dir, deferred_migration)
+
+    current_args = build_args_from_config(
         project_config,
         mode.auto_approve,
         cli_overrides,
-        target_version=project_version if use_different_version else None,
+        target_version=None,
+        force=force,
+        dry_run=dry_run,
     )
-    # --force and --dry-run were introduced in this version; strip them
-    # when re-executing against an older locked version to avoid crashes.
-    is_older_version = (
-        use_different_version
-        and bool(project_version)
-        and pkg_version.parse(project_version) < pkg_version.parse(current_version)
-    )
-    if not is_older_version:
-        if force:
-            args.append("--force")
-        if dry_run:
-            args.append("--dry-run")
-    if migrated_base_template:
-        adk_shortcut.record_migrated_base_template(project_dir, migrated_base_template)
-    return _execute_with_saved_config(args, project_version, use_different_version)
+    _run_current_cli_replay(current_args)
+    return True
 
 
 def _prompt_customize_overrides(project_config: ProjectConfig) -> dict[str, Any]:
@@ -452,6 +424,61 @@ def _prompt_customize_overrides(project_config: ProjectConfig) -> dict[str, Any]
 
     console.print()
     return overrides
+
+
+def _run_locked_version_replay(args: list[str], project_version: str) -> bool:
+    """Return False on subprocess failure; missing uvx raises ClickException."""
+    console.print(
+        f"📦 Using agents-cli version {project_version}...",
+        style="dim",
+    )
+    _ensure_uvx_available(project_version)
+    cmd = ["uvx", f"google-agents-cli@{project_version}", *args]
+    try:
+        _run_saved_config_subprocess(cmd)
+        return True
+    except subprocess.CalledProcessError as e:
+        logging.warning(
+            "Failed to execute with locked version %s: %s. "
+            "Continuing with current version, but compatibility is not guaranteed.",
+            project_version,
+            str(e).rstrip("."),
+        )
+        return False
+
+
+def _ensure_uvx_available(project_version: str) -> None:
+    """Ensure uvx is installed, raise with install instructions if not."""
+    try:
+        require_tool("uvx")
+    except ToolNotFoundError as e:
+        raise click.ClickException(
+            f"Project requires agents-cli version {project_version}, "
+            "but 'uvx' is not installed.\n"
+            "Install uv to use version-locked projects:\n"
+            "   curl -LsSf https://astral.sh/uv/install.sh | sh\n"
+            "   OR visit: https://docs.astral.sh/uv/getting-started/installation/"
+        ) from e
+
+
+def _run_current_cli_replay(args: list[str]) -> None:
+    """Exit with the child's status if the replay subprocess fails."""
+    console.print("✅ Using saved configuration", style="dim")
+    # Reinvoke ourselves via the module entry point: always importable when
+    # the CLI is installed, regardless of how it was originally launched.
+    cmd = [sys.executable, "-m", "google.agents.cli.main", *args]
+    try:
+        _run_saved_config_subprocess(cmd)
+    except subprocess.CalledProcessError as e:
+        raise click.exceptions.Exit(e.returncode) from e
+
+
+def _run_saved_config_subprocess(cmd: list[str]) -> None:
+    logging.debug("Executing command: %s", shlex.join(cmd))
+    # Prevent infinite recursion when the child enhance command checks saved config.
+    env = os.environ.copy()
+    env[_ENV_USING_SAVED_CONFIG] = "1"
+    run_resolved(cmd, check=True, env=env)
 
 
 def display_base_template_selection(current_base: str) -> str:
@@ -765,7 +792,10 @@ def _run_smart_merge(
         True if smart-merge completed successfully, False otherwise
     """
     project_name = project_config.project_name or project_dir.name
-    agent_directory = project_config.agent_directory
+    agent_directory_override = (
+        cli_overrides.get("agent_directory") if cli_overrides else None
+    )
+    agent_directory = agent_directory_override or project_config.agent_directory
     language = project_config.language
 
     # Build args for the "old" template (original generation params)
@@ -774,6 +804,22 @@ def _run_smart_merge(
     # Build args for the "new" template (with enhance overrides merged)
     new_args = _build_enhance_create_args(project_config, cli_overrides)
 
+    has_remote_template = bool(
+        project_config.base_template
+        and remote_template.parse_agent_spec(project_config.base_template)
+    )
+    old_pinned_sha = (
+        project_config.base_template_sha or None
+        if _remote_git.ENFORCE_SHA_PIN and has_remote_template
+        else None
+    )
+    template_overridden = bool(
+        cli_overrides
+        and cli_overrides.get("base_template")
+        and cli_overrides["base_template"] != project_config.base_template
+    )
+    new_pinned_sha = None if template_overridden else old_pinned_sha
+
     # -- Pre-apply hook: back up the project before writing changes ----------
     backup_hook = make_backup_pre_apply_hook(
         console=console,
@@ -781,14 +827,16 @@ def _run_smart_merge(
     )
 
     rendered_session_type: str | None = None
+    rendered_base_template_sha: str | None = None
 
     def _capture_rendered_manifest(new_template_dir: pathlib.Path) -> None:
-        nonlocal rendered_session_type
+        nonlocal rendered_session_type, rendered_base_template_sha
         if not (new_template_dir / "agents-cli-manifest.yaml").is_file():
             return
         rendered = find_project_config(new_template_dir)
         if rendered is not None:
             rendered_session_type = rendered.session_type
+            rendered_base_template_sha = rendered.base_template_sha
 
     # -- Post-apply hook: update manifest with new config --------------------
     def _update_metadata(
@@ -816,15 +864,45 @@ def _run_smart_merge(
                 project_config,
                 rendered_session_type=rendered_session_type,
             )
-        region = metadata_updates.pop("region", None)
-        if not (metadata_updates or stale_keys or migrated_base_template or region):
+        region = cli_overrides.get("region") if cli_overrides else None
+        base_template_override = (
+            cli_overrides.get("base_template") if cli_overrides else None
+        )
+        base_template_update = (
+            base_template_override
+            if base_template_override
+            and base_template_override != project_config.base_template
+            else migrated_base_template
+        )
+        if migrated_base_template or template_overridden:
+            # Clear any on-disk SHA; migration cleared base_template_sha in memory.
+            sha_update: str | None = rendered_base_template_sha or (
+                "" if project_config.base_template_sha or migrated_base_template else None
+            )
+        else:
+            sha_update = (
+                rendered_base_template_sha
+                if rendered_base_template_sha
+                and rendered_base_template_sha != project_config.base_template_sha
+                else None
+            )
+        if not (
+            metadata_updates
+            or stale_keys
+            or agent_directory_override
+            or base_template_update
+            or region
+            or sha_update is not None
+        ):
             return
         if update_acli_metadata(
             proj_dir,
             metadata_updates,
             acli_version=get_current_version() if stamp_version else None,
             remove_keys=stale_keys or None,
-            base_template=migrated_base_template,
+            agent_directory=agent_directory_override,
+            base_template=base_template_update,
+            base_template_sha=sha_update,
             region=region,
         ):
             console.print("Recorded changes to agents-cli-manifest.yaml.")
@@ -839,6 +917,8 @@ def _run_smart_merge(
         language=language,
         old_args=old_args,
         new_args=new_args,
+        old_pinned_sha=old_pinned_sha,
+        new_pinned_sha=new_pinned_sha,
         mode=mode,
         dry_run=dry_run,
         prefer_new=prefer_new,
@@ -1049,24 +1129,34 @@ def enhance(
         raise click.ClickException(
             f"--base-template takes a template this CLI ships, not '{base_template}'.\n{hint}"
         )
+    if base_template:
+        base_template = resolve_agent_alias(base_template)
+        cli_override_args["base_template"] = base_template
 
     # Resolve a recorded adk@<name>, or a template that moved to the extensions
     # repo, in memory; it reaches the manifest only once applied, or before the
     # saved-config subprocess. Skip it when --force
     # applies a template the user named: the recorded one goes unused and may
     # be a removed recipe.
-    replaces_recorded_template = force and (
-        template_path != pathlib.Path(".") or bool(base_template) or adk
+    replaces_recorded_template = (
+        force
+        and not is_saved_config_subprocess
+        and (template_path != pathlib.Path(".") or bool(base_template) or adk)
     )
     project_config = find_project_config(current_dir)
     recorded_template = project_config.base_template if project_config else None
     migrated_base_template: str | None = None
+    moved_template: str | None = None
     if project_config and not replaces_recorded_template:
-        migrated_base_template = adk_shortcut.resolve_recorded_adk_shortcut(
+        resolved_shortcut = adk_shortcut.resolve_recorded_adk_shortcut(
             project_config.base_template
-        ) or _moved_recorded_template(project_config.base_template)
+        )
+        if not resolved_shortcut:
+            moved_template = _moved_recorded_template(project_config.base_template)
+        migrated_base_template = resolved_shortcut or moved_template
         if migrated_base_template:
             project_config.base_template = migrated_base_template
+            project_config.base_template_sha = ""
 
     if not force and not is_saved_config_subprocess:
         if project_config:
@@ -1111,14 +1201,9 @@ def enhance(
             # Run smart-merge: with overrides if provided, or same-config
             # comparison if user kept all defaults (overrides is empty dict)
             effective_overrides = overrides if overrides else None
-            if (
-                has_cli_overrides
-                and recorded_template
-                and migrated_base_template
-                and migrated_base_template == _moved_recorded_template(recorded_template)
-            ):
+            if has_cli_overrides and recorded_template and moved_template:
                 # The saved-config step, which warns on its own path, didn't run.
-                warn_template_moved(recorded_template, migrated_base_template)
+                warn_template_moved(recorded_template, moved_template)
             if _run_smart_merge(
                 project_dir=current_dir,
                 project_config=project_config,
@@ -1143,23 +1228,33 @@ def enhance(
             )
     else:
         # --force or subprocess re-execution
-        if not is_saved_config_subprocess:
+        if (
+            not is_saved_config_subprocess
+            and not replaces_recorded_template
+            and not interactive
+        ):
             # --force: try saved config subprocess
-            saved_config_result = check_and_execute_with_saved_config(
-                project_dir=current_dir,
-                mode=mode,
-                cli_overrides=cli_override_args,
-                force=force,
-                migrated_base_template=migrated_base_template,
-            )
-            if saved_config_result is True:
+            if (
+                check_and_execute_with_saved_config(
+                    project_dir=current_dir,
+                    mode=mode,
+                    cli_overrides=cli_override_args,
+                    force=force,
+                    migrated_base_template=migrated_base_template,
+                )
+                is True
+            ):
                 return
-            # If customize dict returned here (force mode), ignore it —
-            # force means brute-force overwrite
-        elif not force:
+        elif (
+            not is_saved_config_subprocess
+            and interactive
+            and recorded_template
+            and moved_template
+        ):
+            warn_template_moved(recorded_template, moved_template)
+        elif is_saved_config_subprocess and not force:
             # Subprocess re-execution without --force: route through smart-merge
             # so file changes are displayed and confirmation is asked
-            project_config = find_project_config(current_dir)
             if project_config:
                 if _run_smart_merge(
                     project_dir=current_dir,
@@ -1168,6 +1263,7 @@ def enhance(
                     mode=mode,
                     dry_run=False,
                     prefer_new=prefer_new,
+                    migrated_base_template=migrated_base_template,
                 ):
                     return
 
@@ -1228,7 +1324,6 @@ def enhance(
 
     # Determine agent specification based on template_path
     if template_path == pathlib.Path("."):
-        # Current directory - use local@ syntax
         agent_spec = "local@."
     elif template_path.is_dir():
         # Other local directory
@@ -1276,17 +1371,14 @@ def enhance(
                     f"✅ Selected base template: [cyan]{selected_base_template}[/cyan]"
                 )
                 console.print()
-        elif (
-            not base_template
-            and agent_spec == "local@."
-            and not remote_template.is_template_spec(original_base_template_name)
-        ):
-            # Auto-select the detected base template in non-interactive mode.
-            # A project made from a fetched template records that template's
-            # spec here, which names the source, not a base layer this CLI
-            # ships, so leave it for the template itself to declare. Any other
-            # template directory declares its own base the same way.
-            base_template = original_base_template_name
+        elif not base_template and agent_spec == "local@.":
+            if remote_template.is_template_spec(original_base_template_name):
+                # The manifest records the remote source rather than a bundled
+                # base layer, so pick a bundled base for local@. to render offline.
+                base_template = _fallback_base_template(project_config, source_config)
+                cli_overrides["base_template"] = base_template
+            else:
+                base_template = original_base_template_name
 
         # Reload config with potential base template override
         if cli_overrides.get("base_template"):
@@ -1303,7 +1395,8 @@ def enhance(
             console.print()
 
     # Validate project structure when using current directory template
-    if template_path == pathlib.Path("."):
+    final_agent_directory = ""
+    if agent_spec == "local@.":
         current_dir = pathlib.Path.cwd()
 
         # load_remote_template_config already rejected supported-language conflicts.
@@ -1501,7 +1594,7 @@ def enhance(
 
     # For current directory templates, ensure agent_directory is included in cli_overrides
     # final_agent_directory is set from interactive selection or CLI/detection
-    if template_path == pathlib.Path(".") and final_agent_directory:
+    if agent_spec == "local@." and final_agent_directory:
         final_cli_overrides["settings"] = final_cli_overrides.get("settings", {})
         final_cli_overrides["settings"]["agent_directory"] = final_agent_directory
 
@@ -1521,6 +1614,13 @@ def enhance(
 
     # Read before the render: create rewrites the manifest in place.
     existing_config = find_project_config(pathlib.Path.cwd())
+    preserved_sha = (
+        existing_config.base_template_sha or None
+        if existing_config
+        and not replaces_recorded_template
+        and not migrated_base_template
+        else None
+    )
     if replaces_recorded_template:
         recorded_base = (
             # create fetches the moved spec, so record that one.
@@ -1533,6 +1633,14 @@ def enhance(
         recorded_base = migrated_base_template or (
             existing_config.base_template if existing_config else None
         )
+
+    invoke_pinned_sha = (
+        preserved_sha
+        if _remote_git.ENFORCE_SHA_PIN
+        and preserved_sha
+        and remote_template.parse_agent_spec(agent_spec)
+        else None
+    )
 
     # Call the create command with in-folder mode enabled
     ctx.invoke(
@@ -1552,7 +1660,7 @@ def enhance(
         skip_deps=skip_deps,
         in_folder=True,  # Always use in-folder mode for enhance
         agent_directory=final_agent_directory
-        if template_path == pathlib.Path(".")
+        if agent_spec == "local@."
         else agent_directory,
         agent_garden=agent_garden,
         base_template=base_template,
@@ -1566,13 +1674,30 @@ def enhance(
         ],
         cloud_run_identity_default=effective_create_params["cloud_run_identity_default"],
         agent_guidance_filename=agent_guidance_filename,
+        pinned_sha=invoke_pinned_sha,
     )
 
     # An in-folder render rewrites the manifest from the template it rendered,
     # which for a fetched template is a synthesized local name. The project came
     # from the recorded spec and still has to re-fetch it next time.
     if recorded_base and remote_template.is_template_spec(recorded_base):
-        update_acli_metadata(pathlib.Path.cwd(), {}, base_template=recorded_base)
+        update_acli_metadata(
+            pathlib.Path.cwd(),
+            {},
+            base_template=recorded_base,
+            # local@. copies the old manifest back without fetching; clear the old SHA.
+            base_template_sha=(
+                "" if migrated_base_template and agent_spec == "local@." else None
+            ),
+        )
+    elif replaces_recorded_template and recorded_base:
+        # local@. copies the existing manifest back, so clear the replaced template's SHA.
+        update_acli_metadata(
+            pathlib.Path.cwd(),
+            {},
+            base_template=recorded_base,
+            base_template_sha="",
+        )
 
 
 # Options that render a template, which --from-adk-project never does, mapped
@@ -1827,6 +1952,21 @@ def _moved_recorded_template(base_template: str | None) -> str | None:
     return moved_template_spec(base_template) if base_template else None
 
 
+def _fallback_base_template(
+    project_config: ProjectConfig | None,
+    source_config: dict[str, Any],
+) -> str:
+    language = (
+        project_config.language
+        if project_config
+        else source_config.get("settings", {}).get("language", "python")
+    )
+    if project_config and project_config.framework != DEFAULT_FRAMEWORK:
+        suffix = get_language_config(language)["base_template_suffix"]
+        return "empty_py" if suffix is None else f"empty{suffix}"
+    return _base_template_for_language(language)
+
+
 def _base_template_for_language(language: str) -> str:
     """The bundled ADK base template for ``language`` (adk_python, adk_go, ...)."""
     suffix = get_language_config(language)["base_template_suffix"]
@@ -1844,12 +1984,16 @@ def _language_from_base_template(base_template: str | None) -> str | None:
     return None
 
 
+_TOP_LEVEL_MANIFEST_KEYS = frozenset({"agent_directory", "base_template", "region"})
+
+
 def _metadata_updates_from_overrides(cli_overrides: dict[str, Any]) -> dict[str, Any]:
     """Return the create_params values from enhance overrides worth recording."""
     metadata_updates: dict[str, Any] = {
         k: v
         for k, v in cli_overrides.items()
-        if isinstance(v, str)
+        if k not in _TOP_LEVEL_MANIFEST_KEYS
+        and isinstance(v, str)
         and (k == "deployment_target" or not _should_skip_config_value(v))
     }
     # agent_gateway is a bool, so it needs recording separately: the

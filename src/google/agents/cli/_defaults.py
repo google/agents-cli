@@ -18,8 +18,10 @@ from __future__ import annotations
 
 # Reaches the templates as the ``default_model`` cookiecutter variable. Nothing
 # renders the skills, docs, eval goldens or extension templates, so their copies
-# of the model id are updated by hand alongside this one.
-DEFAULT_MODEL = "gemini-3.8-flash"
+# of the model id are updated by hand alongside this one. Live API
+# (gemini-4-live on AI Studio; gemini-3.8-live on Gemini platform) and Harbor's
+# coding-agent pin (evals/harbor/pins.toml) are tracked separately.
+DEFAULT_MODEL = "gemini-4-hydrogen"
 
 # Written to the generated .env when no GCP project could be resolved.
 GCP_PROJECT_PLACEHOLDER = "your-gcp-project-id"

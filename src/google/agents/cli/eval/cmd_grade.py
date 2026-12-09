@@ -160,6 +160,7 @@ def _drop_content_less_events(eval_cases: list) -> int:
 )
 @click.option(
     "--output",
+    "-o",
     "output_path",
     type=click.Path(file_okay=False, dir_okay=True),
     help="Directory to save evaluation results and artifacts.",

@@ -51,6 +51,6 @@ steps:
       - |
         go test -v -tags=e2e ./e2e/integration/... -short
 
-logsBucket: gs://${PROJECT_ID}-{{ cookiecutter.project_name | replace('_', '-') }}-logs/build-logs
 options:
-  defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
+  # PR builds run unmerged code, so they don't get write access to the logs bucket.
+  logging: CLOUD_LOGGING_ONLY

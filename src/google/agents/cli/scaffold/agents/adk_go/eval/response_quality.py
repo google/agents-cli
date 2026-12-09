@@ -54,7 +54,6 @@ def evaluate(instance):
         model="{{cookiecutter.default_model}}",
         contents=prompt,
         config=types.GenerateContentConfig(
-            temperature=0,  # deterministic grading
             response_mime_type="application/json",
             response_schema=_Verdict,  # guaranteed schema-valid JSON
         ),

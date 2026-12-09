@@ -42,23 +42,26 @@ There is no Live template. Scaffold `adk_python`, then make all five edits in on
 
 Every supported Live model is native audio: audio in, audio out, no separate text-to-speech.
 
-| Model | AI Studio | Use for |
-|---|---|---|
-| `gemini-3.8-live` | yes | Default. Low-latency dialogue. |
-| `gemini-3.8-live-extended-thinking` | yes | Reasoning and background tool calls while it keeps talking. |
-| `gemini-live-2.5-flash-native-audio` | no | Legacy, pre-3.8 behavior. |
+<!-- gemini-4-live is available on AI Studio / Gemini Live API only; keep Gemini platform on gemini-3.8-live until it launches there. -->
 
-What 3.8 changed:
+| Model | Gemini platform | AI Studio | Use for |
+|---|---|---|---|
+| `gemini-4-live` | no | yes | AI Studio default. Unified fast dialogue (default/`MINIMAL`) and background thinking (`low`/`medium`/`high`). |
+| `gemini-3.8-live` | yes | yes | Gemini platform default. Low-latency dialogue. |
+| `gemini-3.8-live-extended-thinking` | yes | yes | Gemini platform reasoning and background tool calls while it keeps talking. |
+| `gemini-live-2.5-flash-native-audio` | yes | no | Legacy, pre-3.8 behavior. |
 
-| Area | 3.8 behavior |
+What 3.8 and 4 changed:
+
+| Area | Behavior |
 |---|---|
 | Affective dialog | Removed; `enable_affective_dialog` errors. |
-| Proactive audio | Always on; `proactive_audio=False` errors. Constrain it in the instruction where predictability matters. |
-| Function calling | Async (`NON_BLOCKING`) by default. `gemini-3.8-live` still accepts `BLOCKING`; `-extended-thinking` rejects it. |
-| Function scheduling | `SILENT` / `WHEN_IDLE` / `INTERRUPT` work on `gemini-3.8-live`, not on `-extended-thinking`. |
-| Thinking | `gemini-3.8-live` takes no `thinking_level`. `-extended-thinking` takes `thinking_config` with `low`, `medium` or `high` (not `MINIMAL`). |
+| Proactive audio & video | Proactive audio is always on (`proactive_audio=False` errors); constrain it in the instruction where predictability matters. `gemini-4-live` adds opt-in `proactive_video=True`. |
+| Function calling | Async (`NON_BLOCKING`) by default. `gemini-4-live` (default/`MINIMAL`) and `gemini-3.8-live` still accept `BLOCKING`; `gemini-4-live` at `low`/`medium`/`high` and `-extended-thinking` reject it. |
+| Function scheduling | `SILENT` / `WHEN_IDLE` / `INTERRUPT` work on `gemini-4-live` (default/`MINIMAL`) and `gemini-3.8-live`, not with background thinking. |
+| Thinking | `gemini-4-live` uses `thinking_level`: omit or `MINIMAL` for fast default, or `low`/`medium`/`high` for background reasoning (`thinking_budget` and `XHIGH` unsupported). `gemini-3.8-live` takes no `thinking_level`; `-extended-thinking` takes `low`, `medium` or `high` (not `MINIMAL`). |
 
-- `-extended-thinking` keeps working after `turnComplete: true`. Read `interaction_status`: `IN_PROGRESS` means more output is coming, `IDLE` ends the turn. `--mode adk_live` already handles this; hand-written clients must too.
+- Background thinking (`gemini-4-live` at `low`/`medium`/`high`, or `-extended-thinking`) keeps working after `turnComplete: true`. Read `interaction_status`: `IN_PROGRESS` means more output is coming, `IDLE` ends the turn. `--mode adk_live` already handles this; hand-written clients must too.
 - Output is audio only: `response_modalities=["TEXT"]` is rejected. Read the transcripts.
 
 On Gemini platform, Live models are served from regional endpoints such as `us-central1`, not `global`, so a valid model id fails under the wrong location. Pin the region on the model:
@@ -68,6 +71,7 @@ import os
 from google.adk.agents import Agent
 from google.adk.models import Gemini
 
+# Use "gemini-4-live" on AI Studio (with LIVE_LOCATION=""); Gemini platform stays on "gemini-3.8-live" until gemini-4-live launches there.
 MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live")
 # Gemini platform only; the Gemini API rejects `location`, so leave it empty on AI Studio.
 LIVE_LOCATION = os.getenv("LIVE_LOCATION", "us-central1")

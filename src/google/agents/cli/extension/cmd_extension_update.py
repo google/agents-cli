@@ -32,6 +32,7 @@ import click
 
 from google.agents.cli.__init__ import __version__
 from google.agents.cli._fs import delete_folder, first_copy_error, make_folders_writable
+from google.agents.cli._releases import LATEST
 from google.agents.cli._trust import require_confirmation
 from google.agents.cli.extension._deprecation import move_if_deprecated
 from google.agents.cli.extension._loader import (
@@ -51,7 +52,6 @@ from google.agents.cli.extension._paths import (
     vendored_extensions_dir,
 )
 from google.agents.cli.extension._refs import (
-    LATEST,
     UNPINNED_REF,
     ExtensionRef,
     RefParseError,

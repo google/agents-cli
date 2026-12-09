@@ -36,7 +36,7 @@ instead of throwing so the model can explain the problem.
 import { FunctionTool, LlmAgent } from '@google/adk';
 import { z } from 'zod';
 
-const MODEL = 'gemini-3.8-flash';
+const MODEL = 'gemini-4-hydrogen';
 
 const splitBill = new FunctionTool({
   name: 'split_bill',
@@ -84,7 +84,7 @@ agent. A `Workflow` can't yet be an `LlmAgent` sub-agent.
 ```ts
 import { LlmAgent, SequentialAgent } from '@google/adk';
 
-const MODEL = 'gemini-3.8-flash';
+const MODEL = 'gemini-4-hydrogen';
 
 const summarizer = new LlmAgent({
   name: 'summarizer',

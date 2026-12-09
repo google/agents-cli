@@ -702,7 +702,9 @@ def update_acli_metadata(
     *,
     acli_version: str | None = None,
     remove_keys: list[str] | None = None,
+    agent_directory: str | None = None,
     base_template: str | None = None,
+    base_template_sha: str | None = None,
     region: str | None = None,
 ) -> bool:
     """Update specific keys in the unified agents-cli-manifest.yaml metadata file.
@@ -716,7 +718,10 @@ def update_acli_metadata(
         create_params: Dict of keys to update inside create_params
         acli_version: If provided, update acli_version
         remove_keys: List of keys to remove from create_params section
+        agent_directory: If provided, record it at the manifest top level
         base_template: If provided, record it at the manifest top level
+        base_template_sha: If non-empty, set it at the manifest top level;
+            if ``""``, remove the key; if ``None``, leave it unchanged.
         region: If provided, record it at the manifest top level
 
     Returns:
@@ -734,8 +739,16 @@ def update_acli_metadata(
         if acli_version:
             data["acli_version"] = acli_version
 
+        if agent_directory is not None:
+            data["agent_directory"] = agent_directory
+
         if base_template is not None:
             data["base_template"] = base_template
+
+        if base_template_sha:
+            data["base_template_sha"] = base_template_sha
+        elif base_template_sha == "":
+            data.pop("base_template_sha", None)
 
         if region is not None:
             data["region"] = region

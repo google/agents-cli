@@ -28,6 +28,7 @@ from google.agents.cli._symlinks import (
 from google.agents.cli.scaffold.utils.fs import is_ignored_name, is_secret_file
 
 DEFAULT_FRONTEND = "None"
+FRONTENDS_DIR = pathlib.Path(__file__).parent.parent / "frontends"
 
 _TOOL_CACHES = frozenset(
     {"__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", ".venv"}
@@ -154,8 +155,17 @@ def copy_frontend_files(frontend_type: str, project_template: pathlib.Path) -> N
         logging.debug("Frontend type is 'None' or empty, skipping frontend files")
         return
 
-    # Get the frontends directory path
-    frontends_path = pathlib.Path(__file__).parent.parent / "frontends" / frontend_type
+    # frontend_type can come from a fetched template, so it must name a direct
+    # child of frontends/ (no "../", absolute paths, separators or symlinks out).
+    frontends_root = FRONTENDS_DIR.resolve()
+    if not isinstance(frontend_type, str):
+        raise ValueError(f"Invalid frontend_type {frontend_type!r}: expected a name.")
+    frontends_path = (frontends_root / frontend_type).resolve()
+    if frontends_path.parent != frontends_root:
+        raise ValueError(
+            f"Invalid frontend_type '{frontend_type}': it must be the name of a "
+            "bundled frontend, not a path."
+        )
 
     if frontends_path.exists():
         logging.debug("Copying frontend files from %s", frontends_path)

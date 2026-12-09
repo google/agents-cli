@@ -44,7 +44,6 @@ steps:
         export PATH="$$HOME/.local/bin:$$PATH"
         uv run pytest tests/integration
 
-logsBucket: gs://${PROJECT_ID}-{{ cookiecutter.project_name | replace('_', '-') }}-logs/build-logs
 options:
   env:
     - 'UV_PYTHON=3.12'
@@ -53,4 +52,5 @@ options:
     - 'GOOGLE_GENAI_USE_ENTERPRISE=true'
     - 'GOOGLE_CLOUD_PROJECT=${PROJECT_ID}'
     - 'GOOGLE_CLOUD_LOCATION=global'
-  defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
+  # PR builds run unmerged code, so they don't get write access to the logs bucket.
+  logging: CLOUD_LOGGING_ONLY

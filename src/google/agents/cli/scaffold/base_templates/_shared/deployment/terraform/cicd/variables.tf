@@ -56,6 +56,9 @@ variable "app_sa_roles" {
   default = [
 
     "roles/aiplatform.user",
+{%- if cookiecutter.deployment_target == "agent_runtime" or cookiecutter.session_type == "agent_platform_sessions" %}
+    "roles/aiplatform.sessionUser",
+{%- endif %}
     "roles/logging.logWriter",
     "roles/cloudtrace.agent",
     "roles/storage.admin",
@@ -89,6 +92,15 @@ variable "cicd_roles" {
     "roles/cloudtrace.agent",
     "roles/artifactregistry.writer",
     "roles/cloudbuild.builds.builder"
+  ]
+}
+
+variable "pr_checks_roles" {
+  description = "List of roles to assign to the PR checks service account in the CICD project"
+  type        = list(string)
+  default = [
+    "roles/logging.logWriter",
+    "roles/cloudtrace.agent"
   ]
 }
 
@@ -173,6 +185,9 @@ variable "agent_identity_roles" {
     "roles/logging.logWriter",
     "roles/monitoring.metricWriter",
     "roles/cloudtrace.agent",
+{%- if cookiecutter.session_type == "agent_platform_sessions" %}
+    "roles/aiplatform.sessionUser",
+{%- endif %}
 {%- if cookiecutter.session_type == "cloud_sql" %}
     "roles/cloudsql.client",
     "roles/secretmanager.secretAccessor",

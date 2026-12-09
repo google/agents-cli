@@ -63,7 +63,7 @@ my-first-agent/
 The important file is `app/agent.py`. Open it and you'll see two tool functions (`get_weather`, `get_current_time`) and an agent definition:
 
 ```python title="app/agent.py"
-MODEL = "gemini-3.8-flash"
+MODEL = "gemini-4-hydrogen"
 
 root_agent = Agent(
     name="my_first_agent",

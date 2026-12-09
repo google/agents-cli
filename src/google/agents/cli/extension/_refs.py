@@ -26,26 +26,24 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from google.agents.cli._fs import stays_inside
-from google.agents.cli._git import is_commit_sha
+from google.agents.cli._git import GIT_SCP_RE, github_path, is_commit_sha
+from google.agents.cli._releases import (
+    AGENTS_CLI_REPO,
+    CLI_RELEASE_REPOS,
+    FIRST_PARTY_ORG,
+    LATEST,
+    url_tracks_cli_releases,
+)
 
-_FIRST_PARTY_ORG = "google"
-# The repo a bare extension name resolves to.
-AGENTS_CLI_REPO = f"{_FIRST_PARTY_ORG}/agents-cli"
-# Where first-party extensions live now; their old copies in `AGENTS_CLI_REPO` are
-# deprecated.
-EXTENSIONS_REPO = f"{_FIRST_PARTY_ORG}/agents-cli-extensions"
 # Installed without a trust prompt.
-_VERIFIED_REPOS = frozenset({"google/adk-recipes", AGENTS_CLI_REPO, EXTENSIONS_REPO})
+_VERIFIED_REPOS = frozenset({"google/adk-recipes", *CLI_RELEASE_REPOS})
 
 # "verified" is a repo in `_VERIFIED_REPOS` or a package in `_VERIFIED_PACKAGES`,
 # "first_party" any other repo in the `google` GitHub org.
 Tier: TypeAlias = Literal["verified", "first_party", "third_party"]
 
-# Never recorded as a pin; git rejects it as a ref name, so it can't shadow a ref.
-LATEST = ":latest"
 # Recorded as the ref of an extension added without one.
 UNPINNED_REF = "HEAD"
-_RELEASE_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 
 # Schemes an extension may be cloned from: the set `--agent` already accepts for
 # a template repo (scaffold/utils/remote_template.py), plus ssh://, which is how
@@ -73,8 +71,6 @@ _BARE_VERSION_RE = re.compile(r"[0-9]+(\.[0-9]+(\.[0-9]+|\.\*)?|\.\*)?")
 _VERSION_RANGE_RE = re.compile(r"~=|===?|!=|<=?|>=?")
 
 _SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
-# scp-style, as offered by most hosts' "clone with SSH" button: git@host:org/repo.
-_SCP_RE = re.compile(r"^[A-Za-z0-9._-]+@(?P<host>[A-Za-z0-9._-]+):(?P<path>.+)$")
 
 
 class RefParseError(Exception):
@@ -138,7 +134,7 @@ def _as_git_url(base: str) -> str | None:
                 "URL, an 'org/repo' shorthand, or 'local@<path>'."
             )
         return base
-    return base if _SCP_RE.match(base) else None
+    return base if GIT_SCP_RE.match(base) else None
 
 
 def _repo_identity(url: str) -> str:
@@ -148,7 +144,7 @@ def _repo_identity(url: str) -> str:
     readable part of the cache directory. The clone itself always uses the URL
     as given, so nothing here has to round-trip.
     """
-    scp = _SCP_RE.match(url)
+    scp = GIT_SCP_RE.match(url)
     path = scp.group("path") if scp is not None else urlsplit(url).path
     parts = [p for p in path.split("/") if p]
     if not parts:
@@ -338,28 +334,11 @@ def _as_specifier(condition: str) -> str:
     return f"=={condition}.*"
 
 
-def github_path(url: str) -> str | None:
-    """Return the path of a github.com URL, without ``.git``, whatever its scheme.
-
-    For a clone URL that is ``org/repo``; a browse URL keeps the rest, such as
-    ``org/repo/tree/main/docs``.
-    """
-    scp = _SCP_RE.match(url)
-    if scp is not None:
-        host, path = scp.group("host"), scp.group("path")
-    else:
-        parts = urlsplit(url)
-        host, path = parts.hostname or "", parts.path
-    if host.lower().removeprefix("www.") != "github.com":
-        return None
-    return path.strip("/").removesuffix(".git")
-
-
 def is_pypi_reference(raw: str) -> bool:
     """Whether ``raw`` is a ``pypi@`` reference, in any letter case."""
     raw = raw.strip()
     # `pypi@host:org/repo` is an ssh clone URL for a user named pypi.
-    scp = _SCP_RE.match(raw)
+    scp = GIT_SCP_RE.match(raw)
     if scp is not None and "/" in scp.group("path"):
         return False
     return raw[: len(PYPI_PREFIX)].lower() == PYPI_PREFIX
@@ -367,11 +346,6 @@ def is_pypi_reference(raw: str) -> bool:
 
 def is_local_reference(raw: str) -> bool:
     return raw.strip().startswith(LOCAL_PREFIX)
-
-
-def is_release_tag(ref: str | None) -> bool:
-    """Whether ``ref`` is an agents-cli release tag, such as ``v1.2.3``."""
-    return ref is not None and _RELEASE_TAG_RE.fullmatch(ref) is not None
 
 
 def strip_pin(value: str) -> str:
@@ -496,25 +470,19 @@ def tracks_cli_releases(ref: ExtensionRef) -> bool:
     """Whether ``ref`` installs from a repo or PyPI package released with agents-cli."""
     if ref.kind == "pypi":
         return canonicalize_name(ref.upstream) == _EXTENSIONS_PACKAGE
-    return _github_repo_of(ref) in (AGENTS_CLI_REPO, EXTENSIONS_REPO)
-
-
-def _github_repo_of(ref: ExtensionRef) -> str | None:
-    # Any scheme, unlike `_github_repo`: this recognizes a repo, it doesn't trust it.
     if ref.kind == "first_party":
-        return AGENTS_CLI_REPO
+        return True
     if ref.kind == "github":
-        return ref.upstream.lower()
+        return ref.upstream.lower() in CLI_RELEASE_REPOS
     if ref.kind == "git" and ref.url is not None:
-        repo = github_path(ref.url)
-        return repo.lower() if repo else None
-    return None
+        return url_tracks_cli_releases(ref.url)
+    return False
 
 
 def _github_repo(url: str) -> str | None:
     """Return ``org/repo`` if ``url`` clones a github.com repo over https or ssh."""
     # Plain http could be tampered with, so it never names a trusted repo.
-    if _SCP_RE.match(url) is None and urlsplit(url).scheme.lower() not in (
+    if GIT_SCP_RE.match(url) is None and urlsplit(url).scheme.lower() not in (
         "https",
         "ssh",
     ):
@@ -529,6 +497,6 @@ def _tier(repo: str | None) -> Tier:
     repo = repo.lower()
     if repo in _VERIFIED_REPOS:
         return "verified"
-    if repo.partition("/")[0] == _FIRST_PARTY_ORG:
+    if repo.partition("/")[0] == FIRST_PARTY_ORG:
         return "first_party"
     return "third_party"

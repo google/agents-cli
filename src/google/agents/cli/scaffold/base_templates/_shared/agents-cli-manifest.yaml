@@ -3,6 +3,9 @@ acli_version: {{cookiecutter.package_version | tojson}}
 agent_directory: {{cookiecutter.agent_directory | tojson}}
 region: 'us-east1'
 base_template: {{cookiecutter.recorded_base_template | tojson}}
+{% if cookiecutter.get("base_template_sha") -%}
+base_template_sha: {{cookiecutter.base_template_sha | tojson}}
+{% endif -%}
 generated_at: {{cookiecutter.generated_at | tojson}}
 language: {{(cookiecutter.language or "python") | tojson}}
 framework: {{cookiecutter.framework | tojson}}

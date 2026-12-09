@@ -68,6 +68,7 @@ _ALLOWED_METRICS_PATTERN = re.compile(
 )
 @click.option(
     "--output",
+    "-o",
     "output_path",
     type=click.Path(dir_okay=False, resolve_path=True),
     default=None,

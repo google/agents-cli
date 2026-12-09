@@ -43,6 +43,7 @@ from google.agents.cli.extension._manifest import (
     upsert_extension_entry,
 )
 
+from ._remote_git import TemplatePinError
 from .cli_options import InteractionMode
 from .upgrade import (
     MERGE_DEPENDENCY_HANDLERS,
@@ -93,6 +94,7 @@ def _run_vendored_create(
     args: list[str],
     output_dir: pathlib.Path,
     project_name: str,
+    pinned_sha: str | None = None,
 ) -> bool:
     """Generate the snapshot in-process with the bundled create command."""
     from click import Context
@@ -112,7 +114,10 @@ def _run_vendored_create(
     try:
         ctx = Context(create, info_name="create")
         create.parse_args(ctx, list(cli_args))
-        ctx.invoke(create, **ctx.params)
+        params = dict(ctx.params)
+        if pinned_sha is not None:
+            params["pinned_sha"] = pinned_sha
+        ctx.invoke(create, **params)
 
         # Verify the project was actually created (create command may
         # silently return without generating output on validation errors)
@@ -124,6 +129,11 @@ def _run_vendored_create(
             return False
 
         return True
+    except click.ClickException as e:
+        if isinstance(e.__cause__, TemplatePinError):
+            raise
+        logging.error("Could not run the create command: %s", e)
+        return False
     except SystemExit as e:
         if e.code == 0:
             return True
@@ -197,6 +207,7 @@ def run_create_command(
     output_dir: pathlib.Path,
     project_name: str,
     version: str | None = None,
+    pinned_sha: str | None = None,
 ) -> bool:
     """Generate a template snapshot for the 3-way upgrade/enhance merge.
 
@@ -208,12 +219,25 @@ def run_create_command(
     unparseable string, a local version, a release missing from PyPI, a uvx or
     network failure) fails.
 
+    When ``pinned_sha`` is set (instead of ``None``), remote template fetches
+    verify that commit SHA.
+
     Returns True if the template was generated, False otherwise.
+
+    Raises:
+        ValueError: If ``pinned_sha`` is set alongside a non-current ``version``.
+        click.ClickException: Re-raised when caused by ``TemplatePinError``.
     """
     from .version import get_current_version
 
     if not version or version == get_current_version():
-        return _run_vendored_create(args, output_dir, project_name)
+        return _run_vendored_create(args, output_dir, project_name, pinned_sha=pinned_sha)
+
+    if pinned_sha is not None:
+        raise ValueError(
+            f"Cannot pass pinned_sha when delegating create to agents-cli {version}; "
+            "pin the template spec in args instead."
+        )
 
     if not is_fetchable_version(version):
         logging.error("agents-cli %s is not a version published on PyPI.", version)
@@ -546,6 +570,8 @@ def run_three_way_merge(
     old_args: list[str],
     new_args: list[str],
     old_version: str | None = None,
+    old_pinned_sha: str | None = None,
+    new_pinned_sha: str | None = None,
     mode: InteractionMode,
     dry_run: bool,
     prefer_new: bool = False,
@@ -569,6 +595,10 @@ def run_three_way_merge(
         new_args: CLI args for re-creating the *new* template snapshot.
         old_version: If set, passed to ``run_create_command`` for the old
             template (used by *upgrade* to re-template at a prior version).
+        old_pinned_sha: 40-char commit SHA to verify when rendering the old
+            snapshot, or None to leave it unpinned.
+        new_pinned_sha: 40-char commit SHA to verify when rendering the new
+            snapshot, or None to leave it unpinned.
         mode: Interaction mode; ``interactive`` gates the confirm and
             conflict-resolution prompts, ``auto_approve`` the silent path.
         dry_run: Preview changes without writing anything.
@@ -599,7 +629,11 @@ def run_three_way_merge(
         SystemExit: If writing the merged dependencies fails. The post-apply
             hook is skipped, so a rerun retries the merge.
     """
-    same_config = sorted(old_args) == sorted(new_args) and old_version is None
+    same_config = (
+        sorted(old_args) == sorted(new_args)
+        and old_version is None
+        and old_pinned_sha == new_pinned_sha
+    )
 
     temp_base = pathlib.Path(tempfile.mkdtemp(prefix=f"acli_{operation_label}_"))
     old_template_dir = temp_base / "old"
@@ -612,7 +646,9 @@ def run_three_way_merge(
         if same_config:
             # Optimisation: identical args -> generate once, reuse for both.
             console.print("[dim]  - Template...[/dim]")
-            if not run_create_command(old_args, old_template_dir, project_name):
+            if not run_create_command(
+                old_args, old_template_dir, project_name, pinned_sha=old_pinned_sha
+            ):
                 return MergeResult.NEW_TEMPLATE_FAILED
             old_template_project = old_template_dir / project_name
             new_template_project = old_template_project  # same reference
@@ -620,13 +656,19 @@ def run_three_way_merge(
             # Generate old template
             console.print("[dim]  - Old template...[/dim]")
             if not run_create_command(
-                old_args, old_template_dir, project_name, old_version
+                old_args,
+                old_template_dir,
+                project_name,
+                old_version,
+                pinned_sha=old_pinned_sha,
             ):
                 return MergeResult.OLD_TEMPLATE_FAILED
 
             # Generate new template
             console.print("[dim]  - New template...[/dim]")
-            if not run_create_command(new_args, new_template_dir, project_name):
+            if not run_create_command(
+                new_args, new_template_dir, project_name, pinned_sha=new_pinned_sha
+            ):
                 return MergeResult.NEW_TEMPLATE_FAILED
 
             old_template_project = old_template_dir / project_name

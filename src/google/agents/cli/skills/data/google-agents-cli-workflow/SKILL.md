@@ -10,7 +10,7 @@ description: >
 metadata:
   author: Google
   license: Apache-2.0
-  version: 1.17.0
+  version: 1.18.0
   requires:
     bins:
       - agents-cli
@@ -21,8 +21,8 @@ metadata:
 
 Work through the stages in order. At the start of each stage, and again after context compaction, call the Skill tool with the skill in its row. No Skill tool: read that skill's `SKILL.md` in the sibling folder (`../<skill-name>/SKILL.md`) instead.
 
-> Requires: google-agents-cli ~= 1.17.0
-> If version is behind, run: uv tool install "google-agents-cli~=1.17.0"
+> Requires: google-agents-cli ~= 1.18.0
+> If version is behind, run: uv tool install "google-agents-cli~=1.18.0"
 
 | Stage | Skill | Done when |
 |---|---|---|

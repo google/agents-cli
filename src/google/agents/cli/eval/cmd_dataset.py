@@ -104,7 +104,7 @@ def dataset_group():
 @click.option(
     "--model",
     default=None,
-    help="Optional. Custom model used for scenario generation. Example: gemini-3.8-flash.",
+    help="Optional. Custom model used for scenario generation. Example: gemini-4-hydrogen.",
 )
 @click.option(
     "--max-turns",

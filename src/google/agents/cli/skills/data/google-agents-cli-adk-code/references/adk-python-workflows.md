@@ -109,7 +109,7 @@ class DraftOutput(BaseModel):
 
 writer = LlmAgent(
     name="writer",
-    model="gemini-3.8-flash",
+    model="gemini-4-hydrogen",
     instruction="Write a draft based on the user's request.",
     output_schema=DraftOutput,
     output_key="draft",

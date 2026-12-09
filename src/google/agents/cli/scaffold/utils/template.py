@@ -102,8 +102,9 @@ def resolve_agent_alias(name: str | None) -> str | None:
     Returns:
         Current agent name, or original if not an alias
     """
-    if name is None:
-        return None
+    # A fetched template's config can hold any YAML value; let callers reject it.
+    if not isinstance(name, str):
+        return name
     resolved = AGENT_ALIASES.get(name, name)
     if resolved != name:
         logging.info("Agent '%s' has been renamed to '%s'", name, resolved)
@@ -609,8 +610,26 @@ def validate_base_template(base_template: str) -> bool:
     Returns:
         True if the base template exists, False otherwise
     """
+    # The name can come from a fetched template's config, so it may not be a str.
+    if not isinstance(base_template, str):
+        return False
     agents = get_available_agents(include_hidden=True).values()
     return resolve_agent_alias(base_template) in {agent["name"] for agent in agents}
+
+
+def _builtin_agent_path(base_template: str) -> pathlib.Path:
+    """Return the bundled agent directory for ``base_template``.
+
+    The name can come from a fetched template, so only names of bundled agents
+    are joined; anything else (``../``, an absolute path) is rejected.
+    """
+    if not validate_base_template(base_template):
+        raise ValueError(
+            f"Base template '{base_template}' is not one this CLI version provides. "
+            f"Available base templates: {', '.join(get_available_base_templates())}"
+        )
+    resolved = resolve_agent_alias(base_template) or base_template
+    return pathlib.Path(__file__).parent.parent / "agents" / resolved
 
 
 def load_template_config(template_dir: pathlib.Path) -> dict[str, Any]:
@@ -1220,6 +1239,7 @@ def process_template(
     agent_garden: bool = False,
     remote_spec: Any | None = None,
     recorded_base_template: str | None = None,
+    base_template_sha: str | None = None,
     google_cloud_project: str | None = None,
     bq_analytics: bool = False,
     memory_bank: bool = False,
@@ -1327,12 +1347,12 @@ def process_template(
     if is_remote:
         # For remote templates, determine the base template
         base_template_name = get_base_template_name(remote_config or {})
-        agent_path = pathlib.Path(__file__).parent.parent / "agents" / base_template_name
+        agent_path = _builtin_agent_path(base_template_name)
         logging.debug("Remote template using base: %s", base_template_name)
     elif cli_overrides and cli_overrides.get("base_template"):
         # For in-folder mode with base_template override, use the agent template
         base_template_name = cli_overrides["base_template"]
-        agent_path = pathlib.Path(__file__).parent.parent / "agents" / base_template_name
+        agent_path = _builtin_agent_path(base_template_name)
         logging.debug("Using base template override: %s", base_template_name)
     else:
         # For local templates, use the existing logic
@@ -1635,6 +1655,7 @@ def process_template(
                 # What upgrade and enhance must re-fetch: the spec this project
                 # was created from, or the bundled template name.
                 "recorded_base_template": recorded_base_template or agent_name,
+                "base_template_sha": base_template_sha or "",
                 # Group-scoped deps ([project.optional-dependencies]); mirrored
                 # in generate_locks so a rendered lock matches a rendered project.
                 "extra_optional_dependencies": settings.get(
@@ -2009,6 +2030,7 @@ def process_template(
                 recorded_base_template=recorded_base_template,
                 remote_spec=remote_spec,
                 template_repo_root=template_repo_root,
+                base_template_sha=base_template_sha,
                 overlay_is_project=overlay_is_project,
             )
 
@@ -2026,12 +2048,13 @@ def _record_template_extension(
     recorded_base_template: str | None,
     remote_spec: RemoteTemplateSpec | None,
     template_repo_root: pathlib.Path | None,
+    base_template_sha: str | None = None,
     overlay_is_project: bool,
 ) -> None:
     """Record a template's root agents-cli-extension.yaml in agents-cli-extensions.yaml."""
     if overlay_is_project or not remote_template_path or not recorded_base_template:
         return
-    from google.agents.cli._git import is_commit_sha
+    from google.agents.cli._git import github_path, is_commit_sha
     from google.agents.cli._runner import run_resolved
     from google.agents.cli.extension._loader import load_extension_spec
     from google.agents.cli.extension._manifest import (
@@ -2040,7 +2063,6 @@ def _record_template_extension(
         ExtensionListError,
         upsert_extension_entry,
     )
-    from google.agents.cli.extension._refs import github_path
     from google.agents.cli.extension._resolver import LOCAL_SHA
     from google.agents.cli.extension._spec import EXTENSION_FILE, ExtensionSpecError
 
@@ -2071,8 +2093,12 @@ def _record_template_extension(
             f"{repo}#{remote_spec.template_path}" if remote_spec.template_path else repo
         )
         ref = remote_spec.git_ref
-        sha = ""
-        if template_repo_root and (template_repo_root / ".git").exists():
+        sha = (
+            base_template_sha
+            if base_template_sha and is_commit_sha(base_template_sha)
+            else ""
+        )
+        if not sha and template_repo_root and (template_repo_root / ".git").exists():
             res = run_resolved(
                 ["git", "-C", str(template_repo_root), "rev-parse", "HEAD"],
                 resolve_executable=False,

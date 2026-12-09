@@ -90,6 +90,7 @@ class AgentSelection:
     recorded_spec: str | None
     bq_analytics: bool
     template_repo_root: pathlib.Path | None
+    base_template_sha: str | None = None
 
 
 @dataclass
@@ -129,6 +130,7 @@ class CreationInputs:
     skip_checks: bool
     skip_deps: bool
     locked: bool
+    pinned_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -261,6 +263,7 @@ def create(
     agent_runtime_identity_default: str | None = None,
     cloud_run_identity_default: str | None = None,
     agent_guidance_filename: str = "GEMINI.md",
+    pinned_sha: str | None = None,
 ) -> None:
     """Create GCP-based AI agent projects from templates."""
     # Setup debug logging if enabled
@@ -293,6 +296,7 @@ def create(
         skip_checks=skip_checks,
         skip_deps=skip_deps,
         locked=locked,
+        pinned_sha=pinned_sha,
     )
 
     # A quiet run builds a throwaway tree for the three-way merge behind
@@ -334,6 +338,7 @@ def create(
         locked=inputs.locked,
         project_name=location.project_name,
         bq_analytics=inputs.bq_analytics,
+        pinned_sha=inputs.pinned_sha,
     )
     if selection is None:
         # A version-locked template executed a nested command; nothing more to do.
@@ -600,6 +605,7 @@ def _select_agent(
     locked: bool,
     project_name: str,
     bq_analytics: bool,
+    pinned_sha: str | None = None,
 ) -> AgentSelection | None:
     """Resolve which agent to use and fetch its template if remote/local."""
     # Resolve agent name aliases (backwards compatibility)
@@ -612,6 +618,7 @@ def _select_agent(
             locked=locked,
             project_name=project_name,
             bq_analytics=bq_analytics,
+            pinned_sha=pinned_sha,
         )
 
     # No explicit --agent: fall back to interactive / auto-approve selection.
@@ -632,6 +639,7 @@ def _resolve_specified_agent(
     locked: bool,
     project_name: str,
     bq_analytics: bool,
+    pinned_sha: str | None = None,
 ) -> AgentSelection | None:
     """Resolve an explicit `--agent` value into a template selection.
 
@@ -647,7 +655,11 @@ def _resolve_specified_agent(
 
     # Check if it's a remote template specification
     remote = _resolve_remote_spec(
-        agent, locked=locked, project_name=project_name, bq_analytics=bq_analytics
+        agent,
+        locked=locked,
+        project_name=project_name,
+        bq_analytics=bq_analytics,
+        pinned_sha=pinned_sha,
     )
     if remote:
         return remote
@@ -775,6 +787,7 @@ def _resolve_remote_spec(
     locked: bool,
     project_name: str,
     bq_analytics: bool,
+    pinned_sha: str | None = None,
 ) -> AgentSelection | None:
     """Fetch a remote-template spec when ``agent`` names one.
 
@@ -792,7 +805,11 @@ def _resolve_remote_spec(
         return None
 
     fetched = _fetch_remote_template_source(
-        remote_spec, agent, locked=locked, project_name=project_name
+        remote_spec,
+        agent,
+        locked=locked,
+        project_name=project_name,
+        pinned_sha=pinned_sha,
     )
     return AgentSelection(
         agent=agent,
@@ -804,6 +821,7 @@ def _resolve_remote_spec(
         recorded_spec=agent,
         bq_analytics=bq_analytics,
         template_repo_root=fetched.repo_root,
+        base_template_sha=fetched.commit_sha or None,
     )
 
 
@@ -813,6 +831,7 @@ def _fetch_remote_template_source(
     *,
     locked: bool,
     project_name: str,
+    pinned_sha: str | None = None,
 ) -> remote_template.FetchedTemplate:
     """Fetch a remote/adk-recipes template, printing progress.
 
@@ -833,7 +852,9 @@ def _fetch_remote_template_source(
     else:
         console.print(f"Fetching remote template: {agent}")
 
-    return remote_template.fetch_remote_template(remote_spec, agent, locked, project_name)
+    return remote_template.fetch_remote_template(
+        remote_spec, agent, locked, project_name, pinned_sha=pinned_sha
+    )
 
 
 def _select_agent_interactively(
@@ -1846,6 +1867,7 @@ def _render_project(
             overlay_is_project=overlay_is_project,
             keep_existing_files=keep_existing_files,
             recorded_base_template=recorded_base_template,
+            base_template_sha=selection.base_template_sha,
             cli_overrides=final_cli_overrides,
             agent_garden=inputs.agent_garden,
             remote_spec=selection.remote_spec,

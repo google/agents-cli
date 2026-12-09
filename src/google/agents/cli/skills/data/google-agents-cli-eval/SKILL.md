@@ -9,7 +9,7 @@ description: >
 metadata:
   author: Google
   license: Apache-2.0
-  version: 1.17.0
+  version: 1.18.0
   requires:
     bins:
       - agents-cli
@@ -59,7 +59,7 @@ Scores average only the cases that graded: when grading warns that cases errored
 
 Past about 10 cases, hold back a few in a separate dataset file to catch fixes fitted to the iterated cases, and grade them only when you think you're done (a climb grades them each round).
 
-Keep the bar: when a case fails, change the agent, not the bar or the expected output. For a flaky case, lower the agent's temperature, raise `judge_model_sampling_count` on a `prompt_template` judge, or switch to a rubric metric, and keep the case.
+Keep the bar: when a case fails, change the agent, not the bar or the expected output. For a flaky case, lower the agent's temperature (on models that support custom sampling; Gemini 4 ignores it), raise `judge_model_sampling_count` on a `prompt_template` judge, or switch to a rubric metric, and keep the case.
 
 The loop is done when every case, held-back ones included, meets the bar on a run after your last edit.
 

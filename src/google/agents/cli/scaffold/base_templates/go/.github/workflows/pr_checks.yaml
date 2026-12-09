@@ -40,7 +40,7 @@ jobs:
         uses: 'google-github-actions/auth@v2'
         with:
           workload_identity_provider: 'projects/{% raw %}${{ vars.GCP_PROJECT_NUMBER }}{% endraw %}/locations/global/workloadIdentityPools/{% raw %}${{ secrets.WIF_POOL_ID }}{% endraw %}/providers/{% raw %}${{ secrets.WIF_PROVIDER_ID }}{% endraw %}'
-          service_account: '{% raw %}${{ secrets.GCP_SERVICE_ACCOUNT }}{% endraw %}'
+          service_account: '{% raw %}${{ secrets.GCP_PR_CHECKS_SERVICE_ACCOUNT }}{% endraw %}'
           create_credentials_file: true
           project_id: {% raw %}${{ vars.CICD_PROJECT_ID }}{% endraw %}
 

@@ -26,12 +26,16 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from google.agents.cli._runner import run_resolved
 
 # Only a full 40-char SHA is unambiguous. A short/partial hex string could
 # instead be a branch or tag named like hex (e.g. "cafe123").
 _COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_RELEASE_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+# scp-style, as offered by most hosts' "clone with SSH" button: git@host:org/repo.
+GIT_SCP_RE = re.compile(r"^[A-Za-z0-9._-]+@(?P<host>[A-Za-z0-9._-]+):(?P<path>.+)$")
 
 # Only branches and tags vouch for a pinned commit: GitHub also advertises
 # refs/pull/*, which anyone can point at a commit in their fork.
@@ -46,6 +50,11 @@ def is_commit_sha(value: str) -> bool:
     """True for a full 40-char lowercase hex commit SHA."""
     # fullmatch, not match with "$": "$" also matches before a trailing newline.
     return bool(_COMMIT_SHA_RE.fullmatch(value))
+
+
+def is_release_tag(ref: str | None) -> bool:
+    """True for an exact ``vX.Y.Z`` release tag."""
+    return ref is not None and _RELEASE_TAG_RE.fullmatch(ref) is not None
 
 
 def is_option_like(value: str) -> bool:
@@ -120,3 +129,33 @@ def parse_ls_remote_ref(
     if resolved_tag is not None:
         return resolved_tag, "tag"
     return None
+
+
+def parse_ls_remote_release_tags(stdout: str) -> list[str]:
+    """Return ``vX.Y.Z`` tag names from ``git ls-remote --tags`` output."""
+    tags: list[str] = []
+    for line in stdout.splitlines():
+        _, sep, name = line.partition("\t")
+        if not sep or not name.startswith("refs/tags/"):
+            continue
+        tag = name.removeprefix("refs/tags/")
+        if is_release_tag(tag):
+            tags.append(tag)
+    return tags
+
+
+def github_path(remote: str) -> str | None:
+    """Return the path of a github.com URL or SCP remote, without ``.git``.
+
+    For a clone remote that is ``org/repo``; a browse URL keeps the rest, such
+    as ``org/repo/tree/main/docs``.
+    """
+    scp = GIT_SCP_RE.match(remote)
+    if scp is not None:
+        host, path = scp.group("host"), scp.group("path")
+    else:
+        parts = urlsplit(remote)
+        host, path = parts.hostname or "", parts.path
+    if host.lower().removeprefix("www.") != "github.com":
+        return None
+    return path.strip("/").removesuffix(".git")

@@ -36,9 +36,9 @@ if not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")):
     os.environ["GOOGLE_CLOUD_LOCATION"] = "global"
     os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "True"
 
-LLM = "gemini-3.8-flash"
+LLM = "gemini-4-hydrogen"
 
-llm = ChatGoogleGenerativeAI(model=LLM, temperature=0)
+llm = ChatGoogleGenerativeAI(model=LLM)
 
 
 def get_weather(query: str) -> str:

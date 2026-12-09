@@ -51,6 +51,9 @@ AGENTS_CLI_MANIFEST_FILE = "agents-cli-manifest.yaml"
 
 # Marks a flat template: agent code in the template root rather than a package.
 FLAT_AGENT_DIRECTORY = "."
+_TREE_URL_PATTERN = re.compile(
+    r"^(https?://[^/]+/[^/]+/(?:[^/]+|.+?/-))/tree/([^/]+)/?(.*)$"
+)
 _REMOTE_BASE_TEMPLATES = {"python": DEFAULT_BASE_TEMPLATE, "go": "adk_go"}
 _SUPPORTED_REMOTE_LANGUAGES = ", ".join(sorted(_REMOTE_BASE_TEMPLATES))
 # Folders whose agent files are fixtures or helpers, never the agent.
@@ -145,8 +148,7 @@ def parse_agent_spec(agent_spec: str) -> RemoteTemplateSpec | None:
         return None
 
     # GitHub /tree/ or GitLab /-/tree/ URL pattern
-    tree_pattern = r"^(https?://[^/]+/[^/]+/(?:[^/]+|.+?/-))/tree/([^/]+)/?(.*)$"
-    match = re.match(tree_pattern, agent_spec)
+    match = _TREE_URL_PATTERN.match(agent_spec)
     if match:
         repo_url = match.group(1).removesuffix("/-")
         git_ref = match.group(2)
@@ -161,36 +163,27 @@ def parse_agent_spec(agent_spec: str) -> RemoteTemplateSpec | None:
 
     # General remote pattern: <repo_url>[/<path>][@<ref>]
     # Handles github.com, gitlab.com, etc.
-    remote_pattern = r"^(https?://[^/]+/[^/]+/[^/@]+)(?:/(.*?))?(?:@([^/]+))?/?$"
+    remote_pattern = r"^(https?://[^/]+/[^/]+/[^/@]+)(?:/([^@]*?))?(?:@(.+?))?/?$"
     match = re.match(remote_pattern, agent_spec)
     if match:
         repo_url = match.group(1)
-        template_path_with_ref = match.group(2) or ""
-        git_ref_from_url = match.group(3)
-
-        # Separate path and ref if ref is part of the path
-        template_path = template_path_with_ref
-        git_ref = git_ref_from_url or "main"
-
-        if "@" in template_path:
-            path_parts = template_path.split("@")
-            template_path = path_parts[0]
-            git_ref = path_parts[1]
+        template_path = (match.group(2) or "").strip("/")
+        git_ref = match.group(3) or "main"
 
         return RemoteTemplateSpec(
             repo_url=repo_url,
-            template_path=template_path.strip("/"),
+            template_path=template_path,
             git_ref=git_ref,
             is_adk_recipes=_is_adk_repo_url(repo_url),
         )
 
     # GitHub shorthand: <org>/<repo>[/<path>][@<ref>]
-    github_shorthand_pattern = r"^([^/]+)/([^/@]+)(?:/(.*?))?(?:@([^/]+))?/?$"
+    github_shorthand_pattern = r"^([^/]+)/([^/@]+)(?:/([^@]*?))?(?:@(.+?))?/?$"
     match = re.match(github_shorthand_pattern, agent_spec)
     if match and "/" in agent_spec:  # Ensure it has at least one slash
         org = match.group(1)
         repo = match.group(2)
-        template_path = match.group(3) or ""
+        template_path = (match.group(3) or "").strip("/")
         git_ref = match.group(4) or "main"
 
         repo_url = f"https://github.com/{org}/{repo}"
@@ -250,6 +243,53 @@ def resolve_remote_spec(spec: RemoteTemplateSpec) -> RemoteTemplateSpec:
         repo_url, template_path = _resolve_repo_url(spec.repo_url, spec.template_path)
         return replace(spec, repo_url=repo_url, template_path=template_path)
     return spec
+
+
+def pin_spec_to_sha(
+    raw_spec: str,
+    sha: str,
+    resolved: RemoteTemplateSpec | None = None,
+) -> str:
+    """Pin a remote spec's ref to ``sha``, leaving non-remote specs unchanged."""
+    return _rewrite_remote_spec(
+        raw_spec, sha, resolved=resolved, preserve_shorthand=False
+    )
+
+
+def rewrite_spec_ref(
+    raw_spec: str,
+    new_ref: str,
+    resolved: RemoteTemplateSpec | None = None,
+) -> str:
+    """Keep ``raw_spec``'s URL/shorthand style when setting ``new_ref`` (no-op if non-remote)."""
+    return _rewrite_remote_spec(
+        raw_spec, new_ref, resolved=resolved, preserve_shorthand=True
+    )
+
+
+def _rewrite_remote_spec(
+    raw_spec: str,
+    new_ref: str,
+    resolved: RemoteTemplateSpec | None,
+    preserve_shorthand: bool,
+) -> str:
+    if resolved is None:
+        parsed = parse_agent_spec(raw_spec)
+        if parsed is None:
+            return raw_spec
+        resolved = resolve_remote_spec(parsed)
+
+    suffix = f"/{resolved.template_path}" if resolved.template_path else ""
+    tree_match = _TREE_URL_PATTERN.match(raw_spec)
+    # A /tree/<ref>/<path> URL with '/' in <ref> cannot be re-split if <ref> is
+    # later deleted upstream, so fall back to unambiguous @<ref> syntax.
+    if tree_match and "/" not in new_ref:
+        separator = "/-/tree/" if tree_match.group(1).endswith("/-") else "/tree/"
+        return f"{resolved.repo_url}{separator}{new_ref}{suffix}"
+    if preserve_shorthand and not raw_spec.startswith(("http://", "https://")):
+        shorthand = resolved.repo_url.removeprefix("https://github.com/")
+        return f"{shorthand}{suffix}@{new_ref}"
+    return f"{resolved.repo_url}{suffix}@{new_ref}"
 
 
 def fetch_remote_template(

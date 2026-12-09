@@ -21,6 +21,8 @@ resource "time_sleep" "wait_for_cicd_iam" {
   depends_on = [
     google_project_iam_member.cicd_project_roles,
     google_project_iam_member.other_projects_roles,
+    google_project_iam_member.pr_checks_project_roles,
+    google_project_iam_member.pr_checks_model_user,
   ]
 }
 
@@ -30,12 +32,15 @@ resource "google_cloudbuild_trigger" "pr_checks" {
   project         = var.cicd_runner_project_id
   location        = var.region
   description     = "Trigger for PR checks"
-  service_account = resource.google_service_account.cicd_runner_sa.id
+  # PR builds run unmerged code: use the SA without deploy roles.
+  service_account = resource.google_service_account.pr_checks_sa.id
 
   repository_event_config {
     repository = "projects/${var.cicd_runner_project_id}/locations/${var.region}/connections/${var.host_connection_name}/repositories/${var.repository_name}"
+    # PRs from non-collaborators wait for a collaborator's /gcbrun comment.
     pull_request {
-      branch = "main"
+      branch          = "main"
+      comment_control = "COMMENTS_ENABLED_FOR_EXTERNAL_CONTRIBUTORS_ONLY"
     }
   }
 
@@ -47,7 +52,8 @@ resource "google_cloudbuild_trigger" "pr_checks" {
     "{{ path }}",
 {%- endfor %}
   ]
-  include_build_logs = "INCLUDE_BUILD_LOGS_WITH_STATUS"
+  # Build logs aren't sent to GitHub: that would need roles/logging.viewer
+  # on the CICD project. PR build logs stay in Cloud Logging.
   depends_on = [
     resource.google_project_service.cicd_services, 
     resource.google_project_service.deploy_project_services, 

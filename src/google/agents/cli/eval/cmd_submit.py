@@ -207,6 +207,7 @@ def cmd_submit(
 )
 @click.option(
     "--output",
+    "-o",
     "output_path",
     type=click.Path(file_okay=False, dir_okay=True),
     help="Directory to save evaluation results and artifacts.",

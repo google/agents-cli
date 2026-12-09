@@ -57,6 +57,6 @@ steps:
       - |
         npx vitest run tests/integration
 
-logsBucket: gs://${PROJECT_ID}-{{cookiecutter.project_name}}-logs/build-logs
 options:
-  defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
+  # PR builds run unmerged code, so they don't get write access to the logs bucket.
+  logging: CLOUD_LOGGING_ONLY

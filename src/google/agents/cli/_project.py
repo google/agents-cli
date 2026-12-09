@@ -29,6 +29,8 @@ import click
 import yaml
 from dotenv import dotenv_values
 
+from google.agents.cli._git import is_commit_sha
+
 # Fallback for manifests written before the framework key existed. Those are all
 # ADK; new projects get the value from their template.
 DEFAULT_FRAMEWORK = "google-adk"
@@ -96,6 +98,7 @@ class ProjectConfig:
     is_a2a: bool = False
     region: str = "us-east1"
     base_template: str = DEFAULT_BASE_TEMPLATE
+    base_template_sha: str = ""
     acli_version: str = ""
     # The manifest's language as written; None when it has no language key.
     # Read `language` unless you need to tell "unset" apart from "python".
@@ -152,6 +155,16 @@ class ProjectConfig:
         cfg.agent_directory = data.get("agent_directory", cfg.agent_directory)
         cfg.region = data.get("region", cfg.region)
         cfg.base_template = data.get("base_template", cfg.base_template)
+        raw_base_template_sha = data.get("base_template_sha")
+        if raw_base_template_sha is not None and raw_base_template_sha != "":
+            if not isinstance(raw_base_template_sha, str) or not is_commit_sha(
+                raw_base_template_sha
+            ):
+                raise click.ClickException(
+                    f"invalid base_template_sha in {filename}: expected a "
+                    "40-character lowercase hexadecimal commit SHA."
+                )
+            cfg.base_template_sha = raw_base_template_sha
         cfg.acli_version = (
             data.get("acli_version") or data.get("version") or cfg.acli_version
         )

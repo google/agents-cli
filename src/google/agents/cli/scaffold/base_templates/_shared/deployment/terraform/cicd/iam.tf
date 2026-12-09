@@ -33,6 +33,32 @@ resource "google_project_iam_member" "cicd_project_roles" {
 
 }
 
+# 1b. Assign roles to the PR checks SA in the CICD project only
+resource "google_project_iam_member" "pr_checks_project_roles" {
+  for_each = toset(var.pr_checks_roles)
+
+  project    = var.cicd_runner_project_id
+  role       = each.value
+  member     = "serviceAccount:${resource.google_service_account.pr_checks_sa.email}"
+  depends_on = [resource.google_project_service.cicd_services, resource.google_project_service.deploy_project_services]
+}
+
+# The CICD project defaults to prod, where roles/aiplatform.user could change
+# the deployed agent and read its sessions. PR checks only call Gemini.
+resource "google_project_iam_custom_role" "pr_checks_model_user" {
+  project     = var.cicd_runner_project_id
+  role_id     = "${replace(var.project_name, "-", "_")}_pr_checks"
+  title       = "${var.project_name} PR checks model user"
+  permissions = ["aiplatform.endpoints.predict"]
+  depends_on  = [resource.google_project_service.cicd_services, resource.google_project_service.deploy_project_services]
+}
+
+resource "google_project_iam_member" "pr_checks_model_user" {
+  project = var.cicd_runner_project_id
+  role    = google_project_iam_custom_role.pr_checks_model_user.id
+  member  = "serviceAccount:${resource.google_service_account.pr_checks_sa.email}"
+}
+
 # 2. Assign roles for the other two projects (prod and staging)
 resource "google_project_iam_member" "other_projects_roles" {
   for_each = {

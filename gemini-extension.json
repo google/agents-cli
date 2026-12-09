@@ -1,5 +1,5 @@
 {
   "name": "google-agents-cli",
-  "version": "1.17.0",
+  "version": "1.18.0",
   "description": "Scaffold, develop, evaluate, and deploy AI agents on Google Cloud, in ADK Python, ADK Go or a framework from a first-party extension. Bundles skills for the agent development lifecycle."
 }

@@ -23,16 +23,12 @@ from __future__ import annotations
 
 import logging
 
-from google.agents.cli._git import is_commit_sha
+from google.agents.cli._git import github_path, is_commit_sha, is_release_tag
+from google.agents.cli._releases import AGENTS_CLI_REPO, EXTENSIONS_REPO, LATEST
 from google.agents.cli.extension._refs import (
-    AGENTS_CLI_REPO,
-    EXTENSIONS_REPO,
-    LATEST,
     UNPINNED_REF,
     ExtensionRef,
     RefParseError,
-    github_path,
-    is_release_tag,
     parse_ref,
     with_version_range,
 )

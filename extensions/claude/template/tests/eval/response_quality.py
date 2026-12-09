@@ -46,10 +46,9 @@ def evaluate(instance):
 
     client = genai.Client()  # AI Studio (GEMINI_API_KEY) or Gemini platform (ADC)
     response = client.models.generate_content(
-        model="gemini-3.8-flash",
+        model="gemini-4-hydrogen",
         contents=prompt,
         config=types.GenerateContentConfig(
-            temperature=0,
             response_mime_type="application/json",
             response_schema=_Verdict,
         ),

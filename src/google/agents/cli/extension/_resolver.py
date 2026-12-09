@@ -30,7 +30,7 @@ from typing import Any
 import yaml
 from filelock import FileLock, Timeout
 from packaging.specifiers import SpecifierSet
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
 from google.agents.cli.__init__ import __version__
 from google.agents.cli._fs import delete_folder, first_copy_error, make_folders_writable
@@ -39,8 +39,10 @@ from google.agents.cli._git import (
     is_commit_on_branch_or_tag,
     is_commit_sha,
     is_option_like,
+    parse_ls_remote_release_tags,
     run_git,
 )
+from google.agents.cli._releases import LATEST, release_cap
 from google.agents.cli._symlinks import (
     ScaffoldSymlinkSecurityError,
     find_repo_boundary,
@@ -56,9 +58,7 @@ from google.agents.cli.extension._pypi import (
     resolve_wheel_sha256,
 )
 from google.agents.cli.extension._refs import (
-    LATEST,
     ExtensionRef,
-    is_release_tag,
     pypi_source,
     tracks_cli_releases,
 )
@@ -387,7 +387,7 @@ def resolve_sha(ref: ExtensionRef) -> str:
 
 def _resolve_pypi_sha(ref: ExtensionRef) -> str:
     newest_allowed = (
-        _running_release() if ref.ref is None and tracks_cli_releases(ref) else None
+        release_cap(__version__) if ref.ref is None and tracks_cli_releases(ref) else None
     )
     try:
         return resolve_wheel_sha256(ref.upstream, ref.ref, newest_allowed=newest_allowed)
@@ -449,7 +449,7 @@ def pin_ref(ref: ExtensionRef) -> ExtensionRef:
     Caps git and PyPI sources released with agents-cli at the running CLI version;
     warns when ``LATEST`` with a range skips a newer release outside it.
     """
-    newest_allowed = _running_release() if tracks_cli_releases(ref) else None
+    newest_allowed = release_cap(__version__) if tracks_cli_releases(ref) else None
     if ref.kind == "pypi":
         if ref.ref not in (None, LATEST):
             return ref
@@ -464,15 +464,6 @@ def pin_ref(ref: ExtensionRef) -> ExtensionRef:
         return ref
     _log_pinned_release(pinned, newest_allowed)
     return pinned
-
-
-def _running_release() -> Version | None:
-    # A source build has no release to match, so it gets the newest one.
-    try:
-        running = Version(__version__)
-    except InvalidVersion:
-        return None
-    return None if running.is_devrelease else running
 
 
 def _pin_pypi_release(ref: ExtensionRef, newest_allowed: Version | None) -> ExtensionRef:
@@ -525,11 +516,7 @@ def _list_release_tags(ref: ExtensionRef) -> list[str]:
             f"could not list the release tags of {ref.upstream!r}{_git_reason(result)}; "
             "check your network and git access, or pin a branch, tag, or SHA instead."
         )
-    names = (
-        line.partition("\t")[2].removeprefix("refs/tags/")
-        for line in result.stdout.splitlines()
-    )
-    tags = [name for name in names if is_release_tag(name)]
+    tags = parse_ls_remote_release_tags(result.stdout)
     if not tags:
         raise ResolverError(
             f"{ref.upstream!r} has no release tags; pin a branch, tag, or SHA instead."

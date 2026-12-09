@@ -57,7 +57,7 @@ The agent definition ends up looking something like:
 ```python title="app/agent.py"
 root_agent = Agent(
     name="caveman_agent",
-    model=Gemini(model="gemini-3.8-flash"),
+    model=Gemini(model="gemini-4-hydrogen"),
     instruction="""You caveman compressor. Human give long words,
     you make short. Rules:
     - No articles. No filler. No fluff.

@@ -1,6 +1,6 @@
 # Multimodal evaluation
 
-Built-in metrics read only the `text` parts of a trace, so they can't judge images, audio or video. Grade media with a custom `prompt_template` metric and a vision-capable `judge_model` (`gemini-3.8-flash` handles images and video). Two cases:
+Built-in metrics read only the `text` parts of a trace, so they can't judge images, audio or video. Grade media with a custom `prompt_template` metric and a vision-capable `judge_model` (`gemini-4-hydrogen` handles images and video). Two cases:
 
 1. The agent generates an image or video from a text prompt.
 2. The agent reads media and replies in text.
@@ -46,7 +46,7 @@ custom_metrics:
       Prompt: {prompt}
       Image: {response}
       Return JSON: {"score": <0.0-1.0>, "explanation": "<reason>"}
-    judge_model: gemini-3.8-flash
+    judge_model: gemini-4-hydrogen
     judge_model_sampling_count: 3
 ```
 
@@ -75,7 +75,7 @@ custom_metrics:
       User input: {prompt}
       Agent response: {response}
       Return JSON: {"score": <0.0-1.0>, "explanation": "<reason>"}
-    judge_model: gemini-3.8-flash
+    judge_model: gemini-4-hydrogen
     judge_model_sampling_count: 3
 ```
 

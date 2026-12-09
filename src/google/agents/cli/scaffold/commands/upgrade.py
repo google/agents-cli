@@ -28,10 +28,19 @@ from rich.prompt import Prompt
 
 from google.agents.cli import _tools
 from google.agents.cli._output import Console, configure_logging
-from google.agents.cli._project import find_project_config, find_project_root
+from google.agents.cli._project import (
+    ProjectConfig,
+    find_project_config,
+    find_project_root,
+)
 from google.agents.cli.extension._deprecation import move_template_if_deprecated
 
-from ..utils import adk_shortcut
+from ..utils import _remote_git, adk_shortcut, remote_template
+from ..utils._remote_git import (
+    TemplatePinError,
+    resolve_upgrade_template_sha,
+    supports_sha_pin,
+)
 from ..utils.backup import make_backup_pre_apply_hook
 from ..utils.cli_options import InteractionMode
 from ..utils.eval_migration import migrate_legacy_evalsets, warn_legacy_eval_config
@@ -165,6 +174,7 @@ def _run_force_upgrade(
     interactive: bool,
     backup_hook: Callable[[pathlib.Path], bool],
     recorded_base_template: str | None,
+    pinned_sha: str | None,
 ) -> None:
     """Overwrite scaffolding from the new template instead of merging it.
 
@@ -175,10 +185,13 @@ def _run_force_upgrade(
 
         console.print()
         console.print("[dim]Generating template...[/dim]")
-        if not run_create_command(cli_args, output_dir, project_name):
+        if not run_create_command(
+            cli_args, output_dir, project_name, pinned_sha=pinned_sha
+        ):
             raise _new_template_error(new_version)
 
         template_project = output_dir / project_name
+        rendered_sha = _read_rendered_base_template_sha(template_project)
 
         overwrite: list[str] = []
         protected: list[str] = []
@@ -260,6 +273,7 @@ def _run_force_upgrade(
             {},
             acli_version=new_version,
             base_template=recorded_base_template,
+            base_template_sha=rendered_sha,
         )
 
         if wrote_dependencies:
@@ -389,11 +403,13 @@ def upgrade(
 
     # The old CLI replayed by the merge maps adk@ to a removed path, so pass it
     # the recipe URL. The manifest is only rewritten once applied.
+    original_base_template = metadata.base_template
     migrated_base_template = adk_shortcut.resolve_recorded_adk_shortcut(
         metadata.base_template
     )
     if migrated_base_template:
         metadata.base_template = migrated_base_template
+        metadata.base_template_sha = ""
     # The old snapshot renders from the spec the project was made from, so the
     # merge sees what changed; the new one renders from where the template moved.
     moved_base_template = (
@@ -413,10 +429,16 @@ def upgrade(
     # Get project name and CLI args from metadata
     project_name = metadata.project_name or project_dir.name
     agent_directory = metadata.agent_directory or "app"
+    old_base_template, new_pinned_sha = _resolve_upgrade_pins(
+        metadata, moved_base_template, old_version, force=force
+    )
     cli_args = metadata_to_cli_args(
         dataclasses.replace(metadata, base_template=moved_base_template)
     )
-    old_cli_args = metadata_to_cli_args(metadata, target_version=old_version)
+    old_cli_args = metadata_to_cli_args(
+        dataclasses.replace(metadata, base_template=old_base_template),
+        target_version=old_version,
+    )
 
     mode = InteractionMode(interactive=interactive, auto_approve=auto_approve)
 
@@ -426,6 +448,12 @@ def upgrade(
         mode=mode,
     )
 
+    rendered_base_template_sha: str | None = None
+
+    def _capture_rendered_manifest(new_template_dir: pathlib.Path) -> None:
+        nonlocal rendered_base_template_sha
+        rendered_base_template_sha = _read_rendered_base_template_sha(new_template_dir)
+
     # Post-apply: stamp the new version into the manifest
     def _update_version(proj_dir: pathlib.Path, lang: str) -> None:
         update_acli_metadata(
@@ -433,7 +461,25 @@ def upgrade(
             {},
             acli_version=new_version,
             base_template=recorded_base_template,
+            base_template_sha=rendered_base_template_sha,
         )
+
+    def _update_sha_only(proj_dir: pathlib.Path, lang: str) -> None:
+        if (
+            rendered_base_template_sha is not None
+            and rendered_base_template_sha != metadata.base_template_sha
+        ):
+            base_update = (
+                recorded_base_template
+                if recorded_base_template != original_base_template
+                else None
+            )
+            update_acli_metadata(
+                proj_dir,
+                {},
+                base_template=base_update,
+                base_template_sha=rendered_base_template_sha,
+            )
 
     # Migrate before the merge so a customized evalset isn't clobbered by the
     # stock template default the merge would otherwise copy in first.
@@ -453,6 +499,7 @@ def upgrade(
             interactive=interactive,
             backup_hook=backup_hook,
             recorded_base_template=recorded_base_template,
+            pinned_sha=new_pinned_sha,
         )
         return
 
@@ -464,11 +511,14 @@ def upgrade(
         old_args=old_cli_args,
         new_args=cli_args,
         old_version=old_version,
+        new_pinned_sha=new_pinned_sha,
         mode=mode,
         dry_run=dry_run,
         operation_label="upgrade",
         pre_apply_hook=backup_hook,
         post_apply_hook=_update_version,
+        post_apply_no_changes_hook=_update_sha_only,
+        rendered_manifest_hook=_capture_rendered_manifest,
     )
 
     if result is MergeResult.OLD_TEMPLATE_FAILED:
@@ -488,6 +538,68 @@ def _not_fetchable_version_error(
     )
 
 
+def _resolve_upgrade_pins(
+    metadata: ProjectConfig,
+    moved_base_template: str | None,
+    old_version: str,
+    *,
+    force: bool,
+) -> tuple[str, str | None]:
+    old_base_template = metadata.base_template
+    if (
+        not _remote_git.ENFORCE_SHA_PIN
+        or not metadata.base_template_sha
+        or not old_base_template
+    ):
+        return old_base_template, None
+    old_spec = remote_template.parse_agent_spec(old_base_template)
+    if old_spec is None:
+        return old_base_template, None
+
+    if moved_base_template != old_base_template:
+        if not force and supports_sha_pin(old_version):
+            old_base_template = remote_template.pin_spec_to_sha(
+                old_base_template, metadata.base_template_sha
+            )
+        return old_base_template, None
+
+    resolved_spec = remote_template.resolve_remote_spec(old_spec)
+    try:
+        new_pinned_sha = resolve_upgrade_template_sha(
+            resolved_spec.repo_url,
+            resolved_spec.git_ref,
+            metadata.base_template_sha,
+        )
+    except TemplatePinError as e:
+        raise click.ClickException(str(e)) from e
+
+    if not force and supports_sha_pin(old_version):
+        old_base_template = remote_template.pin_spec_to_sha(
+            old_base_template, metadata.base_template_sha, resolved=resolved_spec
+        )
+    return old_base_template, new_pinned_sha
+
+
+def _read_rendered_base_template_sha(template_project: pathlib.Path) -> str | None:
+    if not (template_project / "agents-cli-manifest.yaml").is_file():
+        return None
+    rendered = find_project_config(template_project)
+    return rendered.base_template_sha if rendered is not None else None
+
+
+def _old_template_error(
+    old_version: str, project_path: pathlib.Path
+) -> click.ClickException:
+    return click.ClickException(
+        f"Could not build the agents-cli {old_version} template. "
+        f"{_NEEDS_OLD_TEMPLATE}\n"
+        f"{_NOT_UPDATED}\n"
+        "If the error is a network or proxy problem, fix it and run the "
+        "upgrade again.\n"
+        f"Otherwise, {_force_hint(project_path)}"
+    )
+
+
 def _force_hint(project_path: pathlib.Path) -> str:
     """Tell the user how to preview and run --force on the same project."""
     command = "agents-cli scaffold upgrade"
@@ -501,19 +613,6 @@ def _force_hint(project_path: pathlib.Path) -> str:
         f"run `{command} --force --dry-run` to see which scaffolding files "
         "--force would overwrite, then run it without --dry-run. "
         "--force backs up the project first."
-    )
-
-
-def _old_template_error(
-    old_version: str, project_path: pathlib.Path
-) -> click.ClickException:
-    return click.ClickException(
-        f"Could not build the agents-cli {old_version} template. "
-        f"{_NEEDS_OLD_TEMPLATE}\n"
-        f"{_NOT_UPDATED}\n"
-        "If the error is a network or proxy problem, fix it and run the "
-        "upgrade again.\n"
-        f"Otherwise, {_force_hint(project_path)}"
     )
 
 

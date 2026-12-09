@@ -22,6 +22,11 @@ output "cicd_runner_service_account_email" {
   value       = google_service_account.cicd_runner_sa.email
 }
 
+output "pr_checks_service_account_email" {
+  description = "PR checks service account email"
+  value       = google_service_account.pr_checks_sa.email
+}
+
 output "logs_bucket_names" {
   description = "Logs storage bucket names by environment"
   value       = { for k, v in google_storage_bucket.logs_data_bucket : k => v.name }

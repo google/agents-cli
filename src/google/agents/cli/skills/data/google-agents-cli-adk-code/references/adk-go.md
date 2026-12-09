@@ -43,7 +43,7 @@ func GetWeather(ctx agent.Context, in WeatherArgs) (WeatherResult, error) {
 }
 
 func NewRootAgent(ctx context.Context) (agent.Agent, error) {
-	model, err := gemini.NewModel(ctx, "gemini-3.8-flash", &genai.ClientConfig{
+	model, err := gemini.NewModel(ctx, "gemini-4-hydrogen", &genai.ClientConfig{
 		Backend: genai.BackendVertexAI,
 	})
 	if err != nil {
@@ -160,19 +160,19 @@ import (
 )
 
 // Gemini platform: GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION. AI Studio: APIKey instead of Backend.
-llm, err := gemini.NewModel(ctx, "gemini-3.8-flash", &genai.ClientConfig{Backend: genai.BackendVertexAI})
+llm, err := gemini.NewModel(ctx, "gemini-4-hydrogen", &genai.ClientConfig{Backend: genai.BackendVertexAI})
 
 llm, err = openaimodel.NewModel(ctx, "gpt-5", &openaimodel.ClientConfig{
 	APIKey: os.Getenv("OPENAI_API_KEY"), BaseURL: os.Getenv("OPENAI_BASE_URL"),
 })
 
-llm, err = apigee.NewModel(ctx, "apigee/gemini-3.8-flash", apigee.WithProxyURL(proxyURL)) // apigee/ prefix required
+llm, err = apigee.NewModel(ctx, "apigee/gemini-4-hydrogen", apigee.WithProxyURL(proxyURL)) // apigee/ prefix required
 ```
 
 Name the variable something other than `model` in a file that uses the `model` package, or callback signatures such as `func(agent.Context, *model.LLMRequest)` stop resolving.
 
 Cost levers in v2.7.1 (measure each with the `google-agents-cli-eval` skill's `references/hillclimb.md`, *Cost or latency goal*; count tokens as `adk-eval.md`, *Measure tokens and latency*, shows):
-- Thinking: on Gemini 3, set `GenerateContentConfig: &genai.GenerateContentConfig{ThinkingConfig: &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelLow}}` in `llmagent.Config`. Leave `ThinkingBudget` to Gemini 2.5.
+- Thinking: on Gemini 3 and 4, set `GenerateContentConfig: &genai.GenerateContentConfig{ThinkingConfig: &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelLow}}` in `llmagent.Config`. Leave `ThinkingBudget` to Gemini 2.5.
 - Caching: v2.7.1 has no context-cache config on `runner.Config` or `launcher.Config`. Gemini's implicit caching still discounts a repeated prompt prefix, so keep changing `{key}` values out of long instructions.
 - Compaction: set `Compaction: &compaction.Config{...}` (`google.golang.org/adk/v2/session/compaction`) on `launcher.Config` or `runner.Config` (`CompactionInterval`, `OverlapSize`, `TokenThreshold`, `EventRetentionSize`, `Summarizer`; see `go doc google.golang.org/adk/v2/session/compaction`).
 

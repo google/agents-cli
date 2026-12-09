@@ -21,7 +21,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -45,6 +45,7 @@ from google.agents.cli.auth import get_access_token
 from google.agents.cli.deploy._agent_identity import (
     AGENT_IDENTITY_ROLES,
     SECRET_ACCESSOR_ROLE,
+    SESSION_USER_ROLE,
     grant_roles_to_principal,
     grant_secret_access_to_principal,
     should_use_agent_identity,
@@ -236,6 +237,7 @@ def deploy_cloud_run(
         for part in (flag, ",".join(f"{key}=***" for key in values))
     ]
     display_cmd = redact_command([*args, *masked_env_vars])
+    agent_identity_roles = _cloud_run_agent_identity_roles(cfg.session_type)
     if dry_run_validation_report is not None:
         _print_cloud_run_plan(display_cmd, service_exists=service_exists, region=region)
         if agent_identity or already_agent_identity:
@@ -246,6 +248,7 @@ def deploy_cloud_run(
                     region=region,
                     service=service_name,
                 ),
+                roles=agent_identity_roles,
                 only_missing=already_agent_identity,
             )
         dry_run_validation_report.raise_if_failed()
@@ -281,6 +284,7 @@ def deploy_cloud_run(
             grant_roles_to_principal(
                 project,
                 agent_identity_principal,
+                roles=agent_identity_roles,
                 denied_read_is_error=not already_agent_identity,
             )
         else:
@@ -290,7 +294,7 @@ def deploy_cloud_run(
                 "  Once the deploy finishes, `agents-cli deploy --status` prints "
                 "the principal Cloud Run assigned; grant each role to it with "
                 "`gcloud projects add-iam-policy-binding`.",
-                ", ".join(AGENT_IDENTITY_ROLES),
+                ", ".join(agent_identity_roles),
             )
 
     # The principal reads the secrets when an instance starts. Cloud Run's deploy
@@ -750,6 +754,12 @@ def _cloud_run_label_args(label_changes: KeyValueChanges) -> list[str]:
     return args
 
 
+def _cloud_run_agent_identity_roles(session_type: str) -> tuple[str, ...]:
+    if session_type == "agent_platform_sessions":
+        return (*AGENT_IDENTITY_ROLES, SESSION_USER_ROLE)
+    return AGENT_IDENTITY_ROLES
+
+
 def _print_cloud_run_plan(
     display_cmd: str, *, service_exists: bool | None, region: str | None
 ) -> None:
@@ -801,7 +811,9 @@ def _gcloud_flags_file(flags: Mapping[str, Mapping[str, str]]) -> Iterator[list[
         yield ["--flags-file", str(path)]
 
 
-def _print_agent_identity_grants(principal: str | None, *, only_missing: bool) -> None:
+def _print_agent_identity_grants(
+    principal: str | None, *, roles: Sequence[str], only_missing: bool
+) -> None:
     """Print the project roles the deploy grants to the agent's principal."""
     if principal is None:
         # The deploy skips the grants too, and asks the user to make them.
@@ -813,7 +825,7 @@ def _print_agent_identity_grants(principal: str | None, *, only_missing: bool) -
     else:
         which = "any of these roles it lacks" if only_missing else "these roles"
         click.echo(f"  Would grant {which} on the project to {principal}:")
-    for role in AGENT_IDENTITY_ROLES:
+    for role in roles:
         click.echo(f"    {role}")
 
 

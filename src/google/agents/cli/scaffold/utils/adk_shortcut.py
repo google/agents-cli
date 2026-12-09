@@ -87,7 +87,9 @@ def resolve_recorded_adk_shortcut(base_template: str | None) -> str | None:
 
 def record_migrated_base_template(project_dir: pathlib.Path, url: str) -> None:
     """Write a migrated spec, such as a resolved ``adk@<name>`` URL, as ``base_template``."""
-    updated = update_acli_metadata(project_dir, {}, base_template=url)
+    updated = update_acli_metadata(
+        project_dir, {}, base_template=url, base_template_sha=""
+    )
 
     if updated:
         logging.warning("Updated base_template in agents-cli-manifest.yaml to %s.", url)

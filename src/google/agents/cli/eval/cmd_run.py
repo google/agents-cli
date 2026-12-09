@@ -48,6 +48,7 @@ from google.agents.cli.eval.cmd_grade import (
 )
 @click.option(
     "--output",
+    "-o",
     "output_path",
     type=click.Path(file_okay=False, dir_okay=True),
     default=None,

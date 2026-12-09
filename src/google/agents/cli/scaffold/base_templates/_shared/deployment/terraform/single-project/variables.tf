@@ -41,6 +41,9 @@ variable "app_sa_roles" {
   default = [
 
     "roles/aiplatform.user",
+{%- if cookiecutter.deployment_target == "agent_runtime" or cookiecutter.session_type == "agent_platform_sessions" %}
+    "roles/aiplatform.sessionUser",
+{%- endif %}
     "roles/logging.logWriter",
     "roles/cloudtrace.agent",
     "roles/storage.admin",
@@ -77,6 +80,9 @@ variable "agent_identity_roles" {
     "roles/logging.logWriter",
     "roles/monitoring.metricWriter",
     "roles/cloudtrace.agent",
+{%- if cookiecutter.session_type == "agent_platform_sessions" %}
+    "roles/aiplatform.sessionUser",
+{%- endif %}
 {%- if cookiecutter.session_type == "cloud_sql" %}
     "roles/cloudsql.client",
     "roles/secretmanager.secretAccessor",

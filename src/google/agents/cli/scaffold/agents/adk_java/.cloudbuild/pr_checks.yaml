@@ -37,9 +37,9 @@ steps:
       - "GOOGLE_CLOUD_LOCATION=global"
       - "GOOGLE_GENAI_USE_VERTEXAI=True"
 
-logsBucket: gs://${PROJECT_ID}-{{cookiecutter.project_name}}-logs/build-logs
 options:
   # /root/.gradle points into the image's ephemeral /home/gradle/.gradle volume.
   env:
     - "GRADLE_USER_HOME=/builder/home/.gradle"
-  defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
+  # PR builds run unmerged code, so they don't get write access to the logs bucket.
+  logging: CLOUD_LOGGING_ONLY

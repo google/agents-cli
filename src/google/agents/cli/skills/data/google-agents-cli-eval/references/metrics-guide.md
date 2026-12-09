@@ -115,7 +115,7 @@ def evaluate(instance):
         'Return JSON: {"score": <fraction of criteria met>, "explanation": "<what failed>"}'
     )
     out = _client().models.generate_content(
-        model="gemini-3.8-flash",
+        model="gemini-4-hydrogen",
         contents=prompt,
         config={"response_mime_type": "application/json"},
     )
@@ -128,7 +128,7 @@ def evaluate(instance):
 |---|---|
 | `name` | Unique id |
 | `prompt_template` | Judge prompt using `{prompt}`, `{response}`, `{agent_data}`, and `{reference}` or `{context}` when the case has them |
-| `judge_model` | Judge model, for example `gemini-3.8-flash` |
+| `judge_model` | Judge model, for example `gemini-4-hydrogen` |
 | `judge_model_sampling_count` | Samples per score, 1 to 32; built-in and code metrics ignore it |
 | `judge_model_system_instruction` | System instruction for the judge |
 | `judge_model_generation_config` | Generation config, for example `temperature` |

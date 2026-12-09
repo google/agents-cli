@@ -11,7 +11,7 @@ Four things drive what an agent costs: model tokens, compute for the deployed se
 
 Let your evals decide. Run the same dataset against a few current Gemini models and keep the one with the best balance of eval score and cost for the task:
 
-1. Change `model=` in `app/agent.py`. New agents start on `gemini-3.8-flash`.
+1. Change `model=` in `app/agent.py`. New agents start on `gemini-4-hydrogen`.
 2. Run `agents-cli eval run`, then `agents-cli eval compare` against the previous results.
 3. Weigh the scores against the token usage from the previous section.
 
@@ -19,7 +19,21 @@ Each agent in a multi-agent app can use its own model, so a simple routing or su
 
 ## How do I cut input tokens?
 
-Cache long, stable context. `ContextCacheConfig` applies to all agents in the `App` and is experimental. Caching starts on the second turn, so single-turn sessions are never cached. Cached context incurs storage charges ([context cache overview](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/context-cache/context-cache-overview)). ADK documents caching for Python, Java and Kotlin, so it doesn't apply to Go or TypeScript agents ([ADK context caching](https://adk.dev/context/caching/)).
+Cache long, stable context. On `gemini-4-hydrogen`, caching is **implicit only** (4,096-token minimum, enabled automatically with no extra config) — put fixed rules in `static_instruction` and changing `{key}` values in `instruction` so the repeated prefix stays cacheable:
+
+```python
+from google.adk.agents import Agent
+from google.adk.models import Gemini
+
+root_agent = Agent(
+    name="my_agent",
+    model=Gemini(model="gemini-4-hydrogen"),
+    static_instruction=FIXED_RULES,               # stable, implicitly cached prefix
+    instruction="The user's plan is {plan?}.",    # per turn, outside the prefix
+)
+```
+
+For models that support **explicit** context caching (such as Gemini 3, Claude, or LiteLLM — not `gemini-4-hydrogen`), `ContextCacheConfig` applies to all agents in the `App` and is experimental. Explicit caching starts on the second turn, incurs storage charges ([context cache overview](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/context-cache/context-cache-overview)), and applies to Python, Java and Kotlin only ([ADK context caching](https://adk.dev/context/caching/)).
 
 ```python
 from google.adk.apps import App
@@ -29,7 +43,7 @@ app = App(
     name="app",
     root_agent=root_agent,
     context_cache_config=ContextCacheConfig(
-        min_tokens=4096,     # Gemini 3 and 4 minimum
+        min_tokens=4096,     # Gemini 3 minimum (not supported on gemini-4-hydrogen)
         ttl_seconds=1800,    # cache lifetime (default 1800)
         cache_intervals=10,  # reuse a cache at most N times
     ),
@@ -63,7 +77,7 @@ from google.adk.agents import Agent
 
 agent = Agent(
     name="my_agent",
-    model="gemini-3.8-flash",
+    model="gemini-4-hydrogen",
     instruction="...",
     generate_content_config=genai_types.GenerateContentConfig(max_output_tokens=1024),
 )

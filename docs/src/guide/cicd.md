@@ -103,6 +103,7 @@ The pipeline uses Terraform variables defined in `deployment/terraform/cicd/vari
 | `repository_owner` | GitHub username or organization |
 | `app_sa_roles` | Roles for the application service account |
 | `cicd_roles` | Roles for CI/CD runner service account |
+| `pr_checks_roles` | Roles for the PR checks service account, in the CI/CD project only, on top of a custom role that can only call models. PR checks run unmerged code, so they don't run as the CI/CD runner service account. |
 
 ---
 

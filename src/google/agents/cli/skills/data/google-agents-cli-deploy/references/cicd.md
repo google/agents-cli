@@ -26,7 +26,7 @@ Ask the user before the first run: it changes cloud resources even without `--ap
 - Cloud Build: creates or updates the `github-pat` secret in the CI/CD project from the PAT, or with `-i` creates the Cloud Build GitHub connection.
 
 Then it runs `terraform plan`. Show the user the plan summary. Add `--apply` only after an explicit yes: it runs `terraform apply -auto-approve` with no prompt, for `cicd/` and, with `--dev-project`, `single-project/`. In the staging and prod projects (and the CI/CD project) `--apply` creates:
-- APIs, the `cicd_runner_sa` pipeline identity, each environment's runtime identity grants (`app_sa`, or Agent Identity roles), and their IAM bindings.
+- APIs, the `cicd_runner_sa` pipeline identity, a `pr_checks_sa` with only `pr_checks_roles` and model predict in the CI/CD project (no deploy roles), each environment's runtime identity grants (`app_sa`, or Agent Identity roles), and their IAM bindings.
 - Per-environment logs buckets, the target's service and telemetry resources, and on Cloud Run and GKE an Artifact Registry repository.
 - GitHub Actions: a Workload Identity pool and provider, repository secrets and variables (WIF IDs, project IDs, service accounts), and a `production` environment. Cloud Build: the GitHub connection (PAT mode), the repository link, and the PR, staging and production triggers.
 - With `--create`, a private GitHub repository.
@@ -86,7 +86,7 @@ Done when both deploy projects hold the secret, each runtime identity has `secre
 
 ## Pipeline stages
 
-1. CI, on each pull request: unit and integration tests.
+1. CI, on each pull request: unit and integration tests, run as `pr_checks_sa`. Only pushes and dispatches on `main` can act as `cicd_runner_sa`. Cloud Build holds PRs from outside contributors until a collaborator comments `/gcbrun`, and logs them to Cloud Logging only. If PR tests need more than Gemini (BigQuery, Cloud SQL), add roles to `pr_checks_roles`.
 2. Staging CD, on merge to `main`: build, deploy to staging, load test.
 3. Production CD, after staging succeeds: deploy to prod, often behind a manual approval.
 

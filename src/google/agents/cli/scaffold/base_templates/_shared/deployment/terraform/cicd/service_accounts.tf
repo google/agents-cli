@@ -18,6 +18,14 @@ resource "google_service_account" "cicd_runner_sa" {
   project      = var.cicd_runner_project_id
   depends_on   = [resource.google_project_service.cicd_services, resource.google_project_service.deploy_project_services]
 }
+
+# PR checks run unmerged code, so they get their own SA without deploy roles.
+resource "google_service_account" "pr_checks_sa" {
+  account_id   = "${var.project_name}-pr"
+  display_name = "PR Checks SA"
+  project      = var.cicd_runner_project_id
+  depends_on   = [resource.google_project_service.cicd_services, resource.google_project_service.deploy_project_services]
+}
 {%- if not cookiecutter.agent_identity_enabled or cookiecutter.deployment_target == 'cloud_run' %}
 # Agent service account
 resource "google_service_account" "app_sa" {

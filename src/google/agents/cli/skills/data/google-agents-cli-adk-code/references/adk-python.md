@@ -47,13 +47,13 @@ class ResearchOutput(BaseModel):
 
 researcher = Agent(
     name="researcher",
-    model="gemini-3.8-flash",
+    model="gemini-4-hydrogen",
     mode="task",                        # 'chat' (default) | 'task' | 'single_turn'
     output_schema=ResearchOutput,
     description="Researches a topic.",  # required for delegation
     instruction="Research the topic, then call finish_task.",
 )
-coordinator = Agent(name="coordinator", model="gemini-3.8-flash", sub_agents=[researcher])
+coordinator = Agent(name="coordinator", model="gemini-4-hydrogen", sub_agents=[researcher])
 ```
 
 `task` is multi-turn with structured I/O; `single_turn` runs without a user turn. With no schemas set, the defaults are `goal`/`background` in and `result` out. Task delegation is off inside a graph `Workflow`; there `mode="task"` makes a stage run its own turns until it completes.
@@ -201,9 +201,9 @@ Measure each lever before keeping it: call the Skill tool with `google-agents-cl
 
 - Implicit caching: Gemini 2.5 and later discount a repeated prompt prefix with no config. A `{key}` in `instruction` whose value changes breaks that prefix.
 - `static_instruction` on `Agent`: sent verbatim as the system instruction. Once set, `instruction` moves to a user turn before the latest message, so put fixed rules in `static_instruction` and `{key}` parts in `instruction`.
-- `ContextCacheConfig` on `App`: explicit Gemini caches of the system instruction, tools and earlier turns. It starts on a session's second turn, once the prefix reaches 4,096 tokens on Gemini 3 (2,048 on 2.5). `min_tokens` skips it when the previous prompt was smaller, `ttl_seconds` is the cache lifetime (billed as storage) and `cache_intervals` caps invocations per cache before a refresh. It pays for long static instructions or tool schemas over many turns, not for short prompts, single turns or low traffic. Claude and LiteLLM models use the same config to mark cache breakpoints.
+- `ContextCacheConfig` on `App`: explicit Gemini caches of the system instruction, tools and earlier turns. Not supported on `gemini-4-hydrogen` (which uses implicit caching only, 4,096-token minimum). On models that support it, caching starts on a session's second turn, once the prefix reaches 4,096 tokens on Gemini 3 (2,048 on 2.5). `min_tokens` skips it when the previous prompt was smaller, `ttl_seconds` is the cache lifetime (billed as storage) and `cache_intervals` caps invocations per cache before a refresh. It pays for long static instructions or tool schemas over many turns, not for short prompts, single turns or low traffic. Claude and LiteLLM models use the same config to mark cache breakpoints.
 - `EventsCompactionConfig`: `token_threshold` with `event_retention_size` summarizes when a prompt crosses the threshold; `compaction_interval` with `overlap_size` summarizes every N invocations. Each summary calls the root agent's model unless you pass a cheaper `summarizer`, and changes the history, which invalidates the explicit cache.
-- Thinking: on Gemini 3 set `thinking_level`; thinking tokens bill as output. `gemini-3.8-flash` defaults to `medium` and takes `low`, `medium` or `high`. Leave `thinking_budget` to Gemini 2.5: Gemini 3 deprecates it, and setting both is an error. A `BuiltInPlanner`'s `thinking_config` overrides this one.
+- Thinking: on Gemini 3 and 4 set `thinking_level`; thinking tokens bill as output. `gemini-4-hydrogen` defaults to `high` and takes `low`, `medium`, `high` or `xhigh` (`minimal` returns HTTP 400). Leave `thinking_budget` to Gemini 2.5: Gemini 3 deprecates it, Gemini 4 rejects it with HTTP 400, and setting both is an error. A `BuiltInPlanner`'s `thinking_config` overrides this one.
 
 ```python
 from google.adk.apps import App
@@ -212,6 +212,7 @@ from google.adk.agents.context_cache_config import ContextCacheConfig
 app = App(
     name="app",
     root_agent=root_agent,
+    # Explicit caching (Gemini 3 / Claude / LiteLLM; not gemini-4-hydrogen).
     # Gemini 3 caches nothing below 4,096 tokens; raise min_tokens to skip small prompts.
     context_cache_config=ContextCacheConfig(
         min_tokens=4096, ttl_seconds=1800, cache_intervals=10,
@@ -234,7 +235,7 @@ app = App(
     events_compaction_config=EventsCompactionConfig(
         token_threshold=32000,
         event_retention_size=5,
-        summarizer=LlmEventSummarizer(llm=Gemini(model="gemini-3.5-flash-lite")),  # cheaper than the agent's model
+        summarizer=LlmEventSummarizer(llm=Gemini(model="gemini-3.5-flash-lite")),  # cheaper flash-lite tier (no Gemini 4 lite model yet)
     ),
 )
 ```
@@ -245,7 +246,7 @@ from google.genai import types
 
 root_agent = Agent(
     name="my_agent",                              # keep the scaffolded root agent name
-    model=Gemini(model="gemini-3.8-flash"),
+    model=Gemini(model="gemini-4-hydrogen"),
     static_instruction=FIXED_RULES,               # stable, cacheable prefix
     instruction="The user's plan is {plan?}.",    # per turn, outside the prefix
     generate_content_config=types.GenerateContentConfig(
@@ -357,7 +358,7 @@ managed = ManagedAgent(
 
 root_agent = Agent(
     name="my_agent",  # keep the scaffolded root agent name
-    model="gemini-3.8-flash",
+    model="gemini-4-hydrogen",
     instruction="Answer account questions with lookup_account. Send open research questions to researcher.",
     tools=[lookup_account],  # your own tools stay in the parent
     sub_agents=[managed],

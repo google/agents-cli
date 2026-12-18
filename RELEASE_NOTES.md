@@ -3,6 +3,10 @@
 All notable changes to this project will be documented in this file.
 
 
+## [2.0.0a2] - 2026-12-18
+
+- Fix `agents-cli setup` and `agents-cli update` failing with `npm error code ETARGET` for `skills@1.11.0` when upgrading from an older npm cache by dropping `npm_config_prefer_offline` from the default `npx skills` environment (fail-fast retry timeouts and offline fallback remain unchanged).
+
 ## [2.0.0a1] - 2026-12-18
 
 First pre-release alpha of Agents CLI 2.0. Install the CLI and bundled skills with `uvx 'google-agents-cli>=2.0.0a0' setup`, or try Agent Command Center without modifying an existing 1.x install via `uvx 'google-agents-cli>=2.0.0a0' ui` (return to 1.x anytime with `uv tool install --force google-agents-cli`). See [What's new in 2.0 alpha](https://google.github.io/agents-cli/reference/whats-new-2.0/) and the [Command Center guide](https://google.github.io/agents-cli/guide/command-center/) for walkthroughs.

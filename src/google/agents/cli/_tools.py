@@ -158,10 +158,10 @@ DEFAULT_SKILLS_SOURCE = "https://github.com/google/agents-cli"
 
 _NODE_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)")
 
-# Offline/fail-fast defaults for npx skills so offline or broken registries
-# don't hang for minutes retrying. Users can override any of these explicitly.
+# Fail-fast defaults for npx skills so offline or broken registries don't hang
+# for minutes retrying; omit npm_config_prefer_offline so npm revalidates stale
+# packuments on ETARGET when SKILLS_NPX_PACKAGE bumps.
 _NPX_ENV_DEFAULTS = {
-    "npm_config_prefer_offline": "true",
     "npm_config_fetch_retries": "1",
     "npm_config_fetch_retry_mintimeout": "2000",
     "npm_config_fetch_retry_maxtimeout": "5000",

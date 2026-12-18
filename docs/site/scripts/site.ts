@@ -58,11 +58,20 @@ for (const group of groups) {
 }
 
 // ---------- mobile menu ----------
+const syncNavTop = () => {
+  const h = $<HTMLElement>('.site-header');
+  if (h) root.style.setProperty('--nav-top', `${Math.max(0, Math.round(h.getBoundingClientRect().bottom))}px`);
+};
 $('[data-menu]')?.addEventListener('click', (e) => {
   const open = document.body.classList.toggle('nav-open');
   (e.currentTarget as HTMLElement).setAttribute('aria-expanded', String(open));
-  if (open) $('.nav-main a[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  if (open) {
+    syncNavTop();
+    $('.nav-main a[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
 });
+addEventListener('resize', () => { if (document.body.classList.contains('nav-open')) syncNavTop(); }, { passive: true });
+addEventListener('scroll', () => { if (document.body.classList.contains('nav-open')) syncNavTop(); }, { passive: true });
 
 // ---------- search (pagefind, built site only) ----------
 const modal = $('[data-search-modal]');
@@ -148,3 +157,46 @@ document.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') $$<HTMLDetailsElement>('details.doc-more[open]').forEach((d) => (d.open = false));
 });
+
+// ---------- announcement bar ----------
+const announce = $<HTMLElement>('[data-announce]');
+$('[data-announce-close]')?.addEventListener('click', () => {
+  const id = announce?.dataset.announce;
+  if (id) localStorage.setItem('agents-cli-banner-dismissed', id);
+  root.dataset.bannerDismissed = '1';
+  syncNavTop();
+});
+
+// ---------- walkthrough video players ----------
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+for (const cc of $$<HTMLElement>('[data-cc]')) {
+  const videos = $$<HTMLVideoElement>('.cc-vid', cc);
+  const toggle = $<HTMLButtonElement>('[data-cc-toggle]', cc);
+  let paused = reducedMotion;
+
+  const activeVideo = () => {
+    const dark = root.dataset.theme === 'dark';
+    return $<HTMLVideoElement>(dark ? '.cc-vid-dark' : '.cc-vid-light', cc);
+  };
+
+  const sync = () => {
+    const active = activeVideo();
+    for (const v of videos) {
+      if (paused || v !== active) v.pause();
+    }
+    if (!paused) active?.play().catch(() => {});
+    if (toggle) {
+      toggle.textContent = paused ? 'Play' : 'Pause';
+      toggle.setAttribute('aria-pressed', String(paused));
+      toggle.setAttribute('aria-label', paused ? 'Play walkthrough' : 'Pause walkthrough');
+    }
+  };
+
+  toggle?.addEventListener('click', () => {
+    paused = !paused;
+    sync();
+  });
+
+  document.addEventListener('agents-cli:theme', sync);
+  sync();
+}

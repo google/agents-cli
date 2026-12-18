@@ -37,3 +37,8 @@ Running `agents-cli deploy --project my-proj` now runs `bash scripts/check_then_
 | Use an extension someone published | Run `agents-cli extension add <org>/<repo>`. | [Using extensions](using.md#adopt-an-extension) |
 | Share your extension across repos | Move the file and its scripts to their own git repo and tag a release. | [Authoring extensions](authoring.md) |
 | Ship your own agent framework | Build a template on the `empty_py` base with an extension at its root. | [Authoring extensions](authoring.md#rules-that-matter) |
+
+## Walkthrough and video
+
+- **Blog walkthrough:** [Running LangGraph, Claude Agent SDK, and custom hooks with Agents CLI](https://cloud.google.com/blog/topics/developers-practitioners/run-langgraph-claude-agent-sdk-agents-with-agents-cli) covers scaffolding both first-party templates, pinning extensions from PyPI with SHA-256 digests, and adding a pre-deploy policy hook.
+- **Video demo:** [Why AI agent prototypes fail in production (and how Agents CLI fixes it)](https://youtu.be/sxV65DC2gdY) walks through multi-framework extensions, pre-deploy security gates, Gemini Enterprise publishing, and regression evals.

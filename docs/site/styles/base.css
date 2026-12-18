@@ -99,6 +99,43 @@ code, pre, kbd { font-family: var(--code); }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .skip-link:focus { position: fixed; z-index: 1000; top: 8px; left: 8px; width: auto; height: auto; margin: 0; padding: 8px 14px; overflow: visible; clip: auto; background: var(--page); color: var(--ink); border: 1px solid var(--rule); border-radius: 8px; font-size: 14px; }
 
+/* ---------- announcement bar (optional temporary feature CTA above the sticky header) ---------- */
+[data-banner-dismissed='1'] .announce-bar { display: none; }
+.announce-bar {
+  position: relative;
+  min-height: 38px;
+  padding: 8px 44px;
+  background: var(--blue);
+  color: #ffffff;
+  font: 450 13.5px/1.4 var(--sans);
+  display: flex; align-items: center; justify-content: center;
+}
+[data-theme='dark'] .announce-bar {
+  background: var(--blue);
+  color: #062e6f;
+}
+.announce-inner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 4px 10px; text-align: center;
+}
+.announce-cta {
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+  white-space: nowrap;
+}
+.announce-cta:hover { opacity: 0.85; }
+.announce-close {
+  position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+  width: 28px; height: 28px; border: 0; border-radius: 6px;
+  background: transparent; color: inherit; opacity: 0.78;
+  display: grid; place-items: center; cursor: pointer;
+}
+.announce-close:hover { opacity: 1; background: rgb(255 255 255 / 0.16); }
+[data-theme='dark'] .announce-close:hover { background: rgb(6 46 111 / 0.12); }
+.announce-bar :focus-visible { outline-color: currentColor; }
+
 /* ---------- header: white, one hairline; the current section sits on the hairline ---------- */
 .site-header {
   position: sticky; top: 0; z-index: 50;
@@ -106,7 +143,7 @@ code, pre, kbd { font-family: var(--code); }
   background: var(--page);
   border-bottom: 1px solid var(--rule);
 }
-.site-header .wrap { height: 100%; display: flex; align-items: center; gap: 40px; }
+.site-header .wrap { height: 100%; display: flex; align-items: center; gap: 32px; }
 /* the wordmark is the command name, so it is set in the code face */
 .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font: 500 17px/1 var(--code); letter-spacing: -0.02em; color: var(--ink); white-space: nowrap; }
 .brand { flex: none; }
@@ -137,8 +174,9 @@ code, pre, kbd { font-family: var(--code); }
 .menu-btn { display: none; }
 /* between tablet and desktop the tabs need the room: the GitHub label and wide gaps go first */
 @media (max-width: 1180px) {
-  .site-header .wrap { gap: 28px; }
+  .site-header .wrap { gap: 22px; }
   .nav-main { gap: 16px; }
+  .search-btn { min-width: 180px; }
   .gh-link span { display: none; }
 }
 @media (max-width: 1080px) {
@@ -149,7 +187,7 @@ code, pre, kbd { font-family: var(--code); }
   .nav-main { display: none; }
   .gh-link span { display: none; }
   .menu-btn { display: inline-flex; }
-  body.nav-open .nav-main { display: flex; flex-direction: column; align-items: stretch; gap: 0; position: fixed; top: var(--header-h); left: 0; right: 0; background: var(--page); padding: 8px var(--gutter) 16px; border-bottom: 1px solid var(--rule); }
+  body.nav-open .nav-main { display: flex; flex-direction: column; align-items: stretch; gap: 0; position: fixed; top: var(--nav-top, var(--header-h)); left: 0; right: 0; background: var(--page); padding: 8px var(--gutter) 16px; border-bottom: 1px solid var(--rule); }
   body.nav-open .nav-main a { padding: 10px 0; }
   body.nav-open .nav-main a[aria-current]::after { display: none; }
 }
@@ -204,5 +242,33 @@ pre.shiki code { font-family: var(--code); }
 .copy-code:hover { color: var(--ink); }
 .code-wrap:hover .copy-code, .copy-code:focus-visible { opacity: 1; }
 @media (hover: none) { .copy-code { opacity: 1; } }
+
+/* ---------- walkthrough video players (homepage & Command Center guide) ---------- */
+.cc-frame {
+  position: relative;
+  margin: 0;
+  width: 100%;
+  max-width: 100%;
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  background: var(--surface-2);
+  box-shadow: 0 24px 48px -28px rgb(32 33 36 / .28);
+  overflow: hidden;
+}
+.cc-vid { display: block; width: 100%; height: auto; aspect-ratio: 16 / 10; object-fit: cover; }
+.cc-vid-dark { display: none; }
+[data-theme='dark'] .cc-vid-light { display: none; }
+[data-theme='dark'] .cc-vid-dark { display: block; }
+[data-theme='dark'] .cc-frame { box-shadow: none; background: var(--surface); }
+
+.cc-toggle {
+  position: absolute; right: 12px; bottom: 12px; z-index: 2;
+  height: 28px; padding: 0 11px;
+  border: 1px solid var(--rule); border-radius: 999px;
+  background: color-mix(in srgb, var(--page) 88%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--ink-2); font: 500 12px/1 var(--sans); cursor: pointer;
+}
+.cc-toggle:hover { color: var(--ink); border-color: var(--ink-3); }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

@@ -17,6 +17,9 @@
 
 ---
 
+> [!NOTE]
+> **Agents CLI 2.0 alpha is out**, introducing [Agent Command Center](https://google.github.io/agents-cli/guide/command-center/), the visual workspace for your local and deployed agents. Try it without changing your 1.x install with `uvx 'google-agents-cli>=2.0.0a0' ui`, or see [What's new in 2.0 alpha](https://google.github.io/agents-cli/reference/whats-new-2.0/).
+
 Turn your favorite coding assistant into an expert at building and deploying agents on Google Cloud.
 
 **Agents CLI in Gemini platform** (`agents-cli`) gives your coding agent the skills and commands to build, scale, govern, and optimize enterprise-grade agents — so you don't have to learn every CLI and service yourself.
@@ -125,6 +128,8 @@ See the [full tutorial](https://google.github.io/agents-cli/guide/quickstart-tut
     <img src="https://img.youtube.com/vi/ECYKo70pPNc/maxresdefault.jpg" alt="agents-cli demo video" width="100%" />
   </a>
 </div>
+
+For a full production walkthrough covering multi-framework extensions (ADK, LangGraph, Claude Agent SDK), pre-deploy security gates, and evals, watch [Why AI agent prototypes fail in production](https://youtu.be/sxV65DC2gdY) or read the [companion Google Cloud Blog post](https://cloud.google.com/blog/topics/developers-practitioners/run-langgraph-claude-agent-sdk-agents-with-agents-cli).
 
 ---
 

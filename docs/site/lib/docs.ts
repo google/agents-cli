@@ -42,7 +42,7 @@ export const order: { title: string; url: string }[] = [];
 })(nav);
 
 // Header tabs, one per sidebar group: each opens the group's first page and owns every page in it.
-const TABS: [string, string][] = [['start', 'Overview'], ['build', 'Development'], ['extend', 'Extensions'], ['evaluate', 'Evaluation'], ['deploy', 'Deployment and operations'], ['reference', 'Reference']];
+const TABS: [string, string][] = [['start', 'Overview'], ['build', 'Development'], ['extend', 'Extensions'], ['evaluate', 'Evaluation'], ['deploy', 'Deployment and operations'], ['ui', 'Agent Command Center'], ['reference', 'Reference']];
 const findGroup = (items: NavItem[], title: string): NavItem | undefined => {
   for (const n of items) { if (n.title === title) return n; const f = n.children && findGroup(n.children, title); if (f) return f; }
 };

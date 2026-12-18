@@ -52,7 +52,7 @@ let checked = 0;
 for (const f of htmls) {
   const html = fs.readFileSync(f, 'utf8');
   const from = pageUrl(f);
-  for (const [, attr, raw] of html.matchAll(/\s(href|src)="([^"]*)"/g)) {
+  for (const [, attr, raw] of html.matchAll(/\s(href|src|poster)="([^"]*)"/g)) {
     const u = raw.replace(/&amp;/g, '&');
     if (!u || /^([a-z][a-z0-9+.-]*:|\/\/)/i.test(u)) continue;
     const abs = new URL(u, 'http://x' + from);

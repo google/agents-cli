@@ -1,0 +1,63 @@
+---
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Homepage showcase for Agent Command Center (split layout below Frameworks).
+import { withBase } from '../lib/docs';
+---
+<div class="wrap split cc" data-cc>
+  <div class="split-l cc-side">
+    <span class="cc-badge">v2 alpha</span>
+    <h2 class="h2">One visual workspace across your fleet and lifecycle</h2>
+    <p class="sub">
+      Try it with <code>uvx 'google-agents-cli&gt;=2.0.0a0' ui</code> to inspect your agents in one workspace.
+    </p>
+    <ul class="cc-points">
+      <li><b>Fleet overview.</b> See local and deployed agents side by side.</li>
+      <li><b>Build and evaluate.</b> Test in Playground and review eval runs.</li>
+      <li><b>Ship and operate.</b> Track deployments, traces, and live health.</li>
+    </ul>
+    <a class="more" href={withBase('/guide/command-center/')}>Explore Agent Command Center</a>
+  </div>
+
+  <figure class="cc-frame">
+    <video
+      class="cc-vid cc-vid-light"
+      autoplay
+      loop
+      muted
+      playsinline
+      preload="metadata"
+      poster={withBase('/assets/acc-walkthrough-light-poster.webp')}
+      aria-label="Walkthrough of Agent Command Center showing Fleet overview, agent Overview, Playground, Eval runs, Deployments, and Traces"
+    >
+      <source src={withBase('/assets/acc-walkthrough-light.mp4')} type="video/mp4" />
+    </video>
+    <video
+      class="cc-vid cc-vid-dark"
+      autoplay
+      loop
+      muted
+      playsinline
+      preload="metadata"
+      poster={withBase('/assets/acc-walkthrough-dark-poster.webp')}
+      aria-label="Walkthrough of Agent Command Center showing Fleet overview, agent Overview, Playground, Eval runs, Deployments, and Traces"
+    >
+      <source src={withBase('/assets/acc-walkthrough-dark.mp4')} type="video/mp4" />
+    </video>
+    <button type="button" class="cc-toggle" data-cc-toggle aria-pressed="false" aria-label="Pause walkthrough">
+      Pause
+    </button>
+  </figure>
+</div>

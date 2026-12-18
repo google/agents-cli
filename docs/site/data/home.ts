@@ -18,6 +18,44 @@ import { withBase } from '../lib/docs';
 
 export const setupPrompt = 'Follow google.github.io/agents-cli/setup.md to build my first agent';
 
+// Measured results from controlled Harbor evaluations (September 2026, n=228 trials total).
+// Normalized 0-1 rubric scores are formatted as percentages so all three charts share a 0-100% axis.
+// Conservative bars show the third-party coding agent baseline; Antigravity CLI lift and
+// pooled averages appear in each chart note and in full on /reference/evals/. All shown gaps: p<.001.
+// big: with / alone (89/11 = 8.1, 96/52 = 1.8, 96/29 = 3.3).
+export const evalsHref = withBase('/reference/evals/');
+
+export type Readiness = { big: string; unit?: string; title: string; proof: string; with: string; alone: string; max?: number; note?: string };
+export const charts: Readiness[] = [
+  {
+    big: '8',
+    title: 'Build with confidence',
+    proof: 'more likely to run evals on your agent',
+    with: '89%',
+    alone: '11%',
+    max: 100,
+    note: 'Run 1 share of builds that ran an eval (third-party coding agent; Antigravity CLI rose from 11% to 94%).',
+  },
+  {
+    big: '1.8',
+    title: 'Production-ready deploys',
+    proof: 'higher score on production checks',
+    with: '96%',
+    alone: '52%',
+    max: 100,
+    note: 'Infra as code, CI/CD with load test, and observability (Antigravity CLI: 18% to 95%; 35% to 95.5% average).',
+  },
+  {
+    big: '3.3',
+    title: 'Traces and logs in production',
+    proof: 'higher score on traces and logs checks',
+    with: '96%',
+    alone: '29%',
+    max: 100,
+    note: 'Traces exported, no message content in logs, and prompt-response storage (Antigravity CLI: 4% to 100%).',
+  },
+];
+
 // "Explore the docs", the last section: one card per entry point into the docs.
 export const docsLinks = [
   { name: 'Getting started', line: 'Install Agents CLI and build a first agent.', href: '/guide/getting-started/' },

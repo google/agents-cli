@@ -14,14 +14,15 @@
 
 import { defineConfig } from 'astro/config';
 
-const base = '/agents-cli';
+const base = (process.env.DOCS_BASE || '/agents-cli').replace(/\/$/, '');
+const outDir = process.env.DOCS_OUT_DIR || '../site';
 
 export default defineConfig({
   site: 'https://google.github.io',
   base,
   trailingSlash: 'always',
   srcDir: './site',
-  outDir: '../site',
+  outDir,
   build: { format: 'directory' },
   redirects: {
     '/reference/': `${base}/cli/`,

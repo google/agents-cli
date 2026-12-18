@@ -208,7 +208,7 @@ function rehypeDocs({ rel, toc }) {
           node.children.push({ type: 'element', tagName: 'a', properties: { className: ['headerlink'], href: `#${node.properties.id}`, ariaLabel: 'Link to this section', dataPagefindIgnore: '' }, children: [{ type: 'text', value: '#' }] });
         }
       }
-      for (const attr of ['href', 'src']) {
+      for (const attr of ['href', 'src', 'poster']) {
         if (!node.properties[attr]) continue;
         const r = resolve(String(node.properties[attr]), rel);
         if (r) node.properties[attr] = BASE + r;

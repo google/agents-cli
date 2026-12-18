@@ -40,6 +40,55 @@
 .start-docs span { margin-left: 6px; }
 @media (min-width: 1101px) { .hero .start-wrap { max-width: none; } }
 
+/* ---------- readiness: horizontal bars, one bar per condition tested, after uv's README chart ---------- */
+/* One chart style everywhere: finding as title, measure as subtitle, each bar labelled above itself. */
+.bc { --bc-room: 52px; --bc-h: 18px; --bc-alone: color-mix(in srgb, var(--ink-3) 45%, transparent); margin: 0; min-width: 0; }
+.bc-claim { display: flex; align-items: flex-end; gap: 14px; margin: 16px 0 0; }
+.bc-proof { padding-bottom: 0.35em; max-width: 17ch; font-size: 17px; font-weight: 500; line-height: 1.3; color: var(--ink); text-wrap: balance; }
+.bc-big { flex: none; margin: 0; font-size: clamp(56px, 5.2vw, 80px); font-weight: 500; line-height: 1; letter-spacing: -0.03em; color: var(--accent); }
+.bc-big i { font-style: normal; margin-left: 0.04em; }
+.bc-title { margin: 0; font-size: 20px; font-weight: 500; line-height: 1.3; letter-spacing: -0.01em; color: var(--ink); text-wrap: balance; }
+.bc-sub { margin: 4px 0 0; font-size: 14px; line-height: 1.4; color: var(--ink-3); text-wrap: pretty; }
+.bc-plot { display: grid; align-content: start; row-gap: 14px; }
+.bc-group { display: grid; row-gap: 6px; }
+.bc-label { font-size: 14px; line-height: 1.3; color: var(--ink-2); }
+.bc-with .bc-label { font-weight: 500; color: var(--ink); }
+.bc-bars { padding-right: var(--bc-room); }
+.bc-row { position: relative; height: var(--bc-h); }
+.bc-bar { position: absolute; inset: 0 auto 0 0; width: calc(var(--v) * 100%); border-radius: 0 2px 2px 0; background: var(--bc-alone); }
+.bc-with .bc-bar { background: var(--accent); }
+.bc-val { position: absolute; top: 50%; left: calc(var(--v) * 100% + 8px); transform: translateY(-50%); font-size: 16px; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--ink-2); }
+.bc-with .bc-val { font-weight: 600; color: var(--ink); }
+.bc-grid { display: none; }
+.bc-ticks { position: relative; height: 16px; margin-right: var(--bc-room); border-top: 1px solid var(--rule); padding-top: 4px; }
+.bc-ticks span { position: absolute; top: 4px; left: calc(var(--v) * 100%); transform: translateX(-50%); font-size: 12px; line-height: 16px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.bc-ticks span:first-child { transform: none; }
+.bc-ticks span:last-child { transform: translateX(-100%); }
+/* one-time grow when first in view (the inline script sets data-grow; reduced motion never does). Titles and numbers
+   always show, so the charts peek above the fold; only the bars wait. */
+.bc[data-grow] .bc-bar { transition: width 1.3s cubic-bezier(.2, .7, .3, 1) calc(var(--bc-d, 0s) + .2s); }
+.bc[data-grow] .bc-group + .bc-group .bc-bar { transition-delay: calc(var(--bc-d, 0s) + .45s); }
+.bc[data-grow] .bc-val { transition: left 1.3s cubic-bezier(.2, .7, .3, 1) calc(var(--bc-d, 0s) + .2s), opacity .3s calc(var(--bc-d, 0s) + .9s); }
+.bc[data-grow=''] .bc-bar { width: 0; }
+.bc[data-grow=''] .bc-val { left: 8px; opacity: 0; }
+.bc-note { margin: 4px 0 0; font-size: 14px; line-height: 1.4; color: var(--ink-2); text-wrap: pretty; }
+.bc-src { margin: 0; font-size: 13px; line-height: 1.5; color: var(--ink-3); text-wrap: pretty; }
+
+/* every chart: a hairline above, head, then plot; in a row the heads and plots line up (subgrid) */
+.bc { display: grid; grid-row: span 2; grid-template-rows: subgrid; align-content: start; row-gap: 20px; padding-top: 24px; border-top: 1px solid var(--rule); }
+.bc .bc-title { font-size: 22px; }
+
+/* proof: the three charts in one row under the hero, the source line under the row */
+.proof { padding-top: clamp(48px, 6.5vh, 64px); }
+.bc-row3 { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: var(--col-gap); row-gap: 48px; }
+.proof .bc-src { margin-top: 32px; font-size: 14px; }
+@media (min-width: 1101px) { .bc-row3 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 1100px) { .bc-row3 { max-width: 640px; } }
+@media (max-width: 700px) { .bc-row3 { row-gap: 40px; } }
+
+.bc-src a { color: var(--accent); font-weight: 400; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; white-space: nowrap; }
+.bc-src a:hover { text-decoration-thickness: 2px; }
+
 /* ---------- rules: one line and two uses left; right, three sources converge on one checkpoint, then the built-in deploy ---------- */
 .rl-side .sub { max-width: 46ch; text-wrap: pretty; }
 .rl-uses { list-style: none; margin: 36px 0 0; padding: 0; display: grid; gap: 14px; max-width: 44ch; }
@@ -322,5 +371,35 @@
     @keyframes ht-in-n { from { opacity: 0; translate: 0 12px; } }
     .ht { animation: ht-in-n .6s cubic-bezier(.2, .8, .2, 1) var(--d) both; }
   }
+}
+
+/* ---------- Agent Command Center showcase (homepage) ---------- */
+.cc-side { align-self: center; }
+.cc-side .sub { max-width: 46ch; text-wrap: pretty; }
+.cc-badge {
+  display: inline-block; margin-bottom: 12px;
+  font: 500 12px/1 var(--code); padding: 4px 10px; border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--rule));
+  background: color-mix(in srgb, var(--accent) 10%, var(--page));
+  color: var(--accent);
+}
+[data-theme='dark'] .cc-badge {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+}
+.cc-points {
+  list-style: none; margin: 28px 0 0; padding: 0;
+  display: grid; gap: 14px; max-width: 46ch;
+}
+.cc-points li { font-size: 16.5px; line-height: 1.45; color: var(--ink-2); text-wrap: pretty; }
+.cc-points b { font-weight: 550; color: var(--ink); }
+.cc-side .more { margin-top: 28px; }
+
+.cc .cc-frame {
+  max-width: 780px;
+  align-self: center;
+  justify-self: end;
+}
+@media (max-width: 1100px) {
+  .cc .cc-frame { justify-self: start; }
 }
 

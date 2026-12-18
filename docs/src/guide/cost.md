@@ -87,7 +87,7 @@ Leave room for thinking tokens, or a thinking model can return an empty response
 
 ## How do I scale to zero?
 
-On create, `agents-cli deploy` defaults to `--min-instances 0` on Agent Runtime and Cloud Run. On an existing service it keeps the current value. A Terraform-provisioned service stays at `min_instances = 1` until you change it in Terraform or pass `--min-instances 0`. The Agent Runtime Terraform also sets 4 vCPU and 8Gi, against CLI defaults of 1 and 4Gi, so edit `deployment/terraform/` to size down. Use `--min-instances 1` when a cold start is not acceptable, for example for live and voice agents.
+On create, `agents-cli deploy` defaults to `--min-instances 0` on Agent Runtime and Cloud Run. On an existing service it keeps the current value. A Terraform-provisioned service stays at `min_instances = 1` until you change it in Terraform or pass `--min-instances 0`. Use `--min-instances 1` when a cold start is not acceptable, for example for live and voice agents.
 
 | Target | Cost model | Pricing |
 |---|---|---|

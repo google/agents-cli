@@ -18,6 +18,7 @@ nav:
   - Guide:
     - Overview:
       - Getting started: guide/getting-started.md
+      - What's new in 2.0 alpha: reference/whats-new-2.0.md
       - The lifecycle: guide/lifecycle.md
       - "Tutorial: Build your first agent": guide/quickstart-tutorial.md
       - "Tutorial: Manual workflow": guide/hands-on-tutorial.md
@@ -42,9 +43,15 @@ nav:
         - Overview: guide/observability/index.md
         - Cloud Trace: guide/observability/cloud-trace.md
         - BigQuery Agent Analytics: guide/observability/bq-agent-analytics.md
+        - Upgrade to ATIF 2.0: guide/observability/upgrade-to-atif.md
+    - Agent Command Center:
+      - Overview: guide/command-center/index.md
+      - Projects and data sources: guide/command-center/data-sources.md
+      - Trajectory sources: guide/command-center/trajectories.md
   - Reference:
     - CLI: cli/index.md
     - Skills: reference/skills.md
+    - How we measure: reference/evals.md
     - Security and trust: guide/security.md
     - About this project: reference/about.md
     - Migrate eval datasets: reference/eval-dataset-migration.md

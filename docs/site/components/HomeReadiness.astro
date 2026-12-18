@@ -1,0 +1,82 @@
+---
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Production readiness as horizontal bars, one bar per condition tested, after uv's README chart.
+// One chart in the proof row: the finding as an H2, the measure, the bars and three ticks.
+// Static; the bars grow once when first in view.
+import type { Readiness } from '../data/home';
+
+interface Props { data: Readiness }
+const { data } = Astro.props;
+const groups = [
+  { key: 'with', label: 'Coding agent with Agents CLI', values: [data.with] },
+  { key: 'alone', label: 'Coding agent alone', values: [data.alone] },
+] as const;
+const max = data.max ?? 100;
+const ticks = max === 100 ? ['0', '50%', '100%'] : ['0', '.50', '1.00'];
+const at = (t: string) => parseFloat(t) / max;
+const unit = data.unit ?? '×';
+const big = `${data.big}${unit}`;
+const aria = `${data.title}. ${big} ${data.proof}. Coding agent with Agents CLI: ${data.with}. Coding agent alone: ${data.alone}.${data.note ? ' ' + data.note : ''}`;
+---
+<figure class="bc" data-bc>
+  <div class="bc-head">
+    <h2 class="bc-title">{data.title}</h2>
+    <p class="bc-claim"><span class="bc-big"><span data-to={data.big} data-from={unit === '%' ? 0 : 1}>{data.big}</span><i>{unit}</i></span> <span class="bc-proof">{data.proof}</span></p>
+  </div>
+  <div class="bc-plot" role="img" aria-label={aria}>
+    <div class="bc-grid" aria-hidden="true">{ticks.map((t) => <i style={`--v: ${at(t)}`} />)}</div>
+    {groups.map((g) => (
+      <div class={`bc-group bc-${g.key}`}>
+        <span class="bc-label">{g.label}</span>
+        <div class="bc-bars">
+          {g.values.map((v) => <div class="bc-row" style={`--v: ${at(v)}`}><span class="bc-bar" /><span class="bc-val">{v}</span></div>)}
+        </div>
+      </div>
+    ))}
+    <div class="bc-ticks" aria-hidden="true">{ticks.map((t) => <span style={`--v: ${at(t)}`}>{t}</span>)}</div>
+    {data.note && <p class="bc-note">{data.note}</p>}
+  </div>
+</figure>
+<script is:inline>
+  // Before first paint: hold the bars at zero and grow them once in view, unless the reader asked for less motion.
+  (function (f) {
+    if (!f || !window.IntersectionObserver || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    f.dataset.grow = '';
+    // the three charts in a row arrive one after another
+    var d = Array.prototype.indexOf.call(f.parentNode.querySelectorAll(':scope > .bc'), f) * 180;
+    f.style.setProperty('--bc-d', d + 'ms');
+    var n = f.querySelector('[data-to]');
+    // a number already on screen at load keeps its value; one below the fold counts up when it arrives
+    var count = n.getBoundingClientRect().top > innerHeight;
+    if (count) n.textContent = n.dataset.from;
+    new IntersectionObserver(function (es, o) {
+      if (!es[0].isIntersecting) return;
+      f.dataset.grow = 'on';
+      o.disconnect();
+      if (!count) return;
+      // count the multiplier up from where it starts while the bars grow
+      var to = parseFloat(n.dataset.to), from = parseFloat(n.dataset.from), dp = n.dataset.to.indexOf('.') < 0 ? 0 : 1;
+      setTimeout(function () {
+        var t0 = performance.now();
+        (function tick(t) {
+          var k = Math.min(1, (t - t0) / 1300), e = 1 - Math.pow(1 - k, 3);
+          n.textContent = (from + (to - from) * e).toFixed(dp);
+          if (k < 1) requestAnimationFrame(tick);
+        })(t0);
+      }, d + 200);
+    }, { threshold: 0.35, rootMargin: '0px 0px -10% 0px' }).observe(f);
+  })(document.currentScript.previousElementSibling);
+</script>

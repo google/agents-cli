@@ -16,6 +16,7 @@
 import '../styles/base.css';
 import Logo from '../components/Logo.astro';
 import { withBase, tabs } from '../lib/docs';
+import { announcement } from '../data/announcement';
 
 interface Props { title: string; description?: string; active?: string; bodyClass?: string }
 const { title, description = 'The CLI and skills that walk your coding agent through building, evaluating, and deploying AI agents on Google Cloud.', active = '', bodyClass = '' } = Astro.props;
@@ -43,17 +44,35 @@ const ogImage = new URL(withBase('/assets/logo_sm.png'), Astro.site).href;
   <link href="https://fonts.googleapis.com/css2?family=Google+Sans+Code:wght@400;500&family=Google+Sans+Flex:opsz,wdth,wght@6..144,75..100,300..800&display=swap" rel="stylesheet" />
   <link rel="alternate" type="text/plain" href={withBase('/llms.txt')} title="llms.txt" />
   <link rel="sitemap" href={withBase('/sitemap.xml')} />
-  <script is:inline>
+  <script is:inline define:vars={{ announceId: announcement?.id ?? '' }}>
     (function () {
       // A saved choice wins; otherwise follow the system setting.
       var t = localStorage.getItem('agents-cli-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : '');
       if (t) document.documentElement.dataset.theme = t;
+      if (announceId && localStorage.getItem('agents-cli-banner-dismissed') === announceId) {
+        document.documentElement.dataset.bannerDismissed = '1';
+      }
     })();
   </script>
   <slot name="head" />
 </head>
 <body class={bodyClass}>
   <a class="sr-only skip-link" href="#main">Skip to content</a>
+  {announcement && (
+    <div class="announce-bar" data-announce={announcement.id} role="region" aria-label="Announcement">
+      <div class="announce-inner">
+        <span class="announce-text">{announcement.text}</span>
+        <a class="announce-cta" href={announcement.href}>
+          {announcement.linkLabel}<span aria-hidden="true"> &rarr;</span>
+        </a>
+      </div>
+      {announcement.dismissible && (
+        <button type="button" class="announce-close" data-announce-close aria-label="Dismiss announcement">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      )}
+    </div>
+  )}
   <header class="site-header">
     <div class="wrap">
       <a class="brand" href={withBase('/')}><Logo size={24} />agents-cli</a>
@@ -75,7 +94,7 @@ const ogImage = new URL(withBase('/assets/logo_sm.png'), Astro.site).href;
     <div class="wrap">
       <div class="cols">
         <div><a class="brand" href={withBase('/')}><Logo size={20} />agents-cli</a><p>A CLI and a set of skills for building, evaluating, and deploying agents on Google Cloud. Open source under Apache 2.0.</p></div>
-        <div><h3>Guide</h3><ul><li><a href={withBase('/guide/getting-started/')}>Getting started</a></li><li><a href={withBase('/guide/lifecycle/')}>The lifecycle</a></li><li><a href={withBase('/guide/evaluation/')}>Evaluation</a></li><li><a href={withBase('/guide/deployment/')}>Deployment</a></li><li><a href={withBase('/guide/observability/')}>Observability</a></li></ul></div>
+        <div><h3>Guide</h3><ul><li><a href={withBase('/guide/getting-started/')}>Getting started</a></li><li><a href={withBase('/guide/command-center/')}>Agent Command Center</a></li><li><a href={withBase('/guide/lifecycle/')}>The lifecycle</a></li><li><a href={withBase('/guide/evaluation/')}>Evaluation</a></li><li><a href={withBase('/guide/deployment/')}>Deployment</a></li><li><a href={withBase('/guide/observability/')}>Observability</a></li></ul></div>
         <div><h3>Reference</h3><ul><li><a href={withBase('/cli/')}>CLI</a></li><li><a href={withBase('/reference/skills/')}>Skills</a></li></ul></div>
         <div><h3>Project</h3><ul><li><a href={repo}>GitHub</a></li><li><a href={withBase('/reference/about/')}>About this project</a></li><li><a href={withBase('/llms.txt')}>llms.txt</a></li></ul></div>
       </div>

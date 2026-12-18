@@ -16,11 +16,13 @@
 import Base from '../layouts/Base.astro';
 import HomeStart from '../components/HomeStart.astro';
 import HomeJourney from '../components/HomeJourney.astro';
+import HomeCommandCenter from '../components/HomeCommandCenter.astro';
+import HomeReadiness from '../components/HomeReadiness.astro';
 import HomeRules from '../components/HomeRules.astro';
 import HomeFrameworks from '../components/HomeFrameworks.astro';
 import HomeTiles from '../components/HomeTiles.astro';
 import { withBase } from '../lib/docs';
-import { rulesUses, docsLinks } from '../data/home';
+import { rulesUses, evalsHref, charts, docsLinks } from '../data/home';
 import '../styles/home.css';
 import '../styles/home-session.css';
 import '../styles/home-sections.css';
@@ -35,6 +37,14 @@ const description = 'The CLI and skills that walk your coding agent through buil
       <h1 class="display hero-h1"><span>Build AI agents</span> <span>that meet your</span> <em class="hl">production&nbsp;standards.</em></h1>
       <p class="lede">Agents&nbsp;CLI teaches your coding agent how to ship them on Google&nbsp;Cloud.</p>
       <HomeStart uid="hero" />
+    </div>
+  </section>
+
+  <!-- proof: three charts in a row, one source line under them -->
+  <section class="proof" id="proof" aria-label="Measured results">
+    <div class="wrap">
+      <div class="bc-row3">{charts.map((c) => <HomeReadiness data={c} />)}</div>
+      <p class="bc-src">Google internal data, September 2026 (controlled Harbor evaluation, n=228 trials). <a href={evalsHref}>How we measure</a></p>
     </div>
   </section>
 
@@ -73,6 +83,10 @@ const description = 'The CLI and skills that walk your coding agent through buil
       </div>
       <HomeFrameworks />
     </div>
+  </section>
+
+  <section class="sec" id="command-center">
+    <HomeCommandCenter />
   </section>
 
   <!-- the way out: the main entry points into the docs -->

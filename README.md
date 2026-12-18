@@ -1,207 +1,179 @@
 <div align="center">
   <img src="https://raw.githubusercontent.com/google/agents-cli/main/docs/src/assets/logo_sm.png" alt="agents-cli logo" width="120" />
   <h1><code>agents-cli</code></h1>
-  <p>The CLI and skills for building agents on Gemini platform.</p>
+  <p>CLI, coding-agent skills, and web UI for building and deploying agents on Google Cloud.</p>
 
   <p>
-    <a href="#get-started">Get Started</a> &nbsp;&nbsp;|&nbsp;&nbsp;
-    <a href="#agent-skills">Skills</a> &nbsp;&nbsp;|&nbsp;&nbsp;
+    <a href="#get-started">Get started</a> &nbsp;&nbsp;|&nbsp;&nbsp;
     <a href="#cli-commands">Commands</a> &nbsp;&nbsp;|&nbsp;&nbsp;
-    <a href="https://pypi.org/project/google-agents-cli/">PyPI</a> &nbsp;&nbsp;|&nbsp;&nbsp;
-    <a href="https://github.com/google/agents-cli/issues">Issues</a> &nbsp;&nbsp;|&nbsp;&nbsp;
+    <a href="#agent-command-center">Agent Command Center</a> &nbsp;&nbsp;|&nbsp;&nbsp;
     <a href="https://google.github.io/agents-cli/">Docs</a> &nbsp;&nbsp;|&nbsp;&nbsp;
-    <a href="https://github.com/google/agents-cli/blob/main/RELEASE_NOTES.md">Release Notes</a> &nbsp;&nbsp;|&nbsp;&nbsp;
-    <a href="https://github.com/google/agents-cli">Star us</a>
+    <a href="https://github.com/google/agents-cli/blob/v2/RELEASE_NOTES.md">Release notes</a> &nbsp;&nbsp;|&nbsp;&nbsp;
+    <a href="https://github.com/google/agents-cli/issues/new?labels=v2-alpha">Issues</a> &nbsp;&nbsp;|&nbsp;&nbsp;
+    <a href="https://pypi.org/project/google-agents-cli/">PyPI</a>
   </p>
 </div>
 
 ---
 
-Turn your favorite coding assistant into an expert at building and deploying agents on Google Cloud.
+<!-- RELEASE-CHANNEL: START -->
+> **Alpha:** Agents CLI 2.0 is under active development and may have breaking changes. For the stable 1.x release, see the [`main` branch](https://github.com/google/agents-cli/tree/main). See [What's new in 2.0 alpha](https://google.github.io/agents-cli/reference/whats-new-2.0/) for the 2.0 changes.
+<!-- RELEASE-CHANNEL: END -->
 
-**Agents CLI in Gemini platform** (`agents-cli`) gives your coding agent the skills and commands to build, scale, govern, and optimize enterprise-grade agents — so you don't have to learn every CLI and service yourself.
+Use Agents CLI from your coding agent ([Antigravity CLI](https://antigravity.google/), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), and others) or directly in your terminal to scaffold, evaluate, deploy, and monitor ADK and other framework agents.
 
-**Works seamlessly with:**
-[Antigravity CLI](https://antigravity.google/) &nbsp;•&nbsp; [Claude Code](https://docs.anthropic.com/en/docs/claude-code) &nbsp;•&nbsp; [Codex](https://github.com/openai/codex) &nbsp;•&nbsp; *and any other coding agent.*
+<a id="get-started"></a>
 
-## Get Started
+## Get started
 
-**Prerequisites:** Python 3.11+, [uv](https://docs.astral.sh/uv/getting-started/installation/), and [Node.js](https://nodejs.org/en/download).
+**Prerequisites**: Python 3.11+, [uv](https://docs.astral.sh/uv/getting-started/installation/), and [Node.js](https://nodejs.org/en/download) (recommended for skill updates).
 
-### 1. Install
+### Install
 
 ```bash
-uvx google-agents-cli setup
+uvx 'google-agents-cli>=2.0.0a0' setup
 ```
 
 <details>
-<summary>Or just the skills — your coding agent will handle the rest</summary>
+<summary>Try without installing, or install skills only</summary>
+
+Launch Agent Command Center ephemerally without replacing an existing 1.x install:
 
 ```bash
-npx skills add google/agents-cli
+uvx 'google-agents-cli>=2.0.0a0' ui
+```
+
+Install the 2.0 alpha skills only:
+
+```bash
+npx skills add https://github.com/google/agents-cli/tree/v2
 ```
 
 </details>
 
-### 2. Open your coding agent
+### Build an agent
 
-Launch [Antigravity CLI](https://antigravity.google/), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), or any coding agent you prefer.
+Open your coding agent and ask it to build an agent, for example: *"Use agents-cli to build a caveman-style agent that compresses verbose text into terse, technical grunts."*
 
-### 3. Build your first agent
+Or scaffold a project directly from your terminal:
 
-Ask your coding agent to build something — e.g. *"Use agents-cli to build a caveman-style agent that compresses verbose text into terse, technical grunts"*
+```bash
+agents-cli create my-agent -y
+```
 
-See the [full tutorial](https://google.github.io/agents-cli/guide/quickstart-tutorial/) for a step-by-step walkthrough.
+Follow the [quickstart tutorial](https://google.github.io/agents-cli/guide/quickstart-tutorial/) for a step-by-step walkthrough.
 
-**[Browse the full documentation →](https://google.github.io/agents-cli/)**
+### Open the local UI
 
----
+Run Agent Command Center from your project directory:
 
-## Agent Skills
+```bash
+agents-cli ui
+```
 
-| Skill | What your coding agent learns |
-|-------|-------------------------------|
-| `google-agents-cli-workflow` | Development lifecycle in ADK Python, ADK Go or a framework from a first-party extension, code preservation rules, model selection |
-| `google-agents-cli-adk-code` | ADK Python, Go, and experimental Java, Kotlin and TypeScript code — agents, tools, callbacks, state, workflows, Live, recipes |
-| `google-agents-cli-scaffold` | Project scaffolding — `create`, `enhance`, `upgrade` |
-| `google-agents-cli-eval` | Evaluation methodology — metrics, datasets, LLM-as-judge, adaptive rubrics |
-| `google-agents-cli-deploy` | Deployment — [Agent Runtime in Gemini platform](https://docs.cloud.google.com/gemini-enterprise-agent-platform/scale), [Cloud Run](https://cloud.google.com/run), [GKE](https://cloud.google.com/kubernetes-engine), CI/CD, secrets |
-| `google-agents-cli-publish` | Gemini registration |
-| `google-agents-cli-observability` | Observability — Cloud Trace, logging, third-party integrations |
+Pass `--playground` to open interactive chat directly for any single agent, or read the [Agent Command Center guide](https://google.github.io/agents-cli/guide/command-center/).
 
----
+<a id="cli-commands"></a>
 
-## CLI Commands
+## Core commands
 
 | Command | What it does |
-|---------|-------------|
-| `agents-cli setup` | Install CLI + skills to coding agents |
-| `agents-cli create <name> -y` | Create a new agent project with defaults (`adk_python` template, `agent_runtime` target) |
-| `agents-cli eval run` | Run the agent over the eval dataset and grade the traces |
-| `agents-cli deploy` | Deploy to Google Cloud |
-| `agents-cli publish gemini` | Register with Gemini |
+| --- | --- |
+| `agents-cli setup` | Install the CLI and bundled skills into coding agents |
+| `agents-cli create <name> -y` | Create a new agent project (`adk_python` template by default) |
+| `agents-cli ui` | Open Agent Command Center for local and deployed agents |
+| `agents-cli eval run` | Run your agent over an eval dataset and grade the traces |
+| `agents-cli deploy` | Deploy to Google Cloud (Agent Runtime, Cloud Run, or GKE) |
+| `agents-cli publish gemini` | Register your agent with Gemini Enterprise |
 
-<details>
-<summary>See all commands</summary>
+See the [CLI reference](https://google.github.io/agents-cli/cli/) (or run `agents-cli <command> --help` for new 2.0 subcommands) and the [skills reference](https://google.github.io/agents-cli/reference/skills/) for the bundled coding-agent skills.
 
-| Command | Description |
-|---------|-------------|
-| `agents-cli login` | Authenticate with Google Cloud or AI Studio |
-| `agents-cli login --status` | Show authentication status |
-| **Scaffold** | |
-| `agents-cli create <name> -y` | Create a new agent project with defaults (`adk_python` template, `agent_runtime` target) |
-| `agents-cli scaffold enhance` | Add deployment or CI/CD to an existing project |
-| `agents-cli scaffold upgrade` | Upgrade project to a newer agents-cli version |
-| **Develop** | |
-| `agents-cli run "prompt"` | Run agent with a single prompt |
-| `agents-cli install` | Install project dependencies |
-| `agents-cli lint` | Run code quality checks (Ruff) |
-| **Evaluate** | |
-| `agents-cli eval run` | Run agent inference and grade the traces |
-| `agents-cli eval generate` | Run agent inference over eval cases |
-| `agents-cli eval grade` | Grade generated traces against metrics |
-| `agents-cli eval dataset synthesize` | Synthesize multi-turn eval scenarios for your local agent |
-| `agents-cli eval compare` | Compare two eval result files |
-| `agents-cli eval analyze` | Cluster failure modes from grade results |
-| `agents-cli eval metric list` | List available metrics |
-| `agents-cli eval optimize` | Auto-tune agent prompts using eval data |
-| **Deploy & Publish** | |
-| `agents-cli deploy` | Deploy to Google Cloud |
-| `agents-cli publish gemini` | Register with Gemini |
-| `agents-cli infra single-project` | Provision single-project infrastructure |
-| `agents-cli infra cicd` | Set up CI/CD pipeline + staging/prod infrastructure |
-| **Other** | |
-| `agents-cli info` | Show project config and CLI version |
-| `agents-cli update` | Force reinstall skills to all IDEs |
+## Agent Command Center
 
-</details>
+Agent Command Center provides a visual workspace across your agent lifecycle:
 
+- **Fleet overview**: See local and deployed agents side by side.
+- **Build and evaluate**: Test in Playground and review eval runs.
+- **Ship and operate**: Track deployments, traces, and live health.
 
+Read the [Command Center guide](https://google.github.io/agents-cli/guide/command-center/) or visit the [Agent Command Center repository](https://github.com/google/adk-web/tree/v2) for walkthroughs and frontend source.
 
-## How it works
+<!-- ALPHA-STATUS: START -->
 
-<div align="center">
-  <a href="https://youtu.be/ECYKo70pPNc">
-    <img src="https://img.youtube.com/vi/ECYKo70pPNc/maxresdefault.jpg" alt="agents-cli demo video" width="100%" />
-  </a>
-</div>
+## Current limitations
 
----
+- **Language support**: ADK Python and ADK Go are supported end to end. Java, Kotlin, and TypeScript templates are experimental (behind experiment flags on create) with Cloud Run deploy and local Command Center Playground support.
+- **Local hub only**: Agent Command Center runs locally on `127.0.0.1:8090` without shared team hosting.
+- **Easy rollback**: Run `uv tool install --force google-agents-cli` at any time to return to the stable 1.x release.
+
+<!-- ALPHA-STATUS: END -->
 
 ## Architecture
 
-The Google Cloud agent stack that `agents-cli` builds on:
+Agents CLI builds on the Google Cloud agent stack:
 
 ![Architecture](https://raw.githubusercontent.com/google/agents-cli/main/docs/src/assets/architecture.png "Architecture")
 
 ## FAQ
 
-**Is this an alternative to Antigravity CLI, Claude Code, or Codex?**<br>
-No. **`agents-cli` is a tool *for* coding agents, not a coding agent itself.** It provides the CLI commands and skills that make your coding agent better at building, evaluating, and deploying ADK agents on Google Cloud.
+**Is Agents CLI an alternative to coding agents?**<br>
+No. Agents CLI is a tool for coding agents, not a coding agent itself. It provides the skills, CLI commands, and local UI that help your coding agent build, evaluate, and deploy agents on Google Cloud.
 
-**How is this different from just using `adk` directly?**<br>
-[ADK](https://adk.dev) is an agent framework. `agents-cli` gives your coding agent the skills and tools to build, evaluate, and deploy ADK agents end-to-end.
+**How is Agents CLI different from using `adk` directly?**<br>
+[ADK](https://adk.dev/) is an agent framework. Agents CLI adds the project lifecycle toolchain around ADK and other frameworks, including scaffolding, evaluation, deployment, observability, and Agent Command Center.
 
 **Do I need Google Cloud?**<br>
-For local development (`create`, `run`, `eval`), no — you can use an [AI Studio API key](https://aistudio.google.com/apikey) to run Gemini with [ADK](https://adk.dev) locally. For deployment and cloud features, yes.
+For local development (`create`, `run`, `eval`, `ui`), no. You can use an [AI Studio API key](https://aistudio.google.com/apikey) to run Gemini locally. For deployment and cloud monitoring features, yes.
 
-**Can I use this with an existing agent project?**<br>
-Yes. `agents-cli scaffold enhance` adds deployment and CI/CD to existing projects.
+**Can I use Agents CLI with an existing project?**<br>
+Yes. Run `agents-cli scaffold enhance` to add deployment and CI/CD to an existing project.
 
-**Can I use `agents-cli` without a coding agent?**<br>
-Yes. The CLI works standalone — you can run `agents-cli scaffold`, `eval`, `deploy`, and every other command directly from your terminal. The skills just make it easier for coding agents to do it for you.
+**How can I extend Agents CLI?**<br>
+Add domain skills alongside the bundled skills, or install framework and infrastructure extensions with `agents-cli extension add`. For example, [genai-factory](https://github.com/GoogleCloudPlatform/genai-factory) provides Terraform blueprints for GenAI infrastructure via `agents-cli extension add GoogleCloudPlatform/genai-factory`.
 
-**How can I extend `agents-cli` with other skills?**<br>
-`agents-cli` skills cover the agent-building lifecycle (scaffold, ADK code patterns, evals, deploy, publish, observability). For adjacent concerns, you could install another skill suite alongside. For example, [agent-skills](https://github.com/addyosmani/agent-skills) covers general software-engineering workflows (ideation, spec gates, planning, code review), and [google/skills](https://github.com/google/skills) covers Google Cloud foundations (BigQuery, Cloud Run, Firebase, GKE). [genai-factory](https://github.com/GoogleCloudPlatform/genai-factory) has Terraform blueprints for enterprise GenAI infrastructure and ships as an extension: `agents-cli extension add GoogleCloudPlatform/genai-factory`.
+## Feedback and contributing
 
-## Feedback
-
-We value your input — it helps us improve `agents-cli` for the community.
-
-- **Bugs & feature requests:** [open an issue](https://github.com/google/agents-cli/issues/new) — 👍 the ones you want prioritized
-- **Share what you built:** we'd love to hear about your projects! Reach out at <a href="mailto:agents-cli@google.com">agents-cli@google.com</a> to share your agent or provide feedback
-
-## Contributing
-
-The best way to contribute is through feedback: bug reports, feature requests, and ideas shared via [issues](https://github.com/google/agents-cli/issues) to directly shape our roadmap.
-
-See the [contributing guide](CONTRIBUTING.md) for details.
+- **Bugs and feature requests**: [Open an alpha issue](https://github.com/google/agents-cli/issues/new?labels=v2-alpha) on GitHub and include the output of `agents-cli info`.
+- **Share what you built**: Reach out to [agents-cli@google.com](mailto:agents-cli@google.com).
+- **Contributing**: Pull requests are not currently accepted. See the [contributing guide](https://github.com/google/agents-cli/blob/v2/CONTRIBUTING.md) for details.
 
 ## Telemetry
 
-By default, `agents-cli` emits a single usage signal per command invocation to help
-improve the tool and better understand how it's used. Each signal
-is a structured log entry written to **your own Google Cloud project**:
-`GOOGLE_CLOUD_PROJECT`, or else the default project of your Application Default
-Credentials (`logName=projects/<project>/logs/agents-cli`), where you can query
-it in Cloud Logging. It records only the metadata such as command name
-(e.g. `deploy`, `scaffold.create`), exit code, error class, duration (measured
-from command dispatch to exit, so it excludes CLI startup), CLI/Python versions,
-and OS — never file contents, arguments, or other input. Commands added by
-extensions are recorded without their names. A command an extension serves is
-marked as such, and the extension is named only if it was installed from a
-repository in the `google` GitHub organization.
+By default, `agents-cli` emits a single usage signal per command invocation to help improve the tool. Each signal is a structured log entry written to your own Google Cloud project: `GOOGLE_CLOUD_PROJECT`, or the default project of your Application Default Credentials (`logName=projects/<project>/logs/agents-cli`), where you can query it in Cloud Logging. Each entry records only metadata such as command name (for example `deploy` or `scaffold.create`), exit code, error class, duration (measured from command dispatch to exit, excluding CLI startup), CLI and Python versions, and operating system. It never records file contents, arguments, or other inputs. Extension commands are recorded without their names. An extension-served command is marked as an extension command, and the extension is named only if installed from a repository in the `google` GitHub organization.
 
-The request that writes the entry also carries usage metadata in its
-`User-Agent` and `X-Goog-Api-Client` headers, which Google receives for
-agents-cli usage analytics: the CLI and Python versions, the OS and its release,
-the CPU architecture, the command name and a random per-invocation ID. The log
-entry's contents, such as the exit code, error class and duration, stay in your
-project.
+The request that writes the log entry also carries usage metadata in its `User-Agent` and `X-Goog-Api-Client` headers, which Google receives for Agents CLI usage analytics: CLI and Python versions, operating system and release, CPU architecture, command name, and a random per-invocation ID. Log entry contents such as exit code, error class, and duration stay in your project.
 
-To opt out of sending telemetry, use one of the following environment variables:
+Agent Command Center (`agents-cli ui`) runs `agents-cli` commands for you, such as listing traces or eval runs. The local hub records the same signal for those calls, at most once per command per page request, adds `environment/acc` to the headers to distinguish them from terminal commands, and sends them in batches every few minutes. That signal records only the command name, never the agent, trace, or dataset. Each Playground turn counts once (`ui.playground.run`, or `ui.playground.live` for a live session), without the agent name or conversation content. The same opt-out covers Command Center telemetry.
+
+To opt out persistently, disable CLI usage telemetry (saved to `~/.config/agents-cli/config.json` on Linux/macOS, or `%APPDATA%\agents-cli\config.json` on Windows):
 
 ```bash
-# our cli-specific variable
-# 0, false, no, or off (case-insensitive):
-export AGENTS_CLI_TELEMETRY=0
-
-# donottrack.sh standard variable
-export DO_NOT_TRACK=1
+agents-cli telemetry disable
 ```
 
-Use `agents-cli info` to see the current telemetry state.
+To re-enable or inspect the effective state (including the source that decided it):
 
-## Terms of Service
+```bash
+agents-cli telemetry enable
+agents-cli telemetry status
+```
 
-`agents-cli` leverages Google Cloud APIs. When you deploy agents, you'll be deploying resources in your own Google Cloud project and will be responsible for those resources. Please review the [Google Cloud Service Terms](https://cloud.google.com/terms/service-terms) for details.
+You can also override telemetry per shell with environment variables (which take precedence over the saved setting):
+
+```bash
+# Standard donottrack.sh variable (highest priority; always disables telemetry)
+export DO_NOT_TRACK=1
+
+# Agents CLI variable (0, false, no, or off to disable; 1, true, yes, or on to enable)
+export AGENTS_CLI_TELEMETRY=0
+```
+
+If you have not saved a preference in `agents-cli` and `~/.adk/config.json` has `"telemetry": false`, `agents-cli` honors that ADK opt-out read-only without modifying `~/.adk/config.json`. Run `agents-cli telemetry status` or `agents-cli info` to check the current telemetry state.
+
+## Terms of service
+
+Agents CLI uses Google Cloud APIs. When you deploy agents, you deploy resources in your own Google Cloud project and are responsible for those resources. Review the [Google Cloud Service Terms](https://cloud.google.com/terms/service-terms) for details.
+
+## Preview
+
+Alpha features are subject to the "Pre-GA Offerings Terms" in the General Service Terms section of the [Service Specific Terms](https://cloud.google.com/terms/service-terms#1). Pre-GA features are available "as is" and might have limited support. See the [launch stage descriptions](https://cloud.google.com/products?hl=en#product-launch-stages) for details.

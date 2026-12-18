@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 import click
 
+from google.agents.cli._click import directory_option, preserve_cwd
 from google.agents.cli._output import emit
 from google.agents.cli._project import chdir_project_root
 from google.agents.cli._tools import require_tool
@@ -52,6 +54,7 @@ def _flatten(
 
 
 @click.command("show")
+@directory_option()
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON.")
 @click.option(
     "--include-sensitive",
@@ -59,7 +62,9 @@ def _flatten(
     default=False,
     help="Include values Terraform marked sensitive, in cleartext.",
 )
-def cmd_infra_show(as_json: bool, include_sensitive: bool) -> None:
+def cmd_infra_show(
+    as_json: bool, include_sensitive: bool, *, directory: Path | None = None
+) -> None:
     """Show the outputs of the single-project Terraform root.
 
     \b
@@ -72,29 +77,30 @@ def cmd_infra_show(as_json: bool, include_sensitive: bool) -> None:
     Values Terraform marked sensitive are redacted; pass --include-sensitive to
     print them.
     """
-    chdir_project_root()
-    require_tool("terraform")
+    with preserve_cwd():
+        chdir_project_root(directory) if directory is not None else chdir_project_root()
+        require_tool("terraform")
 
-    tf_dir = require_single_project_tf_dir()
-    outputs = read_terraform_outputs(tf_dir)
-    values, redacted = _flatten(outputs, include_sensitive=include_sensitive)
+        tf_dir = require_single_project_tf_dir()
+        outputs = read_terraform_outputs(tf_dir)
+        values, redacted = _flatten(outputs, include_sensitive=include_sensitive)
 
-    if as_json:
-        emit({"tf_dir": str(tf_dir), "outputs": values})
-        return
+        if as_json:
+            emit({"tf_dir": str(tf_dir), "outputs": values})
+            return
 
-    if not values:
-        click.echo(f"No Terraform outputs in '{tf_dir}'.")
-        click.echo("  Provision it first:")
-        click.echo("    agents-cli infra single-project --apply")
-        return
+        if not values:
+            click.echo(f"No Terraform outputs in '{tf_dir}'.")
+            click.echo("  Provision it first:")
+            click.echo("    agents-cli infra single-project --apply")
+            return
 
-    width = max(len(name) for name in values)
-    for name, value in values.items():
-        click.echo(f"{name.ljust(width)}  {value}")
-    if redacted:
-        logging.warning(
-            "Redacted %d sensitive output(s): %s. Pass --include-sensitive to show them.",
-            len(redacted),
-            ", ".join(redacted),
-        )
+        width = max(len(name) for name in values)
+        for name, value in values.items():
+            click.echo(f"{name.ljust(width)}  {value}")
+        if redacted:
+            logging.warning(
+                "Redacted %d sensitive output(s): %s. Pass --include-sensitive to show them.",
+                len(redacted),
+                ", ".join(redacted),
+            )

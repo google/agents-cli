@@ -20,14 +20,23 @@ import time
 from pathlib import Path
 
 import click
+import yaml
 
+from google.agents.cli._click import directory_option, preserve_cwd
+from google.agents.cli._defaults import DEFAULT_REGION
+from google.agents.cli._local_repos import remember_home_projects
 from google.agents.cli._output import (
     INTERACTIVE_FIX,
     Console,
     configure_logging,
     programmatic_mode_error,
 )
-from google.agents.cli._project import chdir_project_root, read_project_config
+from google.agents.cli._project import (
+    chdir_project_root,
+    manifest_relpath_for_project,
+    read_project_config,
+    resolve_manifest_path,
+)
 from google.agents.cli._tools import (
     ToolNotFoundError,
     require_tool,
@@ -35,11 +44,13 @@ from google.agents.cli._tools import (
 from google.agents.cli.infra._cicd_utils import (
     ProjectConfig,
     create_github_connection,
+    describe_github_connection,
     ensure_bucket_exists,
     handle_github_authentication,
     is_github_authenticated,
     run_command,
     run_terraform,
+    validate_cloud_build_github_pat,
 )
 from google.agents.cli.scaffold.utils.logging import display_welcome_banner
 
@@ -183,22 +194,6 @@ def setup_git_repository(config: ProjectConfig) -> str:
     return config.repository_owner
 
 
-def prompt_for_git_provider() -> str:
-    """Interactively prompt user for git provider selection."""
-    providers = ["github"]  # Currently only GitHub is supported
-    console.print("\n🔄 Git Provider Selection", style="bold blue")
-    for i, provider in enumerate(providers, 1):
-        console.print(f"{i}. {provider}")
-
-    while True:
-        choice = click.prompt(
-            "\nSelect git provider",
-            type=click.Choice(["1"]),  # Only allow '1' since GitHub is the only option
-            default="1",
-        )
-        return providers[int(choice) - 1]
-
-
 def get_project_name_from_config() -> str | None:
     """Get project name from agents-cli-manifest.yaml.
 
@@ -233,38 +228,13 @@ def detect_region_from_terraform_vars() -> str | None:
         if region_match:
             detected_region = region_match.group(1)
             # Don't auto-detect if it's the default value
-            if detected_region != "us-east1":
+            if detected_region != DEFAULT_REGION:
                 return detected_region
 
         return None
     except Exception:
         # If any error occurs, return None to use default
         return None
-
-
-def update_build_triggers(tf_dir: Path) -> None:
-    """Update build triggers configuration."""
-    build_triggers_path = tf_dir / "build_triggers.tf"
-    if build_triggers_path.exists():
-        with open(build_triggers_path, encoding="utf-8") as f:
-            content = f.read()
-
-        # Add repository dependency to all trigger resources
-        modified_content = content.replace(
-            "depends_on = [resource.google_project_service.cicd_services, resource.google_project_service.deploy_project_services]",
-            "depends_on = [resource.google_project_service.cicd_services, resource.google_project_service.deploy_project_services, google_cloudbuildv2_repository.repo]",
-        )
-
-        # Update repository reference in all triggers
-        modified_content = modified_content.replace(
-            'repository = "projects/${var.cicd_runner_project_id}/locations/${var.region}/connections/${var.host_connection_name}/repositories/${var.repository_name}"',
-            "repository = google_cloudbuildv2_repository.repo.id",
-        )
-
-        with open(build_triggers_path, "w", encoding="utf-8") as f:
-            f.write(modified_content)
-
-        console.print("✅ Updated build triggers with repository dependency")
 
 
 def prompt_for_repository_details(
@@ -301,6 +271,61 @@ def prompt_for_repository_details(
     if repository_name is None or repository_owner is None:
         raise ValueError("Repository name and owner must be provided")
     return repository_name, repository_owner, create_repository
+
+
+def _record_manifest_environments(
+    *,
+    project_dir: Path,
+    staging_project: str,
+    prod_project: str,
+    region: str,
+    dev_project: str | None = None,
+) -> bool:
+    """Record staging/prod (and optional dev) environments in agents-cli-manifest.yaml.
+
+    Preserves any existing keys on each environment (such as ``tier``) and does
+    nothing if the manifest is absent. Returns whether the manifest was written.
+    """
+    manifest_path = resolve_manifest_path(project_dir)
+    if manifest_path is None:
+        return False
+    try:
+        raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+        data = raw if isinstance(raw, dict) else {}
+        create_params = data.get("create_params")
+        if not isinstance(create_params, dict):
+            create_params = {}
+            data["create_params"] = create_params
+        environments = create_params.get("environments")
+        if not isinstance(environments, dict):
+            environments = {}
+            create_params["environments"] = environments
+
+        targets: list[tuple[str, str]] = [
+            ("staging", staging_project),
+            ("prod", prod_project),
+        ]
+        if dev_project:
+            targets.insert(0, ("dev", dev_project))
+        for env_name, project_id in targets:
+            existing = environments.get(env_name)
+            entry = dict(existing) if isinstance(existing, dict) else {}
+            entry["project"] = project_id
+            entry["region"] = region
+            environments[env_name] = entry
+
+        manifest_path.write_text(
+            yaml.safe_dump(data, default_flow_style=False, sort_keys=False),
+            encoding="utf-8",
+        )
+        return True
+    except Exception as e:
+        logging.warning(
+            "Could not update environments in %s: %s",
+            manifest_path,
+            getattr(e, "message", None) or str(e),
+        )
+        return False
 
 
 def setup_terraform_backend(
@@ -419,6 +444,7 @@ def create_or_update_secret(secret_id: str, secret_value: str, project_id: str) 
 
 
 @click.command()
+@directory_option()
 @click.option("--dev-project", help="Development project ID")
 @click.option("--staging-project", help="Staging project ID")
 @click.option("--prod-project", help="Production project ID")
@@ -486,6 +512,7 @@ def create_or_update_secret(secret_id: str, secret_value: str, project_id: str) 
 )
 def setup_cicd(
     *,
+    directory: Path | None = None,
     dev_project: str | None,
     staging_project: str | None,
     prod_project: str | None,
@@ -511,14 +538,58 @@ def setup_cicd(
     Pass --interactive to be guided through missing values interactively.
 
     \b
-    By default, runs terraform plan to preview changes. Use --apply to apply.
-    Note: plan mode still writes local config files (env.tfvars, Terraform
-    templates) and verifies cloud prerequisites (GitHub auth, Cloud Build
-    connections) as these are required for an accurate plan.
+    By default, runs terraform plan to preview changes without creating or
+    modifying cloud resources or overwriting local env.tfvars.
+    Use --apply to write env.tfvars, create secrets, the GCS state bucket,
+    GitHub connections, and apply Terraform infrastructure.
     """
+    with preserve_cwd():
+        _run_setup_cicd(
+            directory=directory,
+            dev_project=dev_project,
+            staging_project=staging_project,
+            prod_project=prod_project,
+            cicd_project=cicd_project,
+            region=region,
+            repository_name=repository_name,
+            repository_owner=repository_owner,
+            host_connection_name=host_connection_name,
+            github_pat=github_pat,
+            github_app_installation_id=github_app_installation_id,
+            local_state=local_state,
+            debug=debug,
+            interactive=interactive,
+            create_repository=create_repository,
+            apply_changes=apply_changes,
+            force_bucket=force_bucket,
+            cicd_runner=cicd_runner,
+        )
+
+
+def _run_setup_cicd(
+    *,
+    directory: Path | None,
+    dev_project: str | None,
+    staging_project: str | None,
+    prod_project: str | None,
+    cicd_project: str | None,
+    region: str | None,
+    repository_name: str | None,
+    repository_owner: str | None,
+    host_connection_name: str | None,
+    github_pat: str | None,
+    github_app_installation_id: str | None,
+    local_state: bool,
+    debug: bool,
+    interactive: bool,
+    create_repository: bool,
+    apply_changes: bool,
+    force_bucket: bool = False,
+    cicd_runner: str | None = None,
+) -> None:
     display_welcome_banner(setup_cicd_mode=True, quiet=not interactive)
 
-    chdir_project_root()
+    chdir_project_root(directory) if directory is not None else chdir_project_root()
 
     # Prompt for staging and prod projects if not provided
     if staging_project is None:
@@ -555,7 +626,7 @@ def setup_cicd(
             region = detected_region
             console.print(f"Auto-detected region from Terraform vars: {region}")
         else:
-            region = "us-east1"
+            region = DEFAULT_REGION
             console.print(f"Using default region: {region}")
     else:
         console.print(f"Using provided region: {region}")
@@ -582,15 +653,13 @@ def setup_cicd(
 
     display_intro_message()
 
-    # Confirm even in preview mode — prerequisites (GitHub connection,
-    # secrets, GCS backend) are created before terraform plan runs.
     if interactive:
         if apply_changes:
             confirm_msg = "\nDo you want to continue with the setup?"
         else:
             confirm_msg = (
-                "\nThis will configure prerequisites (GitHub connection, "
-                "secrets, Terraform backend) before running terraform plan.\n"
+                "\nThis will run terraform plan "
+                "(no cloud resources or config files will be modified).\n"
                 "Do you want to continue with the preview?"
             )
         if not click.confirm(confirm_msg, default=True):
@@ -673,29 +742,52 @@ def setup_cicd(
 
     if cicd_runner == "google_cloud_build":
         if interactive:
-            console.print(
-                "\n🔗 Interactive mode: Creating GitHub connection using gcloud CLI..."
-            )
-
-            # Create connection using gcloud CLI (interactive approach)
-            try:
-                oauth_token_secret_id, github_app_installation_id = (
-                    create_github_connection(
-                        project_id=cicd_project,
-                        region=region,
-                        connection_name=host_connection_name,
+            if not apply_changes:
+                # Match interactive --apply, which creates the connection via
+                # gcloud rather than through Terraform's github_connection resource.
+                create_cb_connection = True
+                existing_conn = describe_github_connection(
+                    project_id=cicd_project,
+                    region=region,
+                    connection_name=host_connection_name,
+                )
+                if existing_conn is not None:
+                    oauth_token_secret_id, github_app_installation_id = existing_conn
+                    console.print(
+                        f"✅ Found existing Cloud Build GitHub connection "
+                        f"'{host_connection_name}' (secret: {oauth_token_secret_id})"
                     )
+                else:
+                    console.print(
+                        f"\n📝 [plan] Would create or verify Cloud Build GitHub connection "
+                        f"'{host_connection_name}' in project '{cicd_project}' "
+                        f"(region '{region}') (skipped in plan mode; will run with --apply)"
+                    )
+                    oauth_token_secret_id = "github-pat"
+            else:
+                console.print(
+                    "\n🔗 Interactive mode: Creating GitHub connection using gcloud CLI..."
                 )
-                create_cb_connection = (
-                    True  # Connection created by gcloud, Terraform will reference it
-                )
-                console.print("✅ GitHub connection created successfully")
-            except click.ClickException:
-                raise
-            except Exception as e:
-                raise click.ClickException(
-                    f"Failed to create GitHub connection: {e}"
-                ) from e
+
+                # Create connection using gcloud CLI (interactive approach)
+                try:
+                    oauth_token_secret_id, github_app_installation_id = (
+                        create_github_connection(
+                            project_id=cicd_project,
+                            region=region,
+                            connection_name=host_connection_name,
+                        )
+                    )
+                    create_cb_connection = (
+                        True  # Connection created by gcloud, Terraform will reference it
+                    )
+                    console.print("✅ GitHub connection created successfully")
+                except click.ClickException:
+                    raise
+                except Exception as e:
+                    raise click.ClickException(
+                        f"Failed to create GitHub connection: {e}"
+                    ) from e
 
         else:
             # Programmatic mode: require both --github-pat or $GH_TOKEN/$GITHUB_TOKEN and --github-app-installation-id
@@ -710,17 +802,26 @@ def setup_cicd(
                     ("-i, --interactive", "connect GitHub through the OAuth flow"),
                 )
 
-            console.print(
-                "\n🔐 Programmatic mode: Creating GitHub PAT secret using gcloud CLI..."
-            )
+            validate_cloud_build_github_pat(github_pat, github_app_installation_id)
 
             oauth_token_secret_id = "github-pat"
+            create_cb_connection = (
+                False  # Terraform creates connection, referencing secret
+            )
 
-            # Create GitHub PAT secret using gcloud CLI instead of Terraform
-            console.print("📝 Creating GitHub PAT secret using gcloud CLI...")
-            create_or_update_secret(oauth_token_secret_id, github_pat, cicd_project)
-            create_cb_connection = False  # Terraform will not create connection, will reference existing secret
-            console.print("✅ GitHub PAT secret created using gcloud CLI")
+            if apply_changes:
+                console.print(
+                    "\n🔐 Programmatic mode: Creating GitHub PAT secret using gcloud CLI..."
+                )
+                console.print("📝 Creating GitHub PAT secret using gcloud CLI...")
+                create_or_update_secret(oauth_token_secret_id, github_pat, cicd_project)
+                console.print("✅ GitHub PAT secret created using gcloud CLI")
+            else:
+                console.print(
+                    f"\n📝 [plan] Would create or update Secret Manager secret "
+                    f"'{oauth_token_secret_id}' in project '{cicd_project}' "
+                    "(skipped in plan mode; will run with --apply)"
+                )
 
     # For GitHub Actions, no connection management needed
     if cicd_runner == "github_actions":
@@ -729,17 +830,36 @@ def setup_cicd(
     console.print("\n📦 Starting CI/CD Infrastructure Setup", style="bold blue")
     console.print("=====================================")
 
-    # Setup Terraform backend if not using local state
+    # Setup Terraform backend if not using local state (writes only on --apply)
+    cicd_local_state = local_state
     if not local_state:
-        console.print("\n🔧 Setting up remote Terraform backend...")
-        setup_terraform_backend(
-            tf_dir=tf_dir,
-            project_id=cicd_project,
-            region=region,
-            repository_name=repository_name,
-            force_bucket=force_bucket,
-        )
-        console.print("✅ Remote Terraform backend configured")
+        if apply_changes:
+            console.print("\n🔧 Setting up remote Terraform backend...")
+            setup_terraform_backend(
+                tf_dir=tf_dir,
+                project_id=cicd_project,
+                region=region,
+                repository_name=repository_name,
+                force_bucket=force_bucket,
+            )
+            console.print("✅ Remote Terraform backend configured")
+        else:
+            bucket_name = f"{cicd_project}-terraform-state"
+            if (tf_dir / "backend.tf").exists():
+                console.print(
+                    f"\n📝 [plan] Using existing backend.tf (skipping bucket setup for "
+                    f"'gs://{bucket_name}' in plan mode)"
+                )
+            else:
+                # Plan without a remote backend when backend.tf does not exist yet
+                # so plan mode makes no cloud writes.
+                cicd_local_state = True
+                console.print(
+                    f"\n📝 [plan] Would ensure GCS state bucket 'gs://{bucket_name}' "
+                    f"in project '{cicd_project}' (region '{region}') and write "
+                    "backend.tf (skipped in plan mode; planning with local state "
+                    "until --apply)"
+                )
     else:
         console.print("\n📝 Using local Terraform state (remote backend disabled)")
 
@@ -775,23 +895,25 @@ def setup_cicd(
             terraform_create_repository
         ).lower()  # Use original state
 
-    # Write Terraform variables
-    with open(env_vars_path, "w", encoding="utf-8") as f:
-        for var_name, var_value in terraform_vars.items():
-            if var_value in ("true", "false"):  # Boolean values
-                f.write(f"{var_name} = {var_value}\n")
-            elif var_value is not None:  # String values
-                f.write(f'{var_name} = "{var_value}"\n')
+    # Write env.tfvars only on --apply; in plan mode pass values via -var flags
+    # so vars/env.tfvars is never overwritten with preview/placeholder values.
+    if apply_changes:
+        with open(env_vars_path, "w", encoding="utf-8") as f:
+            for var_name, var_value in terraform_vars.items():
+                if var_value in ("true", "false"):  # Boolean values
+                    f.write(f"{var_name} = {var_value}\n")
+                elif var_value is not None:  # String values
+                    f.write(f'{var_name} = "{var_value}"\n')
 
-    console.print("✅ Updated env.tfvars with variables")
+        console.print("✅ Updated env.tfvars with variables")
 
-    # Update single-project environment vars if dev project provided
-    if dev_project:
-        sp_tf_vars_path = tf_dir.parent / "single-project" / "vars" / "env.tfvars"
-        if sp_tf_vars_path.exists():
-            with open(sp_tf_vars_path, "w", encoding="utf-8") as f:
-                f.write(f'project_id = "{dev_project}"\n')
-            console.print("✅ Updated single-project env.tfvars")
+        # Update single-project environment vars if dev project provided
+        if dev_project:
+            sp_tf_vars_path = tf_dir.parent / "single-project" / "vars" / "env.tfvars"
+            if sp_tf_vars_path.exists():
+                with open(sp_tf_vars_path, "w", encoding="utf-8") as f:
+                    f.write(f'project_id = "{dev_project}"\n')
+                console.print("✅ Updated single-project env.tfvars")
 
     action_label = "Applying" if apply_changes else "Planning"
 
@@ -800,11 +922,20 @@ def setup_cicd(
         sp_tf_dir = tf_dir.parent / "single-project"
         if sp_tf_dir.exists():
             console.print(f"\n🏗️ {action_label} single-project Terraform configuration...")
+            sp_has_backend = (sp_tf_dir / "backend.tf").exists()
+            sp_local_state = local_state or (not apply_changes and not sp_has_backend)
+            sp_var_file = (
+                "vars/env.tfvars"
+                if apply_changes or (sp_tf_dir / "vars" / "env.tfvars").exists()
+                else None
+            )
             run_terraform(
                 tf_dir=sp_tf_dir,
                 apply=apply_changes,
-                local_state=local_state,
-                var_file="vars/env.tfvars",
+                local_state=sp_local_state,
+                lock=apply_changes or sp_local_state,
+                var_file=sp_var_file,
+                extra_vars=None if apply_changes else {"project_id": dev_project},
             )
 
             if apply_changes:
@@ -822,11 +953,20 @@ def setup_cicd(
             github_pat  # For GitHub provider authentication
         )
 
+    cicd_var_file = "vars/env.tfvars" if apply_changes or env_vars_path.exists() else None
+    cicd_extra_vars = (
+        None
+        if apply_changes
+        else {k: v for k, v in terraform_vars.items() if v is not None}
+    )
+
     run_terraform(
         tf_dir=tf_dir,
         apply=apply_changes,
-        local_state=local_state,
-        var_file="vars/env.tfvars",
+        local_state=cicd_local_state,
+        lock=apply_changes or cicd_local_state,
+        var_file=cicd_var_file,
+        extra_vars=cicd_extra_vars,
         env_vars=terraform_env_vars or None,
     )
 
@@ -837,6 +977,23 @@ def setup_cicd(
         return
 
     console.print("✅ Prod/Staging infrastructure deployed")
+
+    if _record_manifest_environments(
+        project_dir=Path.cwd(),
+        staging_project=staging_project,
+        prod_project=prod_project,
+        region=region,
+        dev_project=dev_project,
+    ):
+        console.print(
+            f"✅ Recorded environments in {manifest_relpath_for_project(Path.cwd())}"
+        )
+
+    added_home = remember_home_projects(
+        [p for p in (prod_project, staging_project, dev_project) if p]
+    )
+    if added_home:
+        console.print(f"✅ Connected {', '.join(added_home)} in local hub.yaml for ACC")
 
     config = ProjectConfig(
         staging_project_id=staging_project,

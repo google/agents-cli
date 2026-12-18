@@ -20,6 +20,7 @@ these overrides; the template config is read by the CLI and never copied.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -66,32 +67,14 @@ class TestExtensionSpec:
         # scaffold.* belongs to the CLI now: the template is the scaffold.
         assert not {n for n in overrides if n.startswith("scaffold.")}
 
-    def test_refuses_the_adk_only_commands(self):
-        """Unoverridden, these die on a missing `google.adk` import or `adk` binary."""
+    def test_does_not_override_dataset_group_or_use_unsupported_shim(self):
+        """`eval dataset list/show` must remain intact; core guards handle ADK-only cmds."""
         spec = _spec()
-        refused = {
-            c.name: c.run
-            for c in spec.commands
-            if c.kind == "override" and "scripts/unsupported.py" in c.run
-        }
+        overrides = {c.name for c in spec.commands if c.kind == "override"}
 
-        assert set(refused) == {"eval.dataset", "eval.optimize"}
-        assert refused["eval.dataset"][-1] == "eval dataset"
-        assert (_TEMPLATE_DIR / "scripts" / "unsupported.py").is_file()
-
-    def test_every_refusal_explains_itself(self):
-        """The message is the only guidance the user gets, so it must be specific."""
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location(
-            "lc_unsupported", _TEMPLATE_DIR / "scripts" / "unsupported.py"
-        )
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
-        named = {c.run[-1] for c in _spec().commands if "scripts/unsupported.py" in c.run}
-        assert named == set(mod._REASONS), "a refusal has no reason written for it"
+        assert "eval.dataset" not in overrides
+        assert "eval.optimize" not in overrides
+        assert not (_TEMPLATE_DIR / "scripts" / "unsupported.py").exists()
 
     def test_every_script_it_points_at_ships_with_the_template(self):
         for command in _spec().commands:
@@ -125,7 +108,7 @@ def project(tmp_path_factory):
         create,
         [
             "langchain-probe",
-            "--agent",
+            "--template",
             f"local@{_TEMPLATE_DIR}",
             "--skip-checks",
             "--skip-deps",
@@ -171,6 +154,49 @@ class TestScaffoldedProject:
         # cicd_runner keeps tests/load_test, so the template's copy must win.
         assert (project / "tests" / "load_test" / "load_test.py").is_file()
 
+    def test_eval_dataset_list_and_show_work_while_adk_only_cmds_refuse(
+        self, project, tmp_path, monkeypatch
+    ):
+        from click.testing import CliRunner
+
+        from google.agents.cli.eval.cmd_dataset import dataset_group
+        from google.agents.cli.eval.cmd_eval_group import eval_group
+        from google.agents.cli.main import main
+
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.chdir(project)
+        monkeypatch.delenv("AGENTS_CLI_DISABLE_OVERRIDES", raising=False)
+        monkeypatch.setattr(main, "_extensions_applied", False)
+        monkeypatch.setattr(main, "_overrides", {})
+        monkeypatch.setattr(eval_group, "_overrides", {})
+        monkeypatch.setattr(dataset_group, "_overrides", {})
+
+        try:
+            list_res = CliRunner().invoke(main, ["eval", "dataset", "list", "--json"])
+            assert list_res.exit_code == 0, list_res.output
+            payload = json.loads(list_res.output[list_res.output.find("{") :])
+            assert payload["schema"] == "eval-dataset-list/v1"
+            assert {d["id"] for d in payload["datasets"]} >= {"basic-dataset"}
+
+            show_res = CliRunner().invoke(
+                main, ["eval", "dataset", "show", "basic-dataset", "--json"]
+            )
+            assert show_res.exit_code == 0, show_res.output
+
+            for argv in (
+                ["eval", "dataset", "synthesize"],
+                ["eval", "dataset", "generate-cases", "basic-dataset"],
+                ["eval", "optimize"],
+            ):
+                res = CliRunner().invoke(main, argv)
+                assert res.exit_code != 0
+                assert "Google ADK project" in res.output
+                assert "Traceback" not in res.output
+        finally:
+            main._reset_extensions()
+
 
 def test_cloud_sql_session_type_renders_database_infra(tmp_path):
     """`--session-type cloud_sql` wires Cloud SQL into the generated Terraform."""
@@ -182,7 +208,7 @@ def test_cloud_sql_session_type_renders_database_infra(tmp_path):
         create,
         [
             "langchain-sql",
-            "--agent",
+            "--template",
             f"local@{_TEMPLATE_DIR}",
             "--skip-checks",
             "--skip-deps",
@@ -197,7 +223,7 @@ def test_cloud_sql_session_type_renders_database_infra(tmp_path):
     )
     assert result.exit_code == 0, result.output
     project = tmp_path / "langchain-sql"
-    manifest = yaml.safe_load((project / "agents-cli-manifest.yaml").read_text())
+    manifest = yaml.safe_load((project / ".agents-cli" / "manifest.yaml").read_text())
     assert manifest["create_params"]["session_type"] == "cloud_sql"
     service_tf = (project / "deployment/terraform/single-project/service.tf").read_text()
     assert 'resource "google_sql_database_instance" "session_db"' in service_tf

@@ -7,8 +7,8 @@ authors = [
 ]
 {# google-cloud-aiplatform and google-cloud-agentplatform both install the
     top-level `agentplatform` package, so keep them on the same range. #}
-{% set aiplatform_floor = "2.2.0" %}
-{% set aiplatform_upper = "3.0.0" %}
+{% set aiplatform_floor = cookiecutter.settings.get('aiplatform_floor', '2.2.0') if cookiecutter.settings is defined else '2.2.0' %}
+{% set aiplatform_upper = cookiecutter.settings.get('aiplatform_upper', '3.0.0') if cookiecutter.settings is defined else '3.0.0' %}
 dependencies = [
 {%- for dep in cookiecutter.extra_dependencies %}
     "{{ dep }}",

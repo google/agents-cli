@@ -148,6 +148,22 @@ resource "github_actions_variable" "logs_bucket_name_prod" {
   value         = google_storage_bucket.logs_data_bucket[var.prod_project_id].name
   depends_on    = [github_repository.repo, data.github_repository.existing_repo]
 }
+{%- if cookiecutter.deployment_target in ['cloud_run', 'agent_runtime'] %}
+
+resource "github_actions_variable" "service_name_staging" {
+  repository    = var.repository_name
+  variable_name = "SERVICE_NAME_STAGING"
+  value         = local.env_service_names["staging"]
+  depends_on    = [github_repository.repo, data.github_repository.existing_repo]
+}
+
+resource "github_actions_variable" "service_name_prod" {
+  repository    = var.repository_name
+  variable_name = "SERVICE_NAME_PROD"
+  value         = local.env_service_names["prod"]
+  depends_on    = [github_repository.repo, data.github_repository.existing_repo]
+}
+{%- endif %}
 
 {% if cookiecutter.deployment_target == 'cloud_run' %}
 resource "github_actions_variable" "container_name" {
@@ -205,12 +221,6 @@ resource "github_repository_environment" "production_environment" {
 }
 {% else %}
 
-# Reference existing GitHub PAT secret created by gcloud CLI
-data "google_secret_manager_secret" "github_pat" {
-  project   = var.cicd_runner_project_id
-  secret_id = var.github_pat_secret_id
-}
-
 # Get CICD project data for Cloud Build service account.
 # depends_on defers the read to apply time, after bootstrap has enabled Cloud
 # Resource Manager.
@@ -220,12 +230,17 @@ data "google_project" "cicd_project" {
   depends_on = [google_project_service.bootstrap]
 }
 
-# Grant Cloud Build service account access to GitHub PAT secret
+# Grant Cloud Build service account access to GitHub PAT secret.
+# Uses var.github_pat_secret_id directly instead of a data source so terraform
+# plan succeeds before `infra cicd --apply` creates the secret.
+# Skipped when Cloud Build created the connection (create_cb_connection = true):
+# Cloud Build owns its OAuth secret (now regional) and already has access.
 resource "google_secret_manager_secret_iam_member" "cloudbuild_secret_accessor" {
-  project   = var.cicd_runner_project_id
-  secret_id = data.google_secret_manager_secret.github_pat.secret_id
-  role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:service-${data.google_project.cicd_project.number}@gcp-sa-cloudbuild.iam.gserviceaccount.com"
+  count      = var.create_cb_connection ? 0 : 1
+  project    = var.cicd_runner_project_id
+  secret_id  = var.github_pat_secret_id
+  role       = "roles/secretmanager.secretAccessor"
+  member     = "serviceAccount:service-${data.google_project.cicd_project.number}@gcp-sa-cloudbuild.iam.gserviceaccount.com"
   depends_on = [resource.google_project_service.cicd_services]
 }
 
@@ -239,7 +254,7 @@ resource "google_cloudbuildv2_connection" "github_connection" {
   github_config {
     app_installation_id = var.github_app_installation_id
     authorizer_credential {
-      oauth_token_secret_version = "${data.google_secret_manager_secret.github_pat.id}/versions/latest"
+      oauth_token_secret_version = "projects/${var.cicd_runner_project_id}/secrets/${var.github_pat_secret_id}/versions/latest"
     }
   }
   depends_on = [

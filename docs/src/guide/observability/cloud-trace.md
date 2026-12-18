@@ -61,7 +61,7 @@ If data isn't appearing:
 <a id="enable-prompt-response-logging-locally"></a>
 ## How do I enable prompt-response logging locally?
 
-By default, `agents-cli playground` runs without prompt-response logging. Telemetry is
+By default, `agents-cli ui` runs without prompt-response logging. Telemetry is
 declarative (there's no runtime `setup_telemetry()`). To turn on completions logging locally, set
 the same vars Terraform sets for deployed agents. The completion upload works for ADK Python and Claude Agent SDK agents:
 
@@ -72,7 +72,7 @@ export OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK="upload"
 export OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH="gs://your-dev-project-id-your-project-name-logs/completions"
 export OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT="jsonl"
 export OTEL_SEMCONV_STABILITY_OPT_IN="gen_ai_latest_experimental"
-agents-cli playground
+agents-cli ui
 ```
 
 ---

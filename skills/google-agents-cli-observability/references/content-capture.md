@@ -17,7 +17,7 @@ Record the answers under `## Observability` in `.agents-cli-spec.md`. When the a
 
 Each template has its own Terraform default and its own places for text; the framework's skill lists them. On the full-content tier (the ADK Python default: upload on, capture variable `NO_CONTENT`), text goes to JSONL files under `gs://<logs bucket>/completions/`, read by BigQuery through the external table `completions` and joined in `completions_view`. The log entry holds pointers, token counts and the conversation ID, not text. Spans hold no text.
 
-`agents-cli deploy` without Terraform stores no text, except on GKE, where text lands in GCS with no BigQuery dataset, sink or view (`setup.md`, *Deployed*). It also sets `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false` on every target; keep it.
+`agents-cli deploy` without Terraform stores no text (`setup.md`, *Deployed*). It also sets `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false` on every target; keep it.
 
 Online monitors read text from inference events, which these defaults keep empty, and only some templates can feed them (`quality-loop.md`).
 
@@ -28,7 +28,7 @@ Online monitors read text from inference events, which these defaults keep empty
 ## Change the tier
 
 Edit the variables in `deployment/terraform/single-project/service.tf` (and `cicd/service.tf`) so new environments match, then apply them to the running service:
-- Cloud Run and GKE: re-apply Terraform (it ignores only the image), after the user approves the plan.
+- Cloud Run: re-apply Terraform (it ignores only the image), after the user approves the plan.
 - Agent Runtime: Terraform ignores `deployment_spec` after creation, so also run `agents-cli deploy --update-env-vars "KEY=VALUE,..."`.
 
 | To | Set |
@@ -72,7 +72,7 @@ BigQuery log rows, in `telemetry.tf`: add `expiration_ms` to each sink table's e
   }
 ```
 
-Tables Terraform doesn't own, such as `agent_events`, take `bq update --time_partitioning_expiration 2592000 PROJECT_ID:DATASET.agent_events`; lowering an expiry deletes older partitions, so ask the user first.
+Tables Terraform doesn't own, such as `agent_events`, take `bq update --time_partitioning_expiration 2592000 PROJECT_ID:DATASET.agent_events`; lowering an expiry deletes older partitions, so ask the user first. The Terraform variable `telemetry_partition_expiration_days` applies only to a dataset Terraform creates; on one that `deploy` made first it changes nothing.
 
 Templates that put text in log events keep it in Cloud Logging too, in the `_Default` bucket, which holds every service's logs. Don't lower `_Default` retention to cap the agent's text: it deletes older logs project-wide. Route the agent's text log events to a dedicated bucket with its own retention, and exclude them from `_Default`. The framework's skill names the log IDs; ADK Go's are shown:
 

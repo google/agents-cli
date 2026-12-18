@@ -26,13 +26,18 @@ import json
 import logging
 import os
 import sys
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 # `app` may not be installed as a package, so import it from the project root.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+_TELEMETRY_ENV = "AGENTS_CLI_EVAL_TELEMETRY_PATH"
+_TIMEOUT_ENV = "AGENTS_CLI_EVAL_TIMEOUT"
+_RETRIES_ENV = "AGENTS_CLI_EVAL_RETRIES"
 
 
 def _resolve_output_path(output: str) -> Path:
@@ -67,16 +72,27 @@ def _prompt_text(prompt: object) -> str | None:
 
 
 def _agent_events(
-    agent_name: str, reply: str, tool_calls: list[dict[str, Any]]
+    agent_name: str,
+    reply: str,
+    tool_calls: list[dict[str, Any]],
+    *,
+    usage_metadata: dict[str, int] | None = None,
+    model_version: str | None = None,
 ) -> list[dict]:
     """The agent's side of a turn: each tool call and result, then the reply.
 
     A subagent's calls follow the call that delegated to them.
     """
     events = _call_events(agent_name, None, tool_calls)
-    events.append(
-        {"author": agent_name, "content": {"role": "model", "parts": [{"text": reply}]}}
-    )
+    final_event: dict[str, Any] = {
+        "author": agent_name,
+        "content": {"role": "model", "parts": [{"text": reply}]},
+    }
+    if usage_metadata is not None:
+        final_event["usageMetadata"] = usage_metadata
+    if model_version is not None:
+        final_event["modelVersion"] = model_version
+    events.append(final_event)
     return events
 
 
@@ -208,25 +224,121 @@ def agents_metadata(options: Any, agent_name: str) -> dict:
     return agents
 
 
+def _usage_metadata_from_result(result: Any) -> dict[str, int] | None:
+    if result is None:
+        return None
+    usage = getattr(result, "usage", None)
+    if isinstance(usage, Mapping) and usage:
+        out: dict[str, int] = {}
+        input_keys = (
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        )
+        if any(usage.get(k) is not None for k in input_keys):
+            out["promptTokenCount"] = sum(int(usage.get(k) or 0) for k in input_keys)
+        if usage.get("output_tokens") is not None:
+            out["candidatesTokenCount"] = int(usage["output_tokens"])
+        if usage.get("cache_read_input_tokens") is not None:
+            out["cachedContentTokenCount"] = int(usage["cache_read_input_tokens"])
+        if out:
+            return out
+    model_usage = getattr(result, "model_usage", None)
+    if isinstance(model_usage, Mapping) and model_usage:
+        prompt = 0
+        candidates = 0
+        cached = 0
+        has_prompt = False
+        has_candidates = False
+        has_cached = False
+        input_keys_camel = (
+            "inputTokens",
+            "cacheReadInputTokens",
+            "cacheCreationInputTokens",
+        )
+        for entry in model_usage.values():
+            if not isinstance(entry, Mapping):
+                continue
+            if any(entry.get(k) is not None for k in input_keys_camel):
+                has_prompt = True
+                prompt += sum(int(entry.get(k) or 0) for k in input_keys_camel)
+            if entry.get("outputTokens") is not None:
+                has_candidates = True
+                candidates += int(entry["outputTokens"])
+            if entry.get("cacheReadInputTokens") is not None:
+                has_cached = True
+                cached += int(entry["cacheReadInputTokens"])
+        out = {}
+        if has_prompt:
+            out["promptTokenCount"] = prompt
+        if has_candidates:
+            out["candidatesTokenCount"] = candidates
+        if has_cached:
+            out["cachedContentTokenCount"] = cached
+        return out or None
+    return None
+
+
+def _model_version_from_result(result: Any, root_agent: Any) -> str | None:
+    model_usage = getattr(result, "model_usage", None) if result is not None else None
+    if isinstance(model_usage, Mapping):
+        for key, entry in model_usage.items():
+            if isinstance(entry, Mapping):
+                canonical = entry.get("canonicalModel")
+                if isinstance(canonical, str) and canonical:
+                    return canonical
+            if isinstance(key, str) and key:
+                return key
+    model = getattr(root_agent, "model", None)
+    return model if isinstance(model, str) and model else None
+
+
 def _fill_case(
     case: dict,
     agent_name: str,
     infer: Callable[[str, str], tuple[str, list[dict[str, Any]]]],
     agents: dict | None,
-) -> None:
+    *,
+    infer_with_events: Callable[
+        [str, str], tuple[str, list[dict[str, Any]], list[dict[str, Any]], float]
+    ]
+    | None = None,
+) -> list[dict[str, Any]]:
     """Run one case through the agent and write its replies into it."""
+
+    def _run_turn(
+        prompt: str, conv_id: str
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], float]:
+        if infer_with_events is not None:
+            return infer_with_events(prompt, conv_id)
+        started = time.perf_counter()
+        text, calls = infer(prompt, conv_id)
+        dur = round(time.perf_counter() - started, 6)
+        tel_events = [
+            {
+                "author": "user",
+                "content": {"role": "user", "parts": [{"text": prompt}]},
+            },
+            *_agent_events(agent_name, text, calls),
+        ]
+        return text, calls, tel_events, dur
+
     agent_data = case.setdefault("agent_data", {})
     if agents:
         agent_data.setdefault("agents", agents)
     turns = agent_data.setdefault("turns", [])
     reply: str | None = None
     conversation_id = uuid.uuid4().hex
+    case_telemetry_turns: list[dict[str, Any]] = []
 
-    for turn in turns:
+    for t_idx, turn in enumerate(turns):
         prompt = _user_prompt(turn)
         if prompt is None:
             continue
-        reply, tool_calls = infer(prompt, conversation_id)
+        reply, tool_calls, tel_events, dur = _run_turn(prompt, conversation_id)
+        case_telemetry_turns.append(
+            {"turn_index": t_idx, "duration_seconds": dur, "events": tel_events}
+        )
         turn.setdefault("events", []).extend(
             _agent_events(agent_name, reply, tool_calls)
         )
@@ -235,7 +347,10 @@ def _fill_case(
     if not turns:
         prompt = _prompt_text(case.get("prompt"))
         if prompt is not None:
-            reply, tool_calls = infer(prompt, conversation_id)
+            reply, tool_calls, tel_events, dur = _run_turn(prompt, conversation_id)
+            case_telemetry_turns.append(
+                {"turn_index": 0, "duration_seconds": dur, "events": tel_events}
+            )
             turns.append({"events": _agent_events(agent_name, reply, tool_calls)})
 
     for index, turn in enumerate(turns):
@@ -246,6 +361,7 @@ def _fill_case(
         case.setdefault("responses", []).append(
             {"response": {"role": "model", "parts": [{"text": reply}]}}
         )
+    return case_telemetry_turns
 
 
 def generate_traces(
@@ -253,6 +369,12 @@ def generate_traces(
     agent_name: str,
     infer: Callable[[str, str], tuple[str, list[dict[str, Any]]]],
     agents: dict | None = None,
+    *,
+    infer_with_events: Callable[
+        [str, str], tuple[str, list[dict[str, Any]], list[dict[str, Any]], float]
+    ]
+    | None = None,
+    telemetry_out: list[dict[str, Any]] | None = None,
 ) -> tuple[dict, list[tuple[int, str]]]:
     """Fill each eval case with the agent's replies.
 
@@ -264,13 +386,44 @@ def generate_traces(
     failures: list[tuple[int, str]] = []
     for index, case in enumerate(dataset.get("eval_cases") or []):
         try:
-            _fill_case(case, agent_name, infer, agents)
+            case_telemetry = _fill_case(
+                case,
+                agent_name,
+                infer,
+                agents,
+                infer_with_events=infer_with_events,
+            )
         except Exception as e:
             logging.warning("Eval case %d failed: %s", index, e)
             failures.append((index, f"{type(e).__name__}: {e}"))
             continue
         succeeded.append(case)
+        if telemetry_out is not None:
+            telemetry_out.append(
+                {
+                    "eval_case_id": (
+                        case.get("eval_case_id")
+                        or case.get("eval_id")
+                        or case.get("id")
+                        or f"case_{index}"
+                    ),
+                    "turns": case_telemetry,
+                }
+            )
     return {**dataset, "eval_cases": succeeded}, failures
+
+
+def _parse_timeout(raw: str | None) -> float | None:
+    if raw is None or not str(raw).strip():
+        return None
+    val = float(raw)
+    return val if val > 0 else None
+
+
+def _parse_retries(raw: str | None) -> int:
+    if raw is None or not str(raw).strip():
+        return 0
+    return max(0, int(raw))
 
 
 def main() -> int:
@@ -282,6 +435,19 @@ def main() -> int:
     parser.add_argument("--app-name", default=None, help="Ignored; no server here.")
     parser.add_argument(
         "--concurrency", default=None, help="Ignored; cases run in order."
+    )
+    parser.add_argument(
+        "--timeout",
+        default=os.environ.get(_TIMEOUT_ENV),
+        help="Per-turn timeout in seconds (also read from AGENTS_CLI_EVAL_TIMEOUT).",
+    )
+    parser.add_argument(
+        "--retries",
+        default=os.environ.get(_RETRIES_ENV),
+        help="Retries per failed turn (also read from AGENTS_CLI_EVAL_RETRIES).",
+    )
+    parser.add_argument(
+        "--format", default=None, help="Ignored; outputs EvaluationDataset JSON."
     )
     parser.add_argument(
         "--header", action="append", default=[], help="Ignored; no server."
@@ -306,13 +472,71 @@ def main() -> int:
     from app.app_utils.claude import run_turn
     from app.app_utils.settings import AGENT_NAME
 
+    timeout = _parse_timeout(args.timeout)
+    retries = _parse_retries(args.retries)
+
+    async def _timed_turn(prompt: str, conversation_id: str) -> Any:
+        if timeout is not None:
+            with anyio.fail_after(timeout):
+                return await run_turn(prompt, root_agent, conversation_id)
+        return await run_turn(prompt, root_agent, conversation_id)
+
+    def _run_turn_with_policy(prompt: str, conversation_id: str) -> Any:
+        last_exc: Exception | None = None
+        for attempt in range(retries + 1):
+            try:
+                return anyio.run(_timed_turn, prompt, conversation_id)
+            except Exception as exc:
+                last_exc = exc
+                if attempt < retries:
+                    logging.warning(
+                        "Turn failed (attempt %d/%d): %s; retrying.",
+                        attempt + 1,
+                        retries + 1,
+                        exc,
+                    )
+        assert last_exc is not None
+        raise last_exc
+
     def infer(prompt: str, conversation_id: str) -> tuple[str, list[dict[str, Any]]]:
-        reply = anyio.run(run_turn, prompt, root_agent, conversation_id)
+        reply = _run_turn_with_policy(prompt, conversation_id)
         return reply.text, reply.tool_calls + reply.subagent_calls
 
+    def infer_with_events(
+        prompt: str, conversation_id: str
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], float]:
+        started = time.perf_counter()
+        reply = _run_turn_with_policy(prompt, conversation_id)
+        elapsed = round(time.perf_counter() - started, 6)
+        tool_calls = reply.tool_calls + reply.subagent_calls
+        result_msg = getattr(reply, "result", None)
+        usage = _usage_metadata_from_result(result_msg)
+        model_version = _model_version_from_result(result_msg, root_agent)
+        tel_events = [
+            {
+                "author": "user",
+                "content": {"role": "user", "parts": [{"text": prompt}]},
+            },
+            *_agent_events(
+                AGENT_NAME,
+                reply.text,
+                tool_calls,
+                usage_metadata=usage,
+                model_version=model_version,
+            ),
+        ]
+        return reply.text, tool_calls, tel_events, elapsed
+
     raw = json.loads(Path(args.dataset).read_text(encoding="utf-8"))
+    telemetry_path = os.environ.get(_TELEMETRY_ENV)
+    telemetry_cases: list[dict[str, Any]] | None = [] if telemetry_path else None
     out, failures = generate_traces(
-        raw, AGENT_NAME, infer, agents_metadata(root_agent, AGENT_NAME)
+        raw,
+        AGENT_NAME,
+        infer,
+        agents_metadata(root_agent, AGENT_NAME),
+        infer_with_events=infer_with_events if telemetry_path else None,
+        telemetry_out=telemetry_cases,
     )
     n_cases = len(raw.get("eval_cases") or [])
     n_succeeded = n_cases - len(failures)
@@ -332,6 +556,12 @@ def main() -> int:
         return 1
     out_path = _resolve_output_path(args.output)
     out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    if telemetry_path and telemetry_cases is not None:
+        tel_dest = Path(telemetry_path)
+        tel_dest.parent.mkdir(parents=True, exist_ok=True)
+        tel_dest.write_text(
+            json.dumps({"cases": telemetry_cases}, indent=2), encoding="utf-8"
+        )
     print(f"[claude-generate] wrote {out_path}")
     return 0
 

@@ -17,7 +17,7 @@ For ADK Python and Claude Agent SDK agents, **prompt-response logging** captures
 
 | Environment | Cloud Trace spans | Prompt-response logging (GCS/BigQuery) |
 |---|---|---|
-| **Local** (`agents-cli playground`) | Enabled, no content | Off (no `LOGS_BUCKET_NAME`) |
+| **Local** (`agents-cli ui`) | Enabled, no content | Off (no `LOGS_BUCKET_NAME`) |
 | **Deployed** (Terraform-provisioned) | Enabled, no content | **On, full prompts/responses** (ADK Python, Claude) |
 | **Deployed** (bare `agents-cli deploy`, no bucket) | Enabled, no content | Off (no `LOGS_BUCKET_NAME`) |
 
@@ -31,6 +31,12 @@ Cloud Trace is the default observability method. See [Cloud Trace](cloud-trace.m
 
 ## BigQuery Agent Analytics
 
-Use BigQuery Agent Analytics to query patterns across conversations, build token usage dashboards, and run LLM-as-judge scoring on production traffic. The plugin is available for ADK Python agents and the Claude Agent SDK template. Turn it on with the `--bq-analytics` flag when you create the project.
+Use BigQuery Agent Analytics to query patterns across conversations, build token usage dashboards, and run LLM-as-judge scoring on production traffic. It is opt-in per environment with `agents-cli observability enable --environment <env>` for ADK Python scaffolds.
 
 See [BigQuery Agent Analytics](bq-agent-analytics.md) for details.
+
+---
+
+## Other trajectory sources
+
+ACC also reads ATIF 2.0 from a GCS bucket or an extension hook, for agents of any framework. See [Where ACC reads trajectories from](atif-sources.md).

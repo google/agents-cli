@@ -35,8 +35,8 @@ from google.agents.cli._symlinks import (
     vet_symlinks,
 )
 from google.agents.cli.extension._manifest import (
-    EXTENSIONS_FILE,
     ExtensionList,
+    extensions_file_path,
     read_extension_list,
 )
 from google.agents.cli.extension._paths import user_config_root
@@ -94,7 +94,7 @@ class SkillUndoError(SkillError):
     def __init__(self, cause: str, not_restored: list[str]):
         self.cause = cause
         self.not_restored = not_restored
-        super().__init__(self.with_fix("`agents-cli install`"))
+        super().__init__(self.with_fix("`agents-cli extension sync`"))
 
     def with_fix(self, command: str) -> str:
         return (
@@ -171,9 +171,9 @@ def other_scope_manifest(scope: str, scope_root: Path) -> Path | None:
         home_project = find_project_root(home)
         if home_project is None or home_project.resolve() != home.resolve():
             return None
-        return home / EXTENSIONS_FILE
+        return extensions_file_path(home, "project")
     if scope_root.resolve() == home.resolve():
-        return user_config_root() / EXTENSIONS_FILE
+        return extensions_file_path(user_config_root(), "user")
     return None
 
 
@@ -323,25 +323,6 @@ def remove_skills_or_warn(skills_dir: Path, names: Iterable[str]) -> tuple[str, 
     return tuple(removed)
 
 
-def link_skills_for_antigravity_if_global(skills_dir: Path) -> None:
-    """Link user-scope skills into the folders Antigravity reads global skills from.
-
-    Antigravity reads project skills from `.agents/skills`, but global skills
-    from `~/.gemini/...`, not `~/.agents/skills`. `agents-cli setup` does the same.
-    Decided by the folder, not the scope: a home-folder project uses it too.
-    """
-    if skills_dir != skills_dir_for_scope("user", Path.home()):
-        return
-    from google.agents.cli.setup._antigravity import link_skills_for_antigravity
-
-    try:
-        # After the last skill is removed the folder is empty on purpose; the
-        # call still prunes the links.
-        link_skills_for_antigravity(warn_if_empty=False)
-    except OSError as e:
-        logging.warning("Could not link skills for Antigravity: %s", e)
-
-
 def _check_skill(extension_root: Path, declared: ExtensionSkill) -> ValidatedSkill:
     source_dir = extension_root / declared.path
     skill_file = source_dir / SKILL_FILE
@@ -410,7 +391,7 @@ def _owner(skill_dir: Path) -> str | None:
 
     The marker holds `<extension_name>\n<skill_name>`. The extension name tells
     which extension may replace or delete the folder, finds its folders on
-    `update`, `remove` and `install` even without its vendored copy, and names the
+    `update`, `remove` and `sync` even without its vendored copy, and names the
     owner in conflict errors. The skill name must match the folder name, so a
     folder the user copied under another name, marker included, stays the user's.
     """

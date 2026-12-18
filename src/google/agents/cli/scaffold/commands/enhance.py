@@ -28,15 +28,21 @@ import yaml
 from click.core import ParameterSource
 from rich.prompt import IntPrompt, Prompt
 
+from google.agents.cli._click import RemovedOption, directory_option, preserve_cwd
 from google.agents.cli._output import Console, configure_logging
 from google.agents.cli._project import (
     DEFAULT_BASE_TEMPLATE,
     DEFAULT_FRAMEWORK,
     ProjectConfig,
     find_project_config,
+    has_manifest,
+    manifest_relpath_for_project,
+    manifest_write_path,
+    resolve_manifest_path,
 )
 from google.agents.cli._runner import run_resolved
 from google.agents.cli._tools import ToolNotFoundError, require_tool
+from google.agents.cli.deploy._bq_telemetry import uses_legacy_bq_analytics
 from google.agents.cli.extension._deprecation import (
     move_template_if_deprecated,
     moved_template_spec,
@@ -47,7 +53,7 @@ from ..utils import _remote_git, adk_shortcut, remote_template
 from ..utils._remote_git import supports_sha_pin
 from ..utils.backup import make_backup_pre_apply_hook
 from ..utils.cli_options import InteractionMode, shared_template_options
-from ..utils.generation_metadata import metadata_to_cli_args
+from ..utils.generation_metadata import metadata_to_cli_args, with_bq_writer
 from ..utils.language import (
     LANGUAGE_CONFIGS,
     NON_AGENT_DIRS,
@@ -69,12 +75,13 @@ from ..utils.template import (
     prompt_deployment_target,
     prompt_session_type_selection,
     resolve_agent_alias,
+    resolve_agent_dir,
     validate_agent_directory_name,
     validate_base_template,
 )
 from ..utils.upgrade import update_acli_metadata
 from ..utils.version import get_current_version
-from .create import create
+from .create import create, fallback_project_name
 
 console = Console()
 
@@ -380,12 +387,7 @@ def _prompt_customize_overrides(project_config: ProjectConfig) -> dict[str, Any]
     available_targets = get_deployment_targets(effective_agent)
     requires_session = False
     try:
-        template_path = (
-            pathlib.Path(__file__).parent.parent
-            / "agents"
-            / effective_agent
-            / ".template"
-        )
+        template_path = resolve_agent_dir(effective_agent) / ".template"
         template_config = load_template_config(template_path)
         requires_session = template_config.get("settings", {}).get(
             "requires_session", False
@@ -677,9 +679,9 @@ def _build_enhance_create_args(
         ):
             continue
 
-        # base_template maps to --agent in the create command
+        # base_template maps to --template in the create command
         if key == "base_template":
-            arg_name = "--agent"
+            arg_name = "--template"
         else:
             arg_name = f"--{key.replace('_', '-')}"
 
@@ -791,7 +793,7 @@ def _run_smart_merge(
     Returns:
         True if smart-merge completed successfully, False otherwise
     """
-    project_name = project_config.project_name or project_dir.name
+    project_name = project_config.project_name or fallback_project_name(project_dir)
     agent_directory_override = (
         cli_overrides.get("agent_directory") if cli_overrides else None
     )
@@ -799,10 +801,16 @@ def _run_smart_merge(
     language = project_config.language
 
     # Build args for the "old" template (original generation params)
-    old_args = metadata_to_cli_args(project_config)
+    old_args = with_bq_writer(
+        metadata_to_cli_args(project_config), project_dir, agent_directory
+    )
 
     # Build args for the "new" template (with enhance overrides merged)
-    new_args = _build_enhance_create_args(project_config, cli_overrides)
+    new_args = with_bq_writer(
+        _build_enhance_create_args(project_config, cli_overrides),
+        project_dir,
+        agent_directory,
+    )
 
     has_remote_template = bool(
         project_config.base_template
@@ -831,7 +839,7 @@ def _run_smart_merge(
 
     def _capture_rendered_manifest(new_template_dir: pathlib.Path) -> None:
         nonlocal rendered_session_type, rendered_base_template_sha
-        if not (new_template_dir / "agents-cli-manifest.yaml").is_file():
+        if not has_manifest(new_template_dir):
             return
         rendered = find_project_config(new_template_dir)
         if rendered is not None:
@@ -905,7 +913,9 @@ def _run_smart_merge(
             base_template_sha=sha_update,
             region=region,
         ):
-            console.print("Recorded changes to agents-cli-manifest.yaml.")
+            console.print(
+                f"Recorded changes to {manifest_relpath_for_project(proj_dir)}."
+            )
 
     def _update_metadata_only(proj_dir: pathlib.Path, lang: str) -> None:
         _update_metadata(proj_dir, lang, stamp_version=False)
@@ -931,6 +941,17 @@ def _run_smart_merge(
     return result is MergeResult.DONE
 
 
+def _reject_legacy_name_short_flag(
+    ctx: click.Context, _param: click.Parameter, value: str | None
+) -> None:
+    if value is not None:
+        raise click.UsageError(
+            "`-n` was removed from `scaffold enhance --name` "
+            "(`-n` is reserved for counts). Use `--name` instead.",
+            ctx=ctx,
+        )
+
+
 @click.command()
 @click.pass_context
 @click.argument(
@@ -939,10 +960,22 @@ def _run_smart_merge(
     default=".",
     required=False,
 )
+@directory_option(
+    help="Target project directory to enhance (defaults to current directory)."
+)
 @click.option(
     "--name",
-    "-n",
     help="Project name for templating (defaults to current directory name)",
+)
+@click.option(
+    "-n",
+    "legacy_name_short",
+    cls=RemovedOption,
+    default=None,
+    hidden=True,
+    expose_value=False,
+    callback=_reject_legacy_name_short_flag,
+    help="Removed: use --name instead.",
 )
 @shared_template_options
 @click.option(
@@ -990,6 +1023,7 @@ def enhance(
     ctx: click.Context,
     template_path: pathlib.Path,
     *,
+    directory: pathlib.Path | None = None,
     name: str | None,
     deployment_target: str | None,
     cicd_runner: str | None,
@@ -1010,7 +1044,7 @@ def enhance(
     from_adk_project: bool,
     agent_directory: str | None,
     skip_welcome: bool = False,
-    bq_analytics: bool = False,
+    bq_analytics: bool | None = None,
     memory_bank: bool = False,
     agent_gateway: bool | None = None,
     agent_runtime_identity_default: str | None = None,
@@ -1020,7 +1054,8 @@ def enhance(
     """Enhance your existing project with deployment, CI/CD, or RAG scaffolding.
 
     Applies a template in-place, adding infrastructure files without touching
-    your agent logic. It always enhances the current directory.
+    your agent logic. Enhances the current directory unless -C/--directory is
+    passed.
 
     TEMPLATE_PATH says which template to apply, not which project to enhance.
     It defaults to the current directory, which re-renders the scaffolding from
@@ -1042,7 +1077,78 @@ def enhance(
 
     Use --dry-run to preview changes before applying them.
     """
+    with preserve_cwd() as caller_cwd:
+        if directory is not None:
+            # Resolve a local positional TEMPLATE_PATH relative to the caller's cwd
+            # before changing into the target project directory.
+            if template_path != pathlib.Path(".") and not template_path.is_absolute():
+                caller_template = caller_cwd / template_path
+                if caller_template.is_dir():
+                    template_path = caller_template.resolve()
+            os.chdir(directory.resolve())
+        _run_enhance(
+            ctx,
+            template_path,
+            name=name,
+            deployment_target=deployment_target,
+            cicd_runner=cicd_runner,
+            prototype=prototype,
+            session_type=session_type,
+            debug=debug,
+            auto_approve=auto_approve,
+            interactive=interactive,
+            region=region,
+            skip_checks=skip_checks,
+            skip_deps=skip_deps,
+            agent_garden=agent_garden,
+            base_template=base_template,
+            adk=adk,
+            force=force,
+            dry_run=dry_run,
+            prefer_new=prefer_new,
+            from_adk_project=from_adk_project,
+            agent_directory=agent_directory,
+            skip_welcome=skip_welcome,
+            bq_analytics=bq_analytics,
+            memory_bank=memory_bank,
+            agent_gateway=agent_gateway,
+            agent_runtime_identity_default=agent_runtime_identity_default,
+            cloud_run_identity_default=cloud_run_identity_default,
+            agent_guidance_filename=agent_guidance_filename,
+        )
 
+
+def _run_enhance(
+    ctx: click.Context,
+    template_path: pathlib.Path,
+    *,
+    name: str | None,
+    deployment_target: str | None,
+    cicd_runner: str | None,
+    prototype: bool,
+    session_type: str | None,
+    debug: bool,
+    auto_approve: bool,
+    interactive: bool,
+    region: str,
+    skip_checks: bool,
+    skip_deps: bool,
+    agent_garden: bool,
+    base_template: str | None,
+    adk: bool,
+    force: bool,
+    dry_run: bool,
+    prefer_new: bool,
+    from_adk_project: bool,
+    agent_directory: str | None,
+    skip_welcome: bool = False,
+    bq_analytics: bool | None = None,
+    memory_bank: bool = False,
+    agent_gateway: bool | None = None,
+    agent_runtime_identity_default: str | None = None,
+    cloud_run_identity_default: str | None = None,
+    agent_guidance_filename: str = "GEMINI.md",
+) -> None:
     # Setup debug logging if enabled
     if debug:
         configure_logging(logging.DEBUG)
@@ -1293,7 +1399,7 @@ def enhance(
     else:
         # Use current directory name as default
         current_dir = pathlib.Path.cwd()
-        project_name = current_dir.name
+        project_name = fallback_project_name(current_dir)
         console.print(
             f"Using current directory name as project name: {project_name}", style="dim"
         )
@@ -1642,6 +1748,10 @@ def enhance(
         else None
     )
 
+    create_agent_directory = (
+        final_agent_directory if agent_spec == "local@." else agent_directory
+    )
+
     # Call the create command with in-folder mode enabled
     ctx.invoke(
         create,
@@ -1659,14 +1769,18 @@ def enhance(
         skip_checks=skip_checks,
         skip_deps=skip_deps,
         in_folder=True,  # Always use in-folder mode for enhance
-        agent_directory=final_agent_directory
-        if agent_spec == "local@."
-        else agent_directory,
+        agent_directory=create_agent_directory,
         agent_garden=agent_garden,
         base_template=base_template,
         skip_welcome=True,  # Skip welcome message since enhance shows its own
         cli_overrides=final_cli_overrides if final_cli_overrides else None,
-        bq_analytics=bq_analytics,
+        bq_analytics=(
+            bq_analytics
+            if bq_analytics is not None
+            else uses_legacy_bq_analytics(
+                pathlib.Path.cwd() / (create_agent_directory or "app")
+            )
+        ),
         memory_bank=memory_bank,
         agent_gateway=effective_create_params["agent_gateway"],
         agent_runtime_identity_default=effective_create_params[
@@ -1714,7 +1828,6 @@ _TEMPLATE_ONLY_OPTIONS = {
     "agent_runtime_identity_default": "--agent-runtime-identity-default",
     "cloud_run_identity_default": "--cloud-run-identity-default",
     "prototype": "--prototype",
-    "bq_analytics": "--bq-analytics",
     "prefer_new": "--prefer-new",
     "agent_guidance_filename": "--agent-guidance-filename",
     "skip_checks": "--skip-checks",
@@ -1752,13 +1865,16 @@ def _enhance_from_adk_project(
         )
 
     project_dir = pathlib.Path.cwd()
-    manifest_path = project_dir / "agents-cli-manifest.yaml"
-    if manifest_path.exists() and not force and not dry_run:
+    existing_manifest = resolve_manifest_path(project_dir)
+    if existing_manifest is not None and not force and not dry_run:
+        existing_label = existing_manifest.relative_to(project_dir).as_posix()
         raise click.ClickException(
-            f"{manifest_path.name} already exists in '{project_dir}'.\n"
+            f"{existing_label} already exists in '{project_dir}'.\n"
             "  Pass --force to replace it, or run `agents-cli scaffold enhance` "
             "without --from-adk-project to re-apply the recorded template."
         )
+    manifest_path = manifest_write_path(project_dir)
+    manifest_label = manifest_path.relative_to(project_dir).as_posix()
 
     detected = detect_project(
         project_dir,
@@ -1799,7 +1915,7 @@ def _enhance_from_adk_project(
     )
 
     console.print()
-    console.print(f"[bold]{manifest_path.name}[/bold]")
+    console.print(f"[bold]{manifest_label}[/bold]")
     # Not console.print: Rich wraps long lines, which would break copied YAML.
     click.echo(manifest, nl=False)
     console.print()
@@ -1808,8 +1924,9 @@ def _enhance_from_adk_project(
         logging.info("Dry run: nothing written.")
         return
 
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(manifest, encoding="utf-8")
-    logging.info("Wrote %s", manifest_path.name)
+    logging.info("Wrote %s", manifest_label)
     console.print()
     console.print("Next steps:")
     console.print("  • agents-cli info")

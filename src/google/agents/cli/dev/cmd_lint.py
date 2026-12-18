@@ -20,6 +20,7 @@ from pathlib import Path
 import click
 
 from google.agents.cli import _tools
+from google.agents.cli._click import directory_option, preserve_cwd
 from google.agents.cli._local_build import gradle_executable
 from google.agents.cli._project import chdir_project_root, read_project_config
 from google.agents.cli._runner import run
@@ -31,6 +32,7 @@ _GOLANGCI_LINT_INSTALL_URL = "https://golangci-lint.run/docs/welcome/install/loc
 
 
 @click.command("lint")
+@directory_option()
 @click.option("--fix", is_flag=True, default=False, help="Auto-fix linting issues.")
 @click.option(
     "--mypy",
@@ -50,11 +52,14 @@ _GOLANGCI_LINT_INSTALL_URL = "https://golangci-lint.run/docs/welcome/install/loc
     default=False,
     help="Skip ty type checking. (Python only)",
 )
-def cmd_lint(fix, mypy, skip_codespell, skip_ty):
+def cmd_lint(fix, mypy, skip_codespell, skip_ty, *, directory: Path | None = None):
     """Run code quality checks."""
-    chdir_project_root()
-    handler = dispatch_language("lint", LANGUAGE_HANDLERS, read_project_config().language)
-    handler(fix=fix, mypy=mypy, skip_codespell=skip_codespell, skip_ty=skip_ty)
+    with preserve_cwd():
+        chdir_project_root(directory) if directory is not None else chdir_project_root()
+        handler = dispatch_language(
+            "lint", LANGUAGE_HANDLERS, read_project_config().language
+        )
+        handler(fix=fix, mypy=mypy, skip_codespell=skip_codespell, skip_ty=skip_ty)
 
 
 def _lint_python(*, fix: bool, mypy: bool, skip_codespell: bool, skip_ty: bool) -> None:

@@ -17,15 +17,23 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import click
 
+from google.agents.cli._credentials import HOME_PROJECTS_ENV, ID_TOKEN_ENV
 from google.agents.cli._output import print_error
 from google.agents.cli._project import find_project_root
 from google.agents.cli._releases import LATEST
-from google.agents.cli._runner import DISABLE_OVERRIDES_ENV, run_extension_command
+from google.agents.cli._runner import (
+    CALLER_CWD_ENV,
+    DISABLE_OVERRIDES_ENV,
+    UserExtensionIsolationError,
+    run_extension_command,
+    user_uv_config_env,
+)
 from google.agents.cli.extension._deprecation import (
     warn_if_installed_from_agents_cli_repo,
 )
@@ -38,7 +46,9 @@ if TYPE_CHECKING:
 _TO_COMPATIBLE_REF = f"--to <tag, version or range> (or {LATEST} for the newest release)"
 
 
-def installed_override(dotted: str) -> ResolvedCommand | None:
+def installed_override(
+    dotted: str, *, project_root: Path | None = None
+) -> ResolvedCommand | None:
     """The extension override installed for `dotted` (e.g. `eval.generate`), if any.
 
     Click dispatch is where overrides normally take effect, so a built-in that
@@ -48,9 +58,15 @@ def installed_override(dotted: str) -> ResolvedCommand | None:
     """
     if os.environ.get(DISABLE_OVERRIDES_ENV) == "1":
         return None
-    from google.agents.cli.extension._loader import current_extension_set
+    if project_root is not None:
+        from google.agents.cli.extension._loader import load_extension_set
+        from google.agents.cli.extension._paths import user_config_root
 
-    extension_set = current_extension_set()
+        extension_set = load_extension_set(project_root, user_config_root())
+    else:
+        from google.agents.cli.extension._loader import current_extension_set
+
+        extension_set = current_extension_set()
     resolved = extension_set.commands.get(dotted)
     if resolved is None or resolved.contribution.kind != "override":
         return None
@@ -65,8 +81,84 @@ def installed_override(dotted: str) -> ResolvedCommand | None:
     return resolved
 
 
+def _is_own_hub_hook(contribution: ExtensionCommand, extension_name: str) -> bool:
+    own_hub = f"hub.{extension_name}"
+    name = contribution.name
+    return contribution.kind == "add" and (
+        name == own_hub or name.startswith(f"{own_hub}.")
+    )
+
+
+def _run_contribution(
+    contribution: ExtensionCommand,
+    *,
+    extension_name: str,
+    scope: str,
+    extension_root: Path,
+    argv: list[str],
+    display_path: str,
+    cwd: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
+) -> int:
+    """Run an extension contribution, isolating user-scope launches from repo uv config."""
+    caller_cwd = cwd if cwd is not None else (find_project_root() or Path.cwd())
+    drop_env = withheld_env(contribution, extension_name)
+    try:
+        if scope == "user":
+            if _is_own_hub_hook(contribution, extension_name):
+                effective_cwd = extension_root
+                merged_extra: Mapping[str, str] | None = {
+                    **(extra_env or {}),
+                    CALLER_CWD_ENV: str(caller_cwd),
+                    **user_uv_config_env(os.environ),
+                }
+            else:
+                effective_cwd = caller_cwd
+                merged_extra = extra_env
+            return run_extension_command(
+                contribution.run,
+                argv,
+                cwd=effective_cwd,
+                extension_root=extension_root,
+                drop_env=drop_env,
+                extra_env=merged_extra,
+                isolate_uv=True,
+            )
+        if extra_env is not None:
+            return run_extension_command(
+                contribution.run,
+                argv,
+                cwd=caller_cwd,
+                extension_root=extension_root,
+                drop_env=drop_env,
+                extra_env=extra_env,
+            )
+        return run_extension_command(
+            contribution.run,
+            argv,
+            cwd=caller_cwd,
+            extension_root=extension_root,
+            drop_env=drop_env,
+        )
+    except UserExtensionIsolationError as e:
+        raise click.ClickException(
+            f"Extension '{extension_name}' command {display_path!r} could not run safely: {e}"
+        ) from e
+    except FileNotFoundError as e:
+        raise click.ClickException(
+            f"Extension '{extension_name}' command {display_path!r} could not run: "
+            f"executable {contribution.run[0]!r} not found. "
+            "Check the extension's `run:` entry."
+        ) from e
+
+
 def run_override(
-    resolved: ResolvedCommand, argv: list[str], *, display_path: str
+    resolved: ResolvedCommand,
+    argv: list[str],
+    *,
+    display_path: str,
+    cwd: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> None:
     """Run a resolved override's vector, exiting with its code on failure."""
     warn_if_installed_from_agents_cli_repo(resolved.extension_name, resolved.source)
@@ -75,20 +167,16 @@ def run_override(
             f"running {display_path!r} via extension {resolved.extension_name!r} ({resolved.scope} scope)",
             err=True,
         )
-    cwd = find_project_root() or Path.cwd()
-    try:
-        code = run_extension_command(
-            resolved.contribution.run,
-            argv,
-            cwd=cwd,
-            extension_root=resolved.extension_root,
-        )
-    except FileNotFoundError as e:
-        raise click.ClickException(
-            f"Extension '{resolved.extension_name}' command {display_path!r} could not "
-            f"run: executable {resolved.contribution.run[0]!r} not found. "
-            "Check the extension's `run:` entry."
-        ) from e
+    code = _run_contribution(
+        resolved.contribution,
+        extension_name=resolved.extension_name,
+        scope=resolved.scope,
+        extension_root=resolved.extension_root,
+        argv=argv,
+        display_path=display_path,
+        cwd=cwd,
+        extra_env=extra_env,
+    )
     if code != 0:
         # Exit with the child's code, matching what a direct `agents-cli <cmd>`
         # would return; a ClickException would flatten every failure to 1.
@@ -97,6 +185,19 @@ def run_override(
             f"exit code {code}."
         )
         raise click.exceptions.Exit(code)
+
+
+def withheld_env(contribution: ExtensionCommand, extension_name: str) -> tuple[str, ...]:
+    """The variables an extension command must not get from its parent.
+
+    The person's ID token, with the projects it may go to, is only for the
+    extension's own `hub.<name>` hooks, which the hub hands it to when the admin
+    opted that extension in (`hub.runner.hook_env`); no override or other command
+    gets it.
+    """
+    if _is_own_hub_hook(contribution, extension_name):
+        return ()
+    return (ID_TOKEN_ENV, HOME_PROJECTS_ENV)
 
 
 def bypass_hint(display_path: str) -> str:
@@ -154,6 +255,7 @@ def make_blocked_command(
             f"  Or bypass it:   {bypass_hint(display_path)}"
         )
 
+    setattr(_blocked, "extension_name", extension_name)  # noqa: B010 (ty rejects the attribute form)
     return _blocked
 
 
@@ -165,7 +267,7 @@ def make_override_command(
     leaf_name: str,
     display_path: str,
     extension_root: Path,
-    source: str | None,
+    source: str | None = None,
 ) -> click.Command:
     """Build a Click command that runs an extension contribution.
 
@@ -198,20 +300,15 @@ def make_override_command(
                 f"running {display_path!r} via extension {extension_name!r} ({scope} scope)",
                 err=True,
             )
-        cwd = find_project_root() or Path.cwd()
-        try:
-            code = run_extension_command(
-                contribution.run,
-                list(extra_args),
-                cwd=cwd,
-                extension_root=extension_root,
-            )
-        except FileNotFoundError as e:
-            raise click.ClickException(
-                f"Extension '{extension_name}' command {display_path!r} could not run: "
-                f"executable {contribution.run[0]!r} not found. "
-                "Check the extension's `run:` entry."
-            ) from e
+        code = _run_contribution(
+            contribution,
+            extension_name=extension_name,
+            scope=scope,
+            extension_root=extension_root,
+            argv=list(extra_args),
+            display_path=display_path,
+        )
         raise click.exceptions.Exit(code)
 
+    setattr(_cmd, "extension_name", extension_name)  # noqa: B010
     return _cmd

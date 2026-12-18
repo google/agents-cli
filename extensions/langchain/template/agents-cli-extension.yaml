@@ -39,13 +39,3 @@ commands:
     eval.generate:
       run: ["uv", "run", "python", "scripts/eval_generate.py"]
       description: Generate eval traces from the agent (EvaluationDataset shape).
-
-    # Both introspect an ADK agent object to build their dataset, so there is
-    # nothing to point them at here.
-    eval.dataset:
-      run: ["uv", "run", "python", "scripts/unsupported.py", "eval dataset"]
-      description: Unsupported for LangChain agents (needs an ADK agent to introspect).
-
-    eval.optimize:
-      run: ["uv", "run", "python", "scripts/unsupported.py", "eval optimize"]
-      description: Unsupported for LangChain agents (needs an ADK agent to introspect).

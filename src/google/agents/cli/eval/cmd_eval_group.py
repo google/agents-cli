@@ -25,19 +25,21 @@ def eval_group():
 
     \b
     Core:
-      run       Chain generate + grade in one command
-      generate  Run agent inference over eval cases
-      grade     Grade generated traces
-      compare   Compare two eval result JSON files
-      metric    Discover and manage evaluation metrics
+      run         Chain generate + grade in one command
+      generate    Run agent inference over eval cases
+      grade       Grade generated traces or Run Bundles
+      compare     Compare two eval result JSON files or Run Bundles
+      runs        Inspect evaluation run bundles
+      experiment  Manage saved evaluation experiments
+      dataset     List and inspect evaluation datasets
+      metric      Discover and manage evaluation metrics
+      annotate    Append human trajectory labels outside immutable Run Bundles
+      labels      Inspect human and external trajectory labels
 
     \b
     Advanced (experimental):
-      dataset   Synthesize multi-turn eval traces (user simulation)
-      analyze   Analyze failure clusters from results
-      optimize  Optimize agent prompts using the GEPA framework
-      submit    Submit an E2E cloud-side evaluation run on the Eval Service in Gemini platform
-      results   Fetch results from a completed cloud evaluation run
+      analyze     Analyze failure clusters from results
+      export      Publish pending local Run Bundles to the catalog bucket
     """
 
 
@@ -59,7 +61,7 @@ eval_group.add_lazy_command(
 eval_group.add_lazy_command(
     "dataset",
     "google.agents.cli.eval.cmd_dataset:dataset_group",
-    "[Experimental] Manage evaluation traces.",
+    "List, inspect, create, and update evaluation datasets.",
 )
 eval_group.add_lazy_command(
     "metric",
@@ -69,7 +71,7 @@ eval_group.add_lazy_command(
 eval_group.add_lazy_command(
     "compare",
     "google.agents.cli.eval.cmd_compare:cmd_compare",
-    "Compare two eval result JSON files.",
+    "Compare two eval result JSON files or Run Bundles.",
 )
 eval_group.add_lazy_command(
     "analyze",
@@ -79,15 +81,40 @@ eval_group.add_lazy_command(
 eval_group.add_lazy_command(
     "optimize",
     "google.agents.cli.eval.cmd_optimize:cmd_optimize",
-    "[Experimental] Optimize agent prompts using the GEPA framework.",
+    "(Deprecated) Optimize agent prompts using the GEPA framework (use `adk optimize` in adk-python).",
 )
 eval_group.add_lazy_command(
     "submit",
     "google.agents.cli.eval.cmd_submit:cmd_submit",
-    "[Experimental] Submit an E2E cloud-side evaluation run on the Eval Service in Gemini platform.",
+    "(Deprecated) Submit an E2E cloud-side evaluation run on the Eval Service in Gemini platform.",
 )
 eval_group.add_lazy_command(
     "results",
     "google.agents.cli.eval.cmd_submit:cmd_results",
-    "[Experimental] Fetch results from a completed cloud evaluation run.",
+    "(Deprecated) Fetch results from a completed cloud evaluation run (use `eval runs show` for local/GCS Run Bundles).",
+)
+eval_group.add_lazy_command(
+    "runs",
+    "google.agents.cli.eval.cmd_runs:runs_group",
+    "Inspect evaluation run bundles.",
+)
+eval_group.add_lazy_command(
+    "experiment",
+    "google.agents.cli.eval.cmd_experiment:experiment_group",
+    "Manage saved evaluation experiments.",
+)
+eval_group.add_lazy_command(
+    "export",
+    "google.agents.cli.eval.cmd_export:cmd_export",
+    "Publish pending local Run Bundles to the home catalog bucket.",
+)
+eval_group.add_lazy_command(
+    "annotate",
+    "google.agents.cli.eval.cmd_annotate:cmd_annotate",
+    "Append human trajectory labels outside immutable Run Bundles.",
+)
+eval_group.add_lazy_command(
+    "labels",
+    "google.agents.cli.eval.cmd_labels:labels_group",
+    "Inspect human and external trajectory labels.",
 )

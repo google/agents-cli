@@ -21,11 +21,13 @@ from pathlib import Path
 import click
 
 from google.agents.cli._agent_platform import AgentPlatformClient
+from google.agents.cli._click import directory_option, preserve_cwd
 from google.agents.cli._gcp_project import get_gcp_project_number, resolve_gcp_project
 from google.agents.cli._project import (
     ProjectConfig,
     chdir_project_root,
     read_project_config,
+    resolve_deployment_metadata_path,
 )
 from google.agents.cli._runner import run_resolved
 from google.agents.cli._tools import (
@@ -34,7 +36,7 @@ from google.agents.cli._tools import (
     require_tool,
 )
 from google.agents.cli.deploy._operation import (
-    METADATA_FILE,
+    metadata_relpath,
     read_remote_agent_runtime_id,
 )
 from google.agents.cli.deploy._utils import resolve_service_name
@@ -47,6 +49,7 @@ _TF_DEFAULT_REGION = "us-east1"
 
 
 @click.command("single-project")
+@directory_option()
 @click.option("--project", default=None, help="GCP project ID.")
 @click.option(
     "--apply",
@@ -55,7 +58,7 @@ _TF_DEFAULT_REGION = "us-east1"
     default=False,
     help="Apply changes. Without this flag, only a plan is shown.",
 )
-def cmd_infra_single_project(project, apply_changes):
+def cmd_infra_single_project(project, apply_changes, *, directory: Path | None = None):
     """Provision single-project infrastructure (optional).
 
     Not required for basic deployments — `agents-cli deploy` works out of the
@@ -68,35 +71,36 @@ def cmd_infra_single_project(project, apply_changes):
     By default, runs terraform init + terraform plan to preview changes.
     Use --apply to apply the changes.
     """
-    chdir_project_root()
+    with preserve_cwd():
+        chdir_project_root(directory) if directory is not None else chdir_project_root()
 
-    require_tool("terraform")
+        require_tool("terraform")
 
-    from google.agents.cli.infra._cicd_utils import run_terraform
+        from google.agents.cli.infra._cicd_utils import run_terraform
 
-    tf_dir = require_single_project_tf_dir()
-    cfg = read_project_config()
+        tf_dir = require_single_project_tf_dir()
+        cfg = read_project_config()
 
-    extra_vars = {"project_id": project} if project else None
-    # The import guard reads Terraform state, which needs an initialised
-    # backend, so it runs after `terraform init` and before plan/apply.
-    run_terraform(
-        tf_dir=tf_dir,
-        apply=apply_changes,
-        extra_vars=extra_vars,
-        after_init=lambda: _check_unimported_agent_runtime(
-            tf_dir=tf_dir, cfg=cfg, project=project
-        ),
-    )
+        extra_vars = {"project_id": project} if project else None
+        # The import guard reads Terraform state, which needs an initialised
+        # backend, so it runs after `terraform init` and before plan/apply.
+        run_terraform(
+            tf_dir=tf_dir,
+            apply=apply_changes,
+            extra_vars=extra_vars,
+            after_init=lambda: _check_unimported_agent_runtime(
+                tf_dir=tf_dir, cfg=cfg, project=project
+            ),
+        )
 
-    if not apply_changes:
-        followup = "agents-cli infra single-project --apply"
-        if project:
-            followup += f" --project {project}"
-        click.echo(f"\nTo apply these changes, run:\n  {followup}")
-        return
+        if not apply_changes:
+            followup = "agents-cli infra single-project --apply"
+            if project:
+                followup += f" --project {project}"
+            click.echo(f"\nTo apply these changes, run:\n  {followup}")
+            return
 
-    click.echo("\nTo see what was provisioned, run:\n  agents-cli infra show")
+        click.echo("\nTo see what was provisioned, run:\n  agents-cli infra show")
 
 
 def _check_unimported_agent_runtime(
@@ -204,7 +208,7 @@ def _find_existing_engine(
     and falls back to ``runtimes.list()`` by display name in the manifest's
     region only when the metadata file is missing.
     """
-    if Path(METADATA_FILE).exists():
+    if resolve_deployment_metadata_path() is not None:
         remote_id = read_remote_agent_runtime_id() or ""
         parsed = _parse_reasoning_engine_name(remote_id)
         if not parsed:
@@ -261,7 +265,7 @@ def _find_existing_engine(
             f"'{service_name}' in {target_project}:\n{listed}\n"
             "  Can't tell which one Terraform should manage. Delete the duplicates, "
             "or run\n  `agents-cli deploy` against the one to keep so its ID is "
-            f"recorded in {METADATA_FILE},\n  then re-run this command."
+            f"recorded in {metadata_relpath()},\n  then re-run this command."
         )
     _name, parsed = matches[0]
     _project, region, engine_id = parsed
@@ -345,12 +349,13 @@ def _engine_exists(resource_name: str, project: str, region: str) -> bool | None
         )
     except Exception as exc:
         if isinstance(exc, APIError) and exc.code == 404:
+            meta_label = metadata_relpath()
             logging.warning(
                 "Agent Runtime '%s' recorded in %s no longer exists; proceeding with "
                 "Terraform. Delete %s so `agents-cli deploy` creates a new engine.",
                 resource_name,
-                METADATA_FILE,
-                METADATA_FILE,
+                meta_label,
+                meta_label,
             )
             return False
         # Best-effort check, like the list path in _find_existing_engine. Not

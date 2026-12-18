@@ -14,35 +14,71 @@
 
 """Shared utility functions for agents-cli eval commands."""
 
+from __future__ import annotations
+
 import datetime
 import enum
 import functools
 import importlib.util
+import itertools
 import json
 import logging
 import math
 import os
 import re
+import statistics
 import sys
-from collections.abc import Callable, Mapping
+import types
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, assert_never
+from typing import Any, Literal, assert_never
 
 import backoff
 import click
-import yaml
 
 from google.agents.cli import _sdk_compat
 from google.agents.cli._agent_platform_types import types as vertex_types
 from google.agents.cli._output import Console
-from google.agents.cli._project import find_nearest_dotenv
+from google.agents.cli._project import (
+    DEFAULT_FRAMEWORK,
+    ProjectConfig,
+    find_nearest_dotenv,
+    read_project_config,
+)
+from google.agents.cli.eval import _config
+from google.agents.cli.eval._run_model import is_no_applicable_rubric_message
+
+
+def require_adk_project(
+    command: str,
+    *,
+    cfg: ProjectConfig | None = None,
+    python_only: bool = False,
+) -> None:
+    """Reject ADK-only eval commands when the resolved project uses another framework."""
+    resolved = cfg if cfg is not None else read_project_config()
+    if resolved.framework != DEFAULT_FRAMEWORK:
+        raise click.ClickException(
+            f"`agents-cli {command}` requires a Google ADK project "
+            f"(found framework {resolved.framework!r}). Edit datasets under "
+            "tests/eval/datasets/ and run `agents-cli eval dataset list|show` or "
+            "`agents-cli eval run` instead."
+        )
+    if python_only and (resolved.language or "").strip().lower() != "python":
+        raise click.ClickException(
+            f"`agents-cli {command}` requires a Python Google ADK project "
+            f"(found language {resolved.language!r})."
+        )
 
 
 class Execution(enum.StrEnum):
     LOCAL = "local"
     REMOTE = "remote"
 
+
+MetricDirection = Literal["higher", "lower"]
+VALID_METRIC_DIRECTIONS: tuple[MetricDirection, ...] = ("higher", "lower")
 
 # The Eval Service in Gemini platform supports only a subset of GCP regions. Default to
 # `global` rather than the project deploy region (which may be unsupported);
@@ -90,6 +126,57 @@ _METRIC_MAX_ELAPSED_SECONDS = 120.0
 _RETRY_MAX_WAIT_SECONDS = 8.0
 
 
+# Explanation stored on a legacy EvalCaseMetricResult when Vertex reports
+# that no rubrics applied to the evaluated instance (not an eval error).
+NOT_APPLICABLE_EXPLANATION = "Not applicable: no applicable rubrics for this instance."
+
+_NO_RUBRICS_FOUND_TEXT = "no rubrics found for evaluation"
+_NO_RUBRIC_APPLIED_TEXT = "no rubric applied to this instance"
+
+
+def _collect_error_strings(value: Any, out: list[str]) -> None:
+    """Recursively collect text fields from an APIError details payload."""
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            _collect_error_strings(v, out)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_error_strings(item, out)
+
+
+def is_no_applicable_rubric_error(exc: BaseException) -> bool:
+    """True when an exception is one of Vertex's 'no applicable rubric' responses."""
+    code = _status_of(exc)
+    if code not in (400, 500):
+        return False
+
+    status = getattr(exc, "status", None)
+    details = getattr(exc, "details", None)
+    if status is None and isinstance(details, Mapping):
+        err_obj = details.get("error")
+        status = details.get("status") or (
+            err_obj.get("status") if isinstance(err_obj, Mapping) else None
+        )
+    status_upper = status.upper() if isinstance(status, str) else None
+
+    parts: list[str] = []
+    msg = getattr(exc, "message", None)
+    if isinstance(msg, str):
+        parts.append(msg)
+    if details is not None:
+        _collect_error_strings(details, parts)
+    parts.append(str(exc))
+    lowered = "\n".join(parts).lower()
+
+    if code == 500 and (status_upper is None or status_upper == "INTERNAL"):
+        return _NO_RUBRICS_FOUND_TEXT in lowered
+    if code == 400 and (status_upper is None or status_upper == "FAILED_PRECONDITION"):
+        return _NO_RUBRIC_APPLIED_TEXT in lowered
+    return False
+
+
 def _is_transient(exc: BaseException | None) -> bool:
     """True for failures worth retrying rather than scoring as an error.
 
@@ -99,6 +186,8 @@ def _is_transient(exc: BaseException | None) -> bool:
     seen: set[int] = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
+        if is_no_applicable_rubric_error(exc):
+            return False
         if isinstance(exc, _TRANSIENT_ERRORS):
             return True
         if _status_of(exc) in _RETRYABLE_STATUS_CODES:
@@ -115,7 +204,7 @@ def _status_of(exc: BaseException) -> int | None:
         # requests and httpx keep it on the response they raised for.
         or getattr(getattr(exc, "response", None), "status_code", None)
     )
-    return code if isinstance(code, int) else None
+    return code if isinstance(code, int) and not isinstance(code, bool) else None
 
 
 def with_transient_retry(fn: Callable[[Any], Any]) -> Callable[[Any], Any]:
@@ -142,17 +231,38 @@ def with_transient_retry(fn: Callable[[Any], Any]) -> Callable[[Any], Any]:
     return run
 
 
-def _compile_custom_function(source: str, metric_name: str):
-    """Compiles a custom_function source string into a local Python callable."""
-    namespace: dict = {}
+_CUSTOM_MODULE_COUNTER = itertools.count(1)
+
+
+def _compile_custom_function(
+    source: str,
+    metric_name: str,
+    *,
+    source_path: str | None = None,
+):
+    """Compiles a custom_function source string into a local Python callable.
+
+    Executes the source in a real `types.ModuleType` registered in `sys.modules`
+    before `exec` so `from __future__ import annotations`, Pydantic forward
+    references, `typing.get_type_hints`, and dataclasses resolve module globals
+    both at load time and lazily inside `evaluate(instance)`.
+    """
+    safe_name = re.sub(r"[^0-9a-zA-Z_]+", "_", metric_name).strip("_") or "metric"
+    module_name = f"_agents_cli_custom_metric_{safe_name}_{next(_CUSTOM_MODULE_COUNTER)}"
+    filename = source_path or f"<custom_metric:{metric_name}>"
+    module = types.ModuleType(module_name)
+    module.__file__ = filename
+    sys.modules[module_name] = module
     try:
-        exec(compile(source, f"<custom_metric:{metric_name}>", "exec"), namespace)
+        exec(compile(source, filename, "exec"), module.__dict__)
     except Exception as e:
+        sys.modules.pop(module_name, None)
         raise click.ClickException(
             f"Failed to load custom_function for metric '{metric_name}': {e}"
         ) from e
-    evaluate_fn = namespace.get("evaluate")
+    evaluate_fn = getattr(module, "evaluate", None)
     if not callable(evaluate_fn):
+        sys.modules.pop(module_name, None)
         raise click.ClickException(
             f"Custom metric '{metric_name}' must define a callable named "
             "'evaluate(instance)' in custom_function."
@@ -177,18 +287,20 @@ def _resolve_custom_function_file(
     m_dict: dict,
     metric_name: str,
     config_path: str | None,
-    execution: Execution,
-) -> None:
+    execution: Execution | None = None,
+) -> str | None:
     """Resolve a metric's ``custom_function_file`` into ``custom_function``.
 
     Reads the referenced Python file -- resolved relative to the eval config
     file's directory (absolute paths honored) -- and loads it as a module for
-    local execution or inlines its source for ``execution: remote``. Mutates
-    ``m_dict``.
+    ``execution: local`` or inlines its source for ``execution: remote`` (or
+    when ``execution`` is omitted by a caller that compiles inline). Mutates
+    ``m_dict`` and returns the resolved file path (or ``None`` when no file was
+    referenced).
     """
     file_ref = m_dict.pop("custom_function_file", None)
     if file_ref is None:
-        return
+        return None
     if "custom_function" in m_dict:
         raise click.ClickException(
             f"Custom metric '{metric_name}': specify either 'custom_function' or "
@@ -203,19 +315,20 @@ def _resolve_custom_function_file(
             f"Custom metric '{metric_name}': custom_function_file not found: "
             f"{file_ref} (resolved to {path}, relative to the eval config directory)."
         )
-    if execution is Execution.REMOTE:
+    if execution is Execution.LOCAL:
+        m_dict["custom_function"] = _load_custom_function_module(path, metric_name)
+    elif execution is Execution.REMOTE or execution is None:
         with open(path, encoding="utf-8") as f:
             m_dict["custom_function"] = f.read()
-    elif execution is Execution.LOCAL:
-        m_dict["custom_function"] = _load_custom_function_module(path, metric_name)
     else:
         assert_never(execution)
+    return path
 
 
 def _load_custom_function_module(path: str, metric_name: str) -> Callable[[Any], Any]:
     """Import ``path`` as a Python module with its directory on ``sys.path`` and return ``evaluate``."""
-    safe_name = re.sub(r"\W+", "_", metric_name).strip("_")
-    module_name = f"_custom_metric_{safe_name}"
+    safe_name = re.sub(r"\W+", "_", metric_name).strip("_") or "metric"
+    module_name = f"_custom_metric_{safe_name}_{next(_CUSTOM_MODULE_COUNTER)}"
     module_dir = os.path.dirname(path)
     if module_dir not in sys.path:
         sys.path.insert(0, module_dir)
@@ -241,87 +354,20 @@ def _load_custom_function_module(path: str, metric_name: str) -> Callable[[Any],
     return evaluate_fn
 
 
-def load_eval_config(config_path: str) -> tuple[list[str], dict, dict[str, float]]:
-    """Helper to load and validate eval configuration from a JSON/YAML file.
-
-    Returns:
-        A tuple of (metrics_to_run, dictionary of custom metric definitions
-        mapped by name, per-metric pass thresholds mapped by metric name).
-    """
+def _load_eval_config_full(
+    config_path: str,
+) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, float]]:
+    """Load `metrics_to_run`, `custom_metrics`, and optional top-level `thresholds` via `eval._config`."""
     try:
-        with open(config_path, encoding="utf-8") as f:
-            content_str = f.read()
-
-        file_extension = os.path.splitext(config_path)[1].lower()
-        if file_extension in [".yaml", ".yml"]:
-            data = yaml.safe_load(content_str)
-        elif file_extension == ".json":
-            data = json.loads(content_str)
-        else:
-            raise click.ClickException(
-                f"Unsupported file extension: {file_extension}. Must be .yaml, .yml, or .json"
-            )
-
-        if not isinstance(data, dict):
-            raise click.ClickException(
-                "Configuration file must be a JSON/YAML mapping containing 'custom_metrics' and/or 'metrics_to_run' keys."
-            )
-
-        metrics_to_run = data.get("metrics_to_run", [])
-        if not isinstance(metrics_to_run, list):
-            raise click.ClickException("'metrics_to_run' must be a list of strings.")
-
-        custom_metrics_pool = {}
-        raw_custom_list = data.get("custom_metrics", [])
-        if not isinstance(raw_custom_list, list):
-            raise click.ClickException(
-                "'custom_metrics' must be a list of metric objects."
-            )
-
-        for m in raw_custom_list:
-            if not isinstance(m, dict):
-                raise click.ClickException(
-                    f"Found non-object item in 'custom_metrics': {m}"
-                )
-            name = m.get("name")
-            if name:
-                custom_metrics_pool[name] = m
-
-        thresholds = _parse_thresholds(data.get("thresholds", {}))
-
-        return metrics_to_run, custom_metrics_pool, thresholds
-
-    except click.ClickException:
-        raise
-    except Exception as e:
-        raise click.ClickException(
-            f"Failed to load eval configuration from {config_path}"
-        ) from e
-
-
-def _parse_thresholds(raw: object) -> dict[str, float]:
-    """Validate the config's ``thresholds`` mapping of metric name to minimum mean score."""
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise click.ClickException(
-            "'thresholds' must map metric names to numbers, e.g. "
-            "'thresholds: {final_response_quality: 0.8}'."
-        )
-    thresholds = {}
-    for name, value in raw.items():
-        # bool is an int subclass, but `true` is never a meant threshold. NaN
-        # compares false to everything, so the metric could never fail.
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int | float)
-            or not math.isfinite(value)
-        ):
-            raise click.ClickException(
-                f"Threshold for metric '{name}' must be a finite number, got {value!r}."
-            )
-        thresholds[str(name)] = float(value)
-    return thresholds
+        loaded = _config.load_eval_config_file(Path(config_path), reject_deferred=False)
+    except click.UsageError as exc:
+        # Preserve ClickException (exit code 1) for callers.
+        raise click.ClickException(exc.message) from exc
+    return (
+        list(loaded.metrics_to_run),
+        dict(loaded.custom_metrics),
+        dict(loaded.thresholds),
+    )
 
 
 def _defines_own_metric_body(custom_metric: dict[str, Any]) -> bool:
@@ -339,6 +385,26 @@ def _defines_own_metric_body(custom_metric: dict[str, Any]) -> bool:
             "remote_custom_function",
         )
     )
+
+
+# Run-Bundle-only local efficiency metrics (computed from ATIF trajectories).
+# The legacy Vertex Eval Service does not know these names; skip them with a
+# notice when grading legacy traces so fresh scaffold configs work in both modes.
+_RUN_BUNDLE_ONLY_EFFICIENCY_METRICS: frozenset[str] = frozenset(
+    {
+        "token_usage",
+        "token_usage_v1",
+        "token_count",
+        "invocation_duration",
+        "invocation_duration_v1",
+        "duration_seconds",
+        "tool_call_count",
+        "tool_call_count_v1",
+        "inference_call_count",
+        "inference_call_count_v1",
+        "model_call_count",
+    }
+)
 
 
 def _is_sdk_computed_metric(name: str) -> bool:
@@ -363,6 +429,12 @@ def _resolve_predefined_metric_name(name: str) -> str | None:
     supported = _sdk_compat.supported_predefined_metrics()
     if lowered in supported:
         return lowered
+    # Vertex's `tool_use_quality_v2` spec currently fails template rendering
+    # (`Variable tool_usage is required but not provided`) even when `agent_data`
+    # carries tool calls, whereas `v1` extracts tool usage cleanly. Keep explicit
+    # `tool_use_quality_v2` reachable above and pin bare `TOOL_USE_QUALITY` to v1.
+    if lowered == "tool_use_quality" and "tool_use_quality_v1" in supported:
+        return "tool_use_quality_v1"
     matches = [
         match
         for match in (
@@ -377,19 +449,64 @@ def _resolve_predefined_metric_name(name: str) -> str | None:
     return max(matches, key=lambda m: int(m.group(1))).group(0)
 
 
+def _parse_metric_direction(raw: Any, metric_name: str) -> MetricDirection:
+    if raw is None:
+        return "higher"
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered == "higher":
+            return "higher"
+        if lowered == "lower":
+            return "lower"
+    raise click.ClickException(
+        f"Custom metric '{metric_name}': invalid 'direction' value {raw!r}. "
+        f"Expected one of {list(VALID_METRIC_DIRECTIONS)}."
+    )
+
+
+def _parse_metric_kind(raw: Any, metric_name: str) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in ("code", "llm_judge"):
+            return lowered
+    raise click.ClickException(
+        f"Custom metric '{metric_name}': invalid 'kind' value {raw!r}. "
+        "Expected 'code' or 'llm_judge'."
+    )
+
+
+def _parse_metric_scale(raw: Any, metric_name: str) -> tuple[float, float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        lo, hi = raw
+        if (
+            isinstance(lo, (int, float))
+            and not isinstance(lo, bool)
+            and isinstance(hi, (int, float))
+            and not isinstance(hi, bool)
+            and math.isfinite(float(lo))
+            and math.isfinite(float(hi))
+            and float(hi) > float(lo)
+        ):
+            return (float(lo), float(hi))
+    raise click.ClickException(
+        f"Custom metric '{metric_name}': invalid 'scale' value {raw!r}. "
+        "Expected a 2-number [min, max] list with max > min."
+    )
+
+
 @dataclass(frozen=True)
 class PreparedMetrics:
-    """Metrics resolved for one eval run, plus the config's pass thresholds.
-
-    ``local_custom_count`` is the number of custom metrics that will execute
-    in-process via a compiled ``custom_function``; ``remote_custom_count`` is
-    the number that will run server-side via ``CodeExecutionMetric``.
-    """
+    """Metrics resolved for one eval run, plus thresholds and grading metadata."""
 
     metrics: list[Any]
     local_custom_count: int
     remote_custom_count: int
     thresholds: Mapping[str, float]
+    grading_metrics: list[dict[str, Any]]
 
 
 def prepare_eval_metrics(
@@ -400,8 +517,67 @@ def prepare_eval_metrics(
     console: Console | None = None,
     *,
     resolve_builtin_versions: bool = True,
-) -> PreparedMetrics:
+) -> tuple[list[Any], int, int]:
     """Loads configuration and resolves/validates metrics to evaluate.
+
+    Returns:
+        A tuple of (metrics, local_custom_count, remote_custom_count).
+        ``local_custom_count`` is the number of custom metrics that will
+        execute in-process via a compiled ``custom_function``;
+        ``remote_custom_count`` is the number that will run server-side
+        via ``CodeExecutionMetric``.
+    """
+    prepared = prepare_eval_metrics_full(
+        config_path=config_path,
+        metrics_str=metrics_str,
+        default_config_path=default_config_path,
+        default_metrics=default_metrics,
+        console=console,
+        resolve_builtin_versions=resolve_builtin_versions,
+    )
+    return (
+        prepared.metrics,
+        prepared.local_custom_count,
+        prepared.remote_custom_count,
+    )
+
+
+def prepare_eval_metrics_with_grading(
+    config_path: str | None,
+    metrics_str: str | None,
+    default_config_path: str | None = None,
+    default_metrics: list[str] | None = None,
+    console: Console | None = None,
+    *,
+    resolve_builtin_versions: bool = True,
+) -> tuple[list[Any], int, int, list[dict[str, Any]]]:
+    """Loads configuration and resolves metrics plus ordered RFC `grading.metrics[]` metadata."""
+    prepared = prepare_eval_metrics_full(
+        config_path=config_path,
+        metrics_str=metrics_str,
+        default_config_path=default_config_path,
+        default_metrics=default_metrics,
+        console=console,
+        resolve_builtin_versions=resolve_builtin_versions,
+    )
+    return (
+        prepared.metrics,
+        prepared.local_custom_count,
+        prepared.remote_custom_count,
+        prepared.grading_metrics,
+    )
+
+
+def prepare_eval_metrics_full(
+    config_path: str | None,
+    metrics_str: str | None,
+    default_config_path: str | None = None,
+    default_metrics: list[str] | None = None,
+    console: Console | None = None,
+    *,
+    resolve_builtin_versions: bool = True,
+) -> PreparedMetrics:
+    """Loads configuration and resolves metrics, thresholds, and RFC grading metadata.
 
     With ``resolve_builtin_versions`` off, a bare built-in name requested
     without a ``custom_metrics`` entry is passed on as written, and the SDK
@@ -409,11 +585,11 @@ def prepare_eval_metrics(
     """
     custom_metrics_pool = {}
     metrics_to_run_list = []
-    thresholds: dict[str, float] = {}
+    top_level_thresholds: dict[str, float] = {}
 
     if config_path and os.path.exists(config_path):
-        metrics_to_run_list, custom_metrics_pool, thresholds = load_eval_config(
-            config_path
+        metrics_to_run_list, custom_metrics_pool, top_level_thresholds = (
+            _load_eval_config_full(config_path)
         )
     elif config_path and default_config_path and (config_path != default_config_path):
         raise click.ClickException(f"Configuration file not found at {config_path}.")
@@ -452,11 +628,22 @@ def prepare_eval_metrics(
         )
 
     metrics = []
+    grading_metrics: list[dict[str, Any]] = []
+    skipped_bundle_only: list[str] = []
     local_custom_count = 0
     remote_custom_count = 0
     for m_name in requested_metrics:
         if m_name in custom_metrics_pool:
             m_dict = dict(custom_metrics_pool[m_name])
+            direction = _parse_metric_direction(m_dict.pop("direction", None), m_name)
+            explicit_kind = _parse_metric_kind(m_dict.pop("kind", None), m_name)
+            parsed_scale = _parse_metric_scale(m_dict.pop("scale", None), m_name)
+            raw_thr = m_dict.pop("threshold", None)
+            threshold = (
+                float(raw_thr)
+                if isinstance(raw_thr, (int, float)) and not isinstance(raw_thr, bool)
+                else top_level_thresholds.get(m_name)
+            )
             if "rubric_group_name" in m_dict:
                 raise click.ClickException(
                     f"Custom metric '{m_name}': 'rubric_group_name' is not "
@@ -483,12 +670,16 @@ def prepare_eval_metrics(
                 )
             try:
                 execution = _parse_execution(m_dict.pop("execution", "local"), m_name)
-                _resolve_custom_function_file(m_dict, m_name, config_path, execution)
+                source_path = _resolve_custom_function_file(
+                    m_dict, m_name, config_path, execution
+                )
                 if "custom_function" in m_dict:
                     if execution is Execution.LOCAL:
                         fn_value = m_dict["custom_function"]
                         if isinstance(fn_value, str):
-                            fn_value = _compile_custom_function(fn_value, m_name)
+                            fn_value = _compile_custom_function(
+                                fn_value, m_name, source_path=source_path
+                            )
                         metrics.append(
                             vertex_types.Metric(
                                 name=m_name,
@@ -503,28 +694,94 @@ def prepare_eval_metrics(
                         remote_custom_count += 1
                     else:
                         assert_never(execution)
+                    # Local custom_function entries can be LLM judges (e.g. response_quality.py),
+                    # so only tag `kind: code` when executed remotely or explicitly declared.
+                    entry: dict[str, Any] = {
+                        "name": m_name,
+                        "direction": direction,
+                    }
+                    inferred_kind = explicit_kind or (
+                        "code" if execution is Execution.REMOTE else None
+                    )
+                    if inferred_kind is not None:
+                        entry["kind"] = inferred_kind
                 else:
+                    recorded_name = m_name
                     if resolved_builtin and not _defines_own_metric_body(m_dict):
                         m_dict["name"] = resolved_builtin
+                        recorded_name = resolved_builtin
                     metrics.append(vertex_types.LLMMetric.model_validate(m_dict))
+                    entry = {
+                        "name": recorded_name,
+                        "kind": explicit_kind
+                        or (
+                            "code"
+                            if _is_sdk_computed_metric(recorded_name)
+                            else "llm_judge"
+                        ),
+                        "direction": direction,
+                    }
+                if threshold is not None:
+                    entry["threshold"] = threshold
+                if parsed_scale is not None:
+                    entry["scale"] = [parsed_scale[0], parsed_scale[1]]
+                grading_metrics.append(entry)
             except click.ClickException:
                 raise
             except Exception as e:
                 raise click.ClickException(
                     f"Failed to validate custom metric '{m_name}': {e}"
                 ) from e
-        elif resolve_builtin_versions:
-            # The SDK pins a bare built-in name to an older version (v1 for
-            # most); the versioned name the service registers gets the latest.
-            metrics.append(_resolve_predefined_metric_name(m_name) or m_name)
         else:
-            metrics.append(m_name)
+            if m_name.lower() in _RUN_BUNDLE_ONLY_EFFICIENCY_METRICS:
+                skipped_bundle_only.append(m_name)
+                continue
+            resolved_name = (
+                (_resolve_predefined_metric_name(m_name) or m_name)
+                if resolve_builtin_versions
+                else m_name
+            )
+            metrics.append(resolved_name)
+            entry = {
+                "name": resolved_name,
+                "kind": "code" if _is_sdk_computed_metric(resolved_name) else "llm_judge",
+                "direction": "higher",
+            }
+            if m_name in top_level_thresholds:
+                entry["threshold"] = top_level_thresholds[m_name]
+            elif resolved_name in top_level_thresholds:
+                entry["threshold"] = top_level_thresholds[resolved_name]
+            grading_metrics.append(entry)
+
+    if skipped_bundle_only:
+        skipped_csv = ", ".join(skipped_bundle_only)
+        if not metrics:
+            raise click.UsageError(
+                f"Metric(s) {skipped_csv} are Run Bundle efficiency metrics and "
+                "cannot run in legacy mode; omit --format legacy or pass a "
+                "legacy-compatible metric."
+            )
+        msg = (
+            f"Skipping Run Bundle efficiency metric(s) in legacy mode: "
+            f"{skipped_csv} (omit --format legacy to record them)."
+        )
+        if console is not None:
+            console.print(f"[dim]{msg}[/dim]", markup=True)
+        else:
+            logging.info("%s", msg)
+
+    # Combine top-level thresholds with any per-metric `threshold:` declared inside custom_metrics.
+    effective_thresholds = dict(top_level_thresholds)
+    for gm in grading_metrics:
+        if "threshold" in gm and gm["name"] not in effective_thresholds:
+            effective_thresholds[gm["name"]] = float(gm["threshold"])
 
     return PreparedMetrics(
         metrics=metrics,
         local_custom_count=local_custom_count,
         remote_custom_count=remote_custom_count,
-        thresholds=thresholds,
+        thresholds=effective_thresholds,
+        grading_metrics=grading_metrics,
     )
 
 
@@ -562,47 +819,240 @@ def print_results_table(result: vertex_types.EvaluationResult, console: Console)
     console.print("")
 
 
-@dataclass(frozen=True)
-class SavedArtifacts:
-    """Absolute paths of the results one save wrote."""
+def _reconcile_grading_metrics(
+    grading_metrics: Sequence[Mapping[str, Any]],
+    dumpable: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Keep config order in `grading.metrics[]`, matching SDK versioned metric names when emitted."""
+    observed: list[str] = []
+    seen_obs: set[str] = set()
+    for sm in dumpable.get("summary_metrics") or []:
+        if isinstance(sm, Mapping):
+            nm = sm.get("metric_name")
+            if isinstance(nm, str) and nm and nm not in seen_obs:
+                seen_obs.add(nm)
+                observed.append(nm)
+    raw_case_results = dumpable.get("eval_case_results")
+    if isinstance(raw_case_results, list):
+        for case_res in raw_case_results:
+            if not isinstance(case_res, Mapping):
+                continue
+            for cand in case_res.get("response_candidate_results") or []:
+                if not isinstance(cand, Mapping):
+                    continue
+                m_res = cand.get("metric_results")
+                if isinstance(m_res, Mapping):
+                    for nm in m_res:
+                        if isinstance(nm, str) and nm and nm not in seen_obs:
+                            seen_obs.add(nm)
+                            observed.append(nm)
 
-    json_path: str
-    # None when the HTML report could not be written.
-    html_path: str | None
+    reconciled: list[dict[str, Any]] = []
+    emitted: set[str] = set()
+    for item in grading_metrics:
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str) or not raw_name:
+            continue
+        resolved = raw_name
+        if resolved not in seen_obs:
+            # Map built-in name (unversioned or differently versioned) to the SDK's observed versioned key.
+            base_name = re.sub(r"_v\d+$", "", raw_name, flags=re.IGNORECASE)
+            pattern = re.compile(rf"^{re.escape(base_name)}_v\d+$", re.IGNORECASE)
+            match = next(
+                (obs for obs in observed if obs not in emitted and pattern.match(obs)),
+                None,
+            )
+            if match is not None:
+                resolved = match
+        if resolved in emitted:
+            continue
+        emitted.add(resolved)
+        entry = dict(item)
+        entry["name"] = resolved
+        reconciled.append(entry)
+    return reconciled
 
-    @property
-    def report_path(self) -> str:
-        """The report to open: the HTML file, or the JSON file without one."""
-        return self.html_path or self.json_path
+
+def is_not_applicable_metric_result(metric_result: Any) -> bool:
+    """True when a legacy EvalCaseMetricResult (or dumped dict) is not applicable."""
+    if isinstance(metric_result, Mapping):
+        if metric_result.get("score") is not None:
+            return False
+        if metric_result.get("not_applicable") is True:
+            return True
+        err = metric_result.get("error_message")
+        if isinstance(err, str) and is_no_applicable_rubric_message(err):
+            return True
+        expl = metric_result.get("explanation")
+        return err is None and expl == NOT_APPLICABLE_EXPLANATION
+
+    if getattr(metric_result, "score", None) is not None:
+        return False
+    err = getattr(metric_result, "error_message", None)
+    if isinstance(err, str) and is_no_applicable_rubric_message(err):
+        return True
+    expl = getattr(metric_result, "explanation", None)
+    return err is None and expl == NOT_APPLICABLE_EXPLANATION
+
+
+def normalize_not_applicable_results(
+    result: vertex_types.EvaluationResult,
+) -> vertex_types.EvaluationResult:
+    """Record 'no applicable rubric' cases as not applicable rather than errors.
+
+    The SDK's ``_default_aggregate_scores`` counts every ``score is None`` case
+    in ``num_cases_error``. This converts matching cases to not-applicable and
+    recomputes each affected metric's summary so N/A cases are excluded from
+    both ``mean_score`` and ``num_cases_error``.
+    """
+    case_results = getattr(result, "eval_case_results", None)
+    if not isinstance(case_results, (list, tuple)):
+        return result
+
+    na_counts: dict[str, int] = {}
+    error_counts: dict[str, int] = {}
+    valid_scores: dict[str, list[float]] = {}
+
+    for case_res in case_results:
+        candidates = getattr(case_res, "response_candidate_results", None)
+        if not isinstance(candidates, (list, tuple)):
+            continue
+        for cand in candidates:
+            m_results = getattr(cand, "metric_results", None)
+            if not isinstance(m_results, Mapping):
+                continue
+            for m_name, m_res in m_results.items():
+                if not isinstance(m_name, str) or m_res is None:
+                    continue
+                if is_not_applicable_metric_result(m_res):
+                    m_res.score = None
+                    m_res.error_message = None
+                    m_res.explanation = NOT_APPLICABLE_EXPLANATION
+                    na_counts[m_name] = na_counts.get(m_name, 0) + 1
+                elif (
+                    getattr(m_res, "error_message", None) is None
+                    and getattr(m_res, "score", None) is not None
+                ):
+                    try:
+                        valid_scores.setdefault(m_name, []).append(float(m_res.score))
+                    except (TypeError, ValueError):
+                        error_counts[m_name] = error_counts.get(m_name, 0) + 1
+                else:
+                    error_counts[m_name] = error_counts.get(m_name, 0) + 1
+
+    if not na_counts:
+        return result
+
+    summary_metrics = getattr(result, "summary_metrics", None)
+    if not isinstance(summary_metrics, (list, tuple)):
+        return result
+
+    for sm in summary_metrics:
+        m_name = getattr(sm, "metric_name", None)
+        if not isinstance(m_name, str) or m_name not in na_counts:
+            continue
+        scores = valid_scores.get(m_name, [])
+        na = na_counts[m_name]
+        errs = error_counts.get(m_name, 0)
+        sm.num_cases_valid = len(scores)
+        sm.num_cases_error = errs
+        sm.num_cases_not_applicable = na  # type: ignore[attr-defined]
+        if scores:
+            sm.mean_score = statistics.mean(scores)
+            sm.stdev_score = statistics.stdev(scores) if len(scores) > 1 else None
+            if sm.pass_rate is not None:
+                sm.pass_rate = sum(1 for s in scores if s == 1.0) / len(scores)
+        else:
+            sm.mean_score = None
+            sm.stdev_score = None
+            sm.pass_rate = None
+
+    return result
+
+
+def mark_not_applicable_in_dump(dumpable: Mapping[str, Any]) -> None:
+    """Tag not-applicable metric entries in a dumped EvaluationResult dict."""
+    case_results = dumpable.get("eval_case_results")
+    if not isinstance(case_results, list):
+        return
+    for case_res in case_results:
+        if not isinstance(case_res, Mapping):
+            continue
+        candidates = case_res.get("response_candidate_results")
+        if not isinstance(candidates, list):
+            continue
+        for cand in candidates:
+            if not isinstance(cand, Mapping):
+                continue
+            m_results = cand.get("metric_results")
+            if not isinstance(m_results, Mapping):
+                continue
+            for m_val in m_results.values():
+                if isinstance(m_val, dict) and is_not_applicable_metric_result(m_val):
+                    m_val["not_applicable"] = True
 
 
 def save_evaluation_artifacts(
-    result: vertex_types.EvaluationResult, output_dir: str, console: Console
-) -> SavedArtifacts:
-    """Creates the artifacts directory and saves JSON/HTML results."""
+    result: vertex_types.EvaluationResult,
+    output_dir: str,
+    console: Console,
+    *,
+    grading_metrics: Sequence[Mapping[str, Any]] | None = None,
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+    dataset_version: str | None = None,
+) -> Path:
+    """Creates the artifacts directory and saves the JSON results; ACC renders them."""
     os.makedirs(output_dir, exist_ok=True)
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    stem = os.path.abspath(os.path.join(output_dir, f"results_{timestamp}"))
-    saved = _write_artifacts(result, f"{stem}.json", f"{stem}.html")
-    console.print(f"[green]Saved full results to {saved.json_path}[/green]")
-    if saved.html_path:
-        console.print(f"[green]Saved HTML results to {saved.html_path}[/green]")
-    return saved
+    json_path = Path(
+        os.path.abspath(os.path.join(output_dir, f"results_{timestamp}.json"))
+    )
+    _write_evaluation_json(
+        result,
+        json_path,
+        grading_metrics=grading_metrics,
+        dataset_id=dataset_id,
+        dataset_name=dataset_name,
+        dataset_version=dataset_version,
+    )
+    console.print(f"[green]Saved full results to {json_path}[/green]")
+    return json_path
 
 
 def rewrite_evaluation_artifacts(
-    result: vertex_types.EvaluationResult, saved: SavedArtifacts
-) -> SavedArtifacts:
-    """Overwrite the files of an earlier save with an updated result."""
-    stem = os.path.splitext(saved.json_path)[0]
-    return _write_artifacts(result, saved.json_path, f"{stem}.html")
+    result: vertex_types.EvaluationResult,
+    json_path: Path,
+    *,
+    grading_metrics: Sequence[Mapping[str, Any]] | None = None,
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+    dataset_version: str | None = None,
+) -> Path:
+    """Overwrite an earlier saved JSON artifact with an updated result (e.g. filled pass_rates)."""
+    _write_evaluation_json(
+        result,
+        json_path,
+        grading_metrics=grading_metrics,
+        dataset_id=dataset_id,
+        dataset_name=dataset_name,
+        dataset_version=dataset_version,
+    )
+    return json_path
 
 
-def _write_artifacts(
-    result: vertex_types.EvaluationResult, json_path: str, html_path: str
-) -> SavedArtifacts:
+def _write_evaluation_json(
+    result: vertex_types.EvaluationResult,
+    json_path: Path,
+    *,
+    grading_metrics: Sequence[Mapping[str, Any]] | None = None,
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+    dataset_version: str | None = None,
+) -> None:
     dumpable = result.model_dump(mode="json")
+    mark_not_applicable_in_dump(dumpable)
     metadata_dataset = []
     try:
         for evaluation_dataset in result.evaluation_dataset or []:
@@ -615,22 +1065,43 @@ def _write_artifacts(
         dumpable["metadata"] = {}
     dumpable["metadata"]["dataset"] = metadata_dataset
 
+    # The SDK's case results carry only an index into evaluation_dataset[0]; keep its IDs for readers.
+    datasets = result.evaluation_dataset or []
+    case_ids = (
+        [c.eval_case_id for c in (datasets[0].eval_cases or [])] if datasets else []
+    )
+    raw_case_results = dumpable.get("eval_case_results")
+    if isinstance(raw_case_results, list):
+        for case_res in raw_case_results:
+            if not isinstance(case_res, dict):
+                continue
+            idx = case_res.get("eval_case_index")
+            if isinstance(idx, int) and 0 <= idx < len(case_ids) and case_ids[idx]:
+                case_res["eval_case_id"] = case_ids[idx]
+
+    # Store dataset identity under top-level `grading` (which old and new `eval analyze` drop)
+    # rather than `metadata`, whose SDK model forbids extra fields like `dataset_version`.
+    grading_block: dict[str, Any] = {}
+    if grading_metrics:
+        reconciled = _reconcile_grading_metrics(grading_metrics, dumpable)
+        if reconciled:
+            grading_block["metrics"] = reconciled
+    if dataset_id or dataset_name or dataset_version:
+        ds_block: dict[str, Any] = {}
+        if dataset_id:
+            ds_block["id"] = dataset_id
+        eff_name = dataset_name or dataset_id
+        if eff_name:
+            ds_block["name"] = eff_name
+        if dataset_version:
+            ds_block["version"] = dataset_version
+        grading_block["dataset"] = ds_block
+    if grading_block:
+        dumpable["grading"] = grading_block
+
     # Dump results to json
     try:
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(dumpable, f, indent=2)
     except Exception as dump_err:
         raise click.ClickException("Failed to dump full results to json.") from dump_err
-
-    # Dump HTML results
-    try:
-        html_content = _sdk_compat.evaluation_html(json.dumps(dumpable))
-
-        if html_content:
-            with open(html_path, "w", encoding="utf-8") as f:
-                f.write(str(html_content))
-            return SavedArtifacts(json_path=json_path, html_path=html_path)
-        logging.warning("Could not generate HTML results (JSON results were saved).")
-    except Exception as e:
-        logging.warning("Failed to save HTML results: %s (JSON results were saved).", e)
-    return SavedArtifacts(json_path=json_path, html_path=None)

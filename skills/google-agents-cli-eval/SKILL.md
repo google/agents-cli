@@ -9,7 +9,7 @@ description: >
 metadata:
   author: Google
   license: Apache-2.0
-  version: 1.18.0
+  version: 2.0.0a1
   requires:
     bins:
       - agents-cli
@@ -26,13 +26,12 @@ Before the first eval run, read the framework's skill for this stage: the skill 
 
 | File | Read when |
 |---|---|
-| `references/dataset_schema.md` | Writing or fixing cases: single-turn, multi-turn, multi-agent, per-case rubrics |
-| `references/metrics-guide.md` | Writing `eval_config.yaml` or a custom metric, picking a built-in beyond the table below, or grading outside the `global` region |
-| `references/user-simulation.md` | Running `eval dataset synthesize` to generate multi-turn cases |
+| `references/dataset_schema.md` | Writing or fixing cases: single-turn, multi-turn, multi-agent, per-case rubrics, or `*.evalset.json` |
+| `references/metrics-guide.md` | Writing `eval_config.yaml`, custom code or LLM-judge metrics, picking a built-in beyond the table below, or grading outside the `global` region |
 | `references/builtin-tools-eval.md` | The agent uses Google Search, retrieval, URL context or code execution |
 | `references/multimodal-eval.md` | Cases carry images, audio or video, in the input or the output |
 | `references/build-eval.md` | Asked for an eval suite, or growing past the core cases |
-| `references/hillclimb.md` | Climbing toward a quality, cost or latency goal over rounds |
+| `references/hillclimb.md` | Climbing toward a quality, cost or latency goal, comparing runs, or saving experiments (`eval experiment`) |
 
 ## Find the eval files
 
@@ -40,22 +39,20 @@ A scaffolded project already has a dataset (`datasets/basic-dataset.json`), an `
 
 No eval files? Write a dataset (`references/dataset_schema.md`) and a config (`references/metrics-guide.md`), then pass them with `--dataset` and `--config`.
 
-`agents-cli eval` doesn't read a framework's own eval file, such as an ADK `*.evalset.json` (often with a `test_config.json`). Port its cases into a new dataset as the framework's skill describes (ADK: `adk-eval.md`) and leave the original untouched.
+`agents-cli eval` reads both `eval_cases` JSON and native `*.evalset.json` datasets directly (`references/dataset_schema.md`; framework-specific config notes live in the framework's skill).
 
 ## The loop
 
-1. Write 1 to 2 cases for the agent's core task. Take the pass bar from the spec's success criteria, or agree one with the user.
-2. Run `agents-cli eval run`. It runs the agent, grades the traces, prints each metric's mean, any `Failures:` and a final `RESULT: PASS|FAIL (...)` line (or `RESULT: NOT GATED` when no thresholds are set), and writes `results_<timestamp>.json` and `.html` to `artifacts/grade_results/`.
-3. After every run, paste each case's score per metric from the results JSON, and the `RESULT:` line: a passing mean can hide a failing case.
-4. Start from the `Failures:` list (metrics below threshold, their cases, errored cases), then read those cases' judge rationales in the results file and fix the agent (*What to fix*).
-5. Rerun and compare each metric's `mean_score` and each case's `score` with the previous results file. Show the target metric rose and no other case regressed. <!-- remove when eval compare reports per-metric deltas with noise -->
+1. Write 1 to 2 cases for the agent's core task. Take the pass bar from the spec's success criteria, or agree one.
+2. Run `agents-cli eval run`. It runs the agent, grades trajectories, prints scores, a Command Center link and a final `RESULT: PASS|FAIL (...)` line, and writes a Run Bundle to `artifacts/runs/<run_id>/` (`run.json`, `scores.jsonl`, `trajectories/`).
+3. Paste scores, the Command Center link, and the `RESULT:` line after every run; name passed and failed cases.
+4. Read failing cases' judge rationales (`comment` in `scores.jsonl`) and fix the agent (*What to fix*).
+5. Rerun and compare (`agents-cli eval compare <runA> <runB>`: deltas, noise p-values, case diffs). Show the target metric rose beyond noise and no other case regressed.
 6. Repeat; 5 to 10 or more iterations per case is normal. Add cases only after the core cases pass (`references/build-eval.md`). To climb toward a goal, follow `references/hillclimb.md`.
 
-`eval run` exits 1 when a metric's mean score is below its threshold (`thresholds` in the config, or `--fail-under METRIC=SCORE`, repeatable) or a case errored, so CI can gate on the exit code. No thresholds means only errored cases fail: agree them with the user and record them in the config (`references/metrics-guide.md`). Results JSON: `summary_metrics[]` holds each metric's `mean_score` and `num_cases_error`. Per case, `eval_case_results[k].response_candidate_results[0].metric_results.<metric>` holds `score`, `explanation` and `error_message`. Pair results with cases by `eval_case_results[k].eval_case_index`, not by position: `evaluation_dataset[0].eval_cases[eval_case_index].eval_case_id` names the case.
+`eval run` exits 0 on PASS, 1 on FAIL (a gating metric below its threshold or a crashed trial) and 2 on INCONCLUSIVE (a judge error or ungraded required metric). Set bars via `thresholds` or per-metric `threshold` in `eval_config.yaml`, or `--fail-under METRIC=SCORE` (repeatable, gates aggregate metric means). Metrics without a threshold are informational, so still check every case against the bar. Scores, rationales (`comment`), `token_usage` and `invocation_duration` live in `scores.jsonl`; per-case tokens, duration and status live in `trajectories/index.jsonl`.
 
-Check every dataset case is in the results: a case whose inference fails is dropped with a stderr warning. <!-- remove when failed cases count as errors -->
-
-Scores average only the cases that graded: when grading warns that cases errored, find the cause in the results file before trusting the mean. When a score surprises you, run the sanity checks in `references/hillclimb.md`.
+Check `counts` in `run.json` for `agent_errors` or `judge_errors` before trusting a mean. When a score surprises you, run the sanity checks in `references/hillclimb.md`.
 
 Past about 10 cases, hold back a few in a separate dataset file to catch fixes fitted to the iterated cases, and grade them only when you think you're done (a climb grades them each round).
 
@@ -63,9 +60,17 @@ Keep the bar: when a case fails, change the agent, not the bar or the expected o
 
 The loop is done when every case, held-back ones included, meets the bar on a run after your last edit.
 
-Split `eval run` into `eval generate` and `eval grade` to regrade without rerunning the agent, or to grade traces from `eval dataset synthesize`. `eval generate --url` drives a running or deployed agent.
+Split `eval run` into `eval generate --format bundle` and `eval grade <run_id>` (or legacy `eval generate` and `eval grade`) to regrade without rerunning the agent, or to grade traces from `eval dataset synthesize`. `eval generate --url` drives a running or deployed agent.
+
+Discover datasets with `eval dataset list|show`, inspect local runs and published `hub.yaml`/`--catalog-project` runs with `eval runs list|show`, append human labels with `eval annotate` (inspect with `eval labels`), and save comparisons with `eval experiment save` (`references/hillclimb.md`).
 
 Local `eval run` and `eval generate` set `USE_IN_MEMORY_SESSION=false`, overriding your env, so the agent uses its configured session store. A 403 or a session-store error during a local eval comes from that store; the framework's skill shows how to evaluate on in-memory sessions (ADK: `adk-eval.md`). <!-- remove when eval generate honors USE_IN_MEMORY_SESSION -->
+
+In multi-agent repos, pass `--url` and `--app-name` against a running server (ADK: `google-agents-cli-adk-code`'s `references/adk-eval.md`, "Multi-agent repositories").
+
+## Publishing runs
+
+`eval run` publishes clean Run Bundles to `gs://<home>-agents-cli/evals/<agent>/runs/<run_id>/` (background locally, inline in CI) when `--catalog-project`, `AGENTS_CLI_CATALOG_PROJECT` or `create_params.home_project` resolves. `eval experiment` mirrors bookmarks to `evals/<agent>/experiments/<id>.json` (newer `updated_at` wins; concurrent edits are last-writer-wins). Members see both in Command Center or `eval runs`/`experiment`/`compare` (`hub.yaml`). Set `create_params.hub_url` or `AGENTS_CLI_HUB_URL` for team links. Opt out with `eval run --no-publish` or `AGENTS_CLI_EVAL_PUBLISH=0` (keeps runs editable, skipped by `eval export --pending`). Errored runs wait for `--retry-errors` or `eval export --pending`; published runs are immutable (`eval grade -o`; `--retry-errors` refuses them).
 
 ## Before each deploy
 
@@ -73,7 +78,7 @@ Redeploys included, rerun `agents-cli eval run` after your last code change and 
 
 ## Choose metrics
 
-Only the three `multi_turn_*` metrics below accept multi-turn traces; every other built-in returns a 400 on one. `agents-cli eval metric list` prints the built-ins.
+Lowercase names below run on Vertex Evaluation Service and need a GCP project (local judges and code metrics use explicit names; `agents-cli eval metric list`, `references/metrics-guide.md`). Only the three `multi_turn_*` metrics below accept multi-turn traces; every other Vertex built-in returns a 400 on one.
 
 | Goal | Metric |
 |---|---|
@@ -101,12 +106,6 @@ Grade tool use with these rubric metrics, not a fixed call sequence, which fails
 | Agent skips tools | Fix the tool descriptions and the instruction; to force one call, see the framework's skill (ADK: `adk-eval.md`) |
 | Judge ignores images or audio | A custom metric with a vision-capable judge (`references/multimodal-eval.md`) |
 
-## User simulation
-
-`agents-cli eval dataset synthesize` plays generated scenarios against a simulated user and writes multi-turn traces for `eval grade` (`references/user-simulation.md`). It and `eval optimize` run only on ADK Python projects and fail with an unsupported-language error on other languages; there, write multi-turn cases and tune prompts by hand.
-
 ## Opt-in commands
 
 - `agents-cli eval analyze` clusters failure modes when many cases fail.
-- `agents-cli eval optimize` tunes the agent's prompt against a metric. It is long-running and expensive: run it only when the user asks, once, after fixing by hand, and apply the prompt it prints.
-- `agents-cli eval submit` and `agents-cli eval results` run on the managed Eval Service, for CI or large datasets.

@@ -14,22 +14,31 @@
 
 """GKE deployment for ``agents-cli deploy``."""
 
+import contextlib
 import json
 import logging
+import tempfile
 import time
 from pathlib import Path
 
 import click
+import yaml
 
 from google.agents.cli import _tools
+from google.agents.cli._gcp_project import get_gcp_project_number
 from google.agents.cli._project import find_project_root
 from google.agents.cli._runner import run
+from google.agents.cli.deploy._bare_adk import (
+    is_bare_python_adk_dir,
+    stage_bare_adk_build_context,
+)
 from google.agents.cli.deploy._gke_validation import validate_gke_deployment
 from google.agents.cli.deploy._utils import (
     KeyValueChanges,
     print_table,
     redact_command,
 )
+from google.agents.cli.deploy.agent_runtime import _packaged_files
 from google.agents.cli.infra._terraform import SINGLE_PROJECT_TF_DIR
 from google.agents.cli.scaffold.utils.language import get_project_version
 
@@ -73,7 +82,7 @@ def deploy_gke(
     dry_run: bool,
     service_name: str,
     session_type: str,
-) -> None:
+) -> str | None:
     """GKE deployment: single linear flow with conditional steps.
 
     When ``image`` is provided (CI/CD mode), skips terraform and docker build.
@@ -82,7 +91,8 @@ def deploy_gke(
     (AGENT_VERSION, any --env-vars, and APP_URL), and external IP steps.
 
     ``session_type`` selects which optional resources the targeted apply must
-    include; see ``_GKE_CLOUD_SQL_TARGETS``.
+    include; see ``_GKE_CLOUD_SQL_TARGETS``. Returns the service's internal URL
+    when its IP is known.
     """
     uses_cloud_sql = session_type == "cloud_sql"
     deploy_targets = list(_GKE_DEPLOY_TARGETS)
@@ -90,6 +100,17 @@ def deploy_gke(
         deploy_targets += _GKE_CLOUD_SQL_TARGETS
     _tools.require_tool("gcloud")
     _tools.require_tool("kubectl")
+    bare_adk = not image and is_bare_python_adk_dir(Path.cwd())
+    if bare_adk:
+        return _deploy_bare_adk_gke(
+            project=project,
+            region=region,
+            cluster_name=cluster_name or "adk-cluster",
+            env_var_changes=env_var_changes,
+            dry_run=dry_run,
+            service_name=service_name,
+        )
+
     cluster_name = cluster_name or service_name
 
     if not image:
@@ -121,7 +142,7 @@ def deploy_gke(
         click.echo("  Would run: kubectl set env ... AGENT_VERSION=... APP_URL=...")
         click.echo("  Would run: kubectl rollout status ...")
         report.raise_if_failed()
-        return
+        return None
 
     # Step 1: Targeted Terraform (local dev only)
     if not image:
@@ -265,6 +286,280 @@ def deploy_gke(
     click.echo(
         '      then use: agents-cli run --url http://localhost:8080 --mode a2a "Hello"'
     )
+    return env_var_map.get("APP_URL")
+
+
+_BARE_ADK_AR_REPO = "agents-cli"
+
+
+def _deploy_bare_adk_gke(
+    *,
+    project: str,
+    region: str,
+    cluster_name: str,
+    env_var_changes: KeyValueChanges,
+    dry_run: bool,
+    service_name: str,
+) -> None:
+    """Deploy a bare Python ADK folder to a shared/existing GKE cluster without Terraform."""
+    image = f"{region}-docker.pkg.dev/{project}/{_BARE_ADK_AR_REPO}/{service_name}:latest"
+    if dry_run:
+        report = validate_gke_deployment(
+            project=project,
+            region=region,
+            cluster_name=cluster_name,
+            image=None,
+            uses_cloud_sql=False,
+        )
+        click.echo(
+            f"  Would check/create GKE Autopilot cluster {cluster_name} in {project}/{region}"
+        )
+        click.echo(
+            f"  Would check/create Artifact Registry repo {_BARE_ADK_AR_REPO} in {project}/{region}"
+        )
+        click.echo(f"  Would stage bare ADK build context and build {image}")
+        click.echo(
+            f"  Would run: gcloud container clusters get-credentials {cluster_name} --region {region} --project {project}"
+        )
+        click.echo(
+            f"  Would run: kubectl apply -f <manifest> (Namespace, Deployment, Service in {service_name})"
+        )
+        click.echo(
+            f"  Would run: kubectl rollout status deployment/{service_name} -n {service_name} --timeout=600s"
+        )
+        report.raise_if_failed()
+        return
+
+    click.echo(f"\n🔑 Checking GKE cluster '{cluster_name}' in {project}/{region}...")
+    desc = run(
+        [
+            "gcloud",
+            "container",
+            "clusters",
+            "describe",
+            cluster_name,
+            "--region",
+            region,
+            "--project",
+            project,
+            "--format=value(name)",
+        ],
+        capture=True,
+        print_cmd=False,
+        check=False,
+    )
+    if desc.returncode != 0:
+        click.echo(
+            f"  Cluster '{cluster_name}' not found; creating Autopilot cluster (this can take several minutes)..."
+        )
+        run(
+            [
+                "gcloud",
+                "container",
+                "clusters",
+                "create-auto",
+                cluster_name,
+                "--region",
+                region,
+                "--project",
+                project,
+            ],
+            check_err_msg=f"Failed to create GKE Autopilot cluster '{cluster_name}'",
+        )
+
+    run(
+        [
+            "gcloud",
+            "container",
+            "clusters",
+            "get-credentials",
+            cluster_name,
+            "--region",
+            region,
+            "--project",
+            project,
+        ],
+        check_err_msg="Failed to get cluster credentials",
+    )
+
+    repo_desc = run(
+        [
+            "gcloud",
+            "artifacts",
+            "repositories",
+            "describe",
+            _BARE_ADK_AR_REPO,
+            "--location",
+            region,
+            "--project",
+            project,
+            "--format=value(name)",
+        ],
+        capture=True,
+        print_cmd=False,
+        check=False,
+    )
+    if repo_desc.returncode != 0:
+        click.echo(
+            f"\n📦 Creating Artifact Registry repo '{_BARE_ADK_AR_REPO}' in {region}..."
+        )
+        run(
+            [
+                "gcloud",
+                "artifacts",
+                "repositories",
+                "create",
+                _BARE_ADK_AR_REPO,
+                "--repository-format=docker",
+                "--location",
+                region,
+                "--project",
+                project,
+            ],
+            check_err_msg=f"Failed to create Artifact Registry repo '{_BARE_ADK_AR_REPO}'",
+        )
+
+    source_dir = Path.cwd()
+    env_var_map = dict(env_var_changes.updates)
+
+    if "AGENT_VERSION" not in env_var_map:
+        env_var_map["AGENT_VERSION"] = get_project_version(source_dir)
+    env_var_map.setdefault("ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", "false")
+    if "GOOGLE_API_KEY" not in env_var_map:
+        env_var_map.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "true")
+        env_var_map.setdefault("GOOGLE_CLOUD_PROJECT", project)
+        env_var_map.setdefault("GOOGLE_CLOUD_LOCATION", "global")
+
+    click.echo(
+        "📦 No Dockerfile found; staging a temporary ADK container build context..."
+    )
+    click.echo(f"\n🐳 Building container image: {image}")
+    with tempfile.TemporaryDirectory(prefix="acc-bare-adk-") as tmp_dir:
+        staging_dir = Path(tmp_dir)
+        stage_bare_adk_build_context(source_dir, staging_dir, _packaged_files(source_dir))
+        with contextlib.chdir(staging_dir):
+            _build_image_with_cloud_build(image=image, project=project)
+
+        manifest_docs = [
+            {
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {"name": service_name},
+            },
+            {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": service_name, "namespace": service_name},
+                "spec": {
+                    "replicas": 1,
+                    "selector": {"matchLabels": {"app": service_name}},
+                    "template": {
+                        "metadata": {"labels": {"app": service_name}},
+                        "spec": {
+                            "containers": [
+                                {
+                                    "name": service_name,
+                                    "image": image,
+                                    "ports": [{"containerPort": 8080}],
+                                    "env": [
+                                        {"name": k, "value": str(v)}
+                                        for k, v in sorted(env_var_map.items())
+                                    ],
+                                    "readinessProbe": {
+                                        "httpGet": {"path": "/list-apps", "port": 8080},
+                                        "initialDelaySeconds": 5,
+                                        "periodSeconds": 10,
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                },
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": service_name, "namespace": service_name},
+                "spec": {
+                    "type": "ClusterIP",
+                    "selector": {"app": service_name},
+                    "ports": [{"port": 8080, "targetPort": 8080}],
+                },
+            },
+        ]
+        manifest_path = staging_dir / "k8s-manifest.yaml"
+        manifest_path.write_text(
+            yaml.safe_dump_all(manifest_docs, sort_keys=False), encoding="utf-8"
+        )
+        click.echo("\n🔄 Applying Kubernetes manifests...")
+        run(
+            ["kubectl", "apply", "-f", str(manifest_path)],
+            check_err_msg="kubectl apply failed",
+        )
+
+    try:
+        run(
+            [
+                "kubectl",
+                "rollout",
+                "status",
+                f"deployment/{service_name}",
+                "-n",
+                service_name,
+                "--timeout=600s",
+            ],
+            check_err_msg="Rollout failed",
+        )
+    except click.ClickException:
+        _echo_rollout_diagnostics(service_name)
+        raise
+
+    click.echo("\n\n✅ GKE deployment complete!")
+    if "GOOGLE_API_KEY" not in env_var_map:
+        _grant_bare_adk_gke_vertex_ai_role(project=project, service_name=service_name)
+    click.echo(
+        f"   For local access: kubectl port-forward svc/{service_name} 8080:8080 -n {service_name}"
+    )
+
+
+def _grant_bare_adk_gke_vertex_ai_role(*, project: str, service_name: str) -> None:
+    """Best-effort grant of roles/aiplatform.user to the pod's Workload Identity."""
+    project_number = get_gcp_project_number(project)
+    if not project_number:
+        logging.warning(
+            "Could not resolve project number for %s — skipping Workload Identity "
+            "Vertex AI IAM binding.",
+            project,
+        )
+        return
+    member = (
+        f"principal://iam.googleapis.com/projects/{project_number}/locations/global/"
+        f"workloadIdentityPools/{project}.svc.id.goog/subject/ns/{service_name}/sa/default"
+    )
+    res = run(
+        [
+            "gcloud",
+            "projects",
+            "add-iam-policy-binding",
+            project,
+            f"--member={member}",
+            "--role=roles/aiplatform.user",
+            "--condition=None",
+        ],
+        capture=True,
+        print_cmd=False,
+        check=False,
+    )
+    if res.returncode == 0:
+        click.echo(f"   Granted roles/aiplatform.user to {member}")
+    else:
+        logging.warning(
+            "Could not grant roles/aiplatform.user to %s (run as project owner):\n"
+            "  gcloud projects add-iam-policy-binding %s --member=%s --role=roles/aiplatform.user --condition=None",
+            member,
+            project,
+            member,
+        )
 
 
 def list_gke_deployments() -> None:

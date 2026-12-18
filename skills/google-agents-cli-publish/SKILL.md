@@ -1,36 +1,44 @@
 ---
 name: google-agents-cli-publish
 description: >
-  Registers deployed agents in Gemini Enterprise and Agent Registry. Use
-  when the user wants to publish the agent to Gemini Enterprise (the
-  Console's Gemini app), register it over A2A from its agent card, or list,
-  update or remove agents and MCP servers in Agent Registry.
+  Publishes or registers deployed agents in Gemini Enterprise or Agent
+  Registry, for agents built with agents-cli on Google Cloud. Use when the user wants to publish
+  or register the agent in Gemini Enterprise (the Console's Gemini app),
+  register it over A2A with its agent card, register an agent in Agent Command Center (`hub add`),
+  or list, update or remove agents and MCP servers in Agent Registry. Not for
+  app stores or Gems made in the Gemini app. To deploy first, use google-agents-cli-deploy.
 metadata:
   author: Google
   license: Apache-2.0
-  version: 1.18.0
+  version: 2.0.0a1
   requires:
     bins:
       - agents-cli
     install: "uv tool install google-agents-cli"
 ---
 
-# Publish to Gemini Enterprise and Agent Registry
+# Publish to Gemini Enterprise, Agent Registry and ACC
 
 Run `agents-cli info` first: it prints the language and deployment target the sections below key off.
 
 Before checking the prerequisites, read the framework's skill for this stage: the skill the project's guidance file (`CLAUDE.md`, `GEMINI.md` or `AGENTS.md`) names. On ADK, call the Skill tool with `google-agents-cli-adk-code` and read its `references/adk-publish.md`. No Skill tool: read its `SKILL.md` directly (`../<skill-name>/` for a bundled skill, `.agents/skills/<skill-name>/` for an extension's).
 
-Optional, after a deploy: `agents-cli publish gemini` registers the agent with a Gemini Enterprise app (the Console now calls it a Gemini app). `publish gemini-enterprise` still works as a hidden alias. `agents-cli publish gemini --help` lists every flag and its env var. Not deployed yet: call the Skill tool with `google-agents-cli-deploy`.
+After a deploy, `agents-cli publish gemini` registers the agent with Gemini Enterprise. `publish gemini-enterprise` works as a hidden alias. `agents-cli publish gemini --help` lists every flag and its env var. Not deployed yet: call the Skill tool with `google-agents-cli-deploy`.
 
-Done when `publish` prints the registered agent and the user confirms it answers in the Gemini Enterprise app.
+Done when `publish` prints the registered agent and the user confirms it answers in Gemini Enterprise.
+
+## References
+
+| File | Read when |
+|---|---|
+| `references/register-in-command-center.md` | Registering or linking agents in Command Center (`hub add`, `hub link`) |
 
 ## Prerequisites
 
 1. The agent is deployed and reachable.
 2. The Gemini Enterprise app exists. Create it in the Console; `agents-cli publish gemini --list` shows the apps in the project.
 3. The agent is text-based. Live and voice agents have no A2A card and the app has no live transport.
-4. On Agent Runtime, `deployment_metadata.json` from `agents-cli deploy` is in the project.
+4. On Agent Runtime, `.agents-cli/deployment_metadata.json` (or legacy `deployment_metadata.json`) from `agents-cli deploy` is in the project.
 5. Your account has Discovery Engine Editor on the project that hosts the app.
 
 ## Agent Runtime
@@ -40,13 +48,13 @@ agents-cli publish gemini \
   --gemini-app-id projects/123456/locations/global/collections/default_collection/engines/my-app
 ```
 
-The command reads the runtime ID from `deployment_metadata.json` and picks the registration type from the metadata. Override with `--registration-type` or `--agent-runtime-id`. Without metadata, non-interactive mode needs `--registration-type`.
+The command reads the runtime ID from `.agents-cli/deployment_metadata.json` (falling back to root `deployment_metadata.json`) and picks the registration type from the metadata. Override with `--registration-type` or `--agent-runtime-id`. Without metadata, non-interactive mode needs `--registration-type`.
 
 On Agent Runtime the default type is `adk`: the Gemini app calls the engine through `:streamQuery`, with no agent card. It works only for a framework that declares the ADK runtime contract. Before you choose between `adk` and `a2a`, check the framework's skill: it says which one the agent supports there and which to prefer (on ADK, `adk-publish.md` prefers `adk`).
 
-## Cloud Run and GKE: A2A
+## Cloud Run: A2A
 
-Every scaffolded agent serves A2A, and A2A is the only registration type on Cloud Run and GKE. Pass the card URL; display name and description default to the card's `name` and `description`, and `--display-name` and `--description` override them.
+Every scaffolded agent serves A2A, and A2A is the only registration type on Cloud Run. Pass the card URL; display name and description default to the card's `name` and `description`, and `--display-name` and `--description` override them.
 
 ```bash
 agents-cli publish gemini \

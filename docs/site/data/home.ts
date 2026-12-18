@@ -79,7 +79,7 @@ export const journey: JourneyStage[] = [
     cards: [
       { who: 'you', text: 'Build a support agent that looks up orders.' },
       { who: 'agent', skill: 'scaffold', text: 'I created the project and wrote a <code>lookup_order</code> tool.' },
-      { who: 'term', text: '$ agents-cli create support-agent --agent adk_python --prototype\n> ✅ Success! Your agent project is ready.' },
+      { who: 'term', text: '$ agents-cli create support-agent --template adk_python --prototype\n> ✅ Success! Your agent project is ready.' },
       { who: 'agent', skill: 'ADK code', text: 'Adds a <code>lookup_order</code> tool.' },
     ],
     file: 'app/agent.py',

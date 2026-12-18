@@ -19,9 +19,23 @@ from dataclasses import dataclass
 
 import click
 
+from google.agents.cli._click import RemovedOption
+from google.agents.cli._defaults import DEFAULT_REGION
 from google.agents.cli._project import NESTED_CREATE_PARAMS
 
 from . import template
+
+
+def _reject_removed_bq_analytics_flag(
+    ctx: click.Context, _param: click.Parameter, value: bool | None
+) -> None:
+    if value is not None:
+        raise click.UsageError(
+            "`--bq-analytics` / `--no-bq-analytics` was removed in 2.0. "
+            "BigQuery Agent Analytics is now off by default and configured per "
+            "environment with `agents-cli observability enable --environment <env>`.",
+            ctx=ctx,
+        )
 
 
 @dataclass(frozen=True)
@@ -59,8 +73,8 @@ def shared_template_options(f: Callable) -> Callable:
     )(f)
     f = click.option(
         "--region",
-        help="GCP region for deployment (default: us-east1)",
-        default="us-east1",
+        help=f"GCP region for deployment (default: {DEFAULT_REGION})",
+        default=DEFAULT_REGION,
     )(f)
     f = click.option(
         "--auto-approve",
@@ -107,10 +121,14 @@ def shared_template_options(f: Callable) -> Callable:
         help="Name of the agent directory (overrides template default)",
     )(f)
     f = click.option(
-        "--bq-analytics",
-        is_flag=True,
-        help="Include BigQuery Agent Analytics Plugin for observability",
-        default=False,
+        "--bq-analytics/--no-bq-analytics",
+        "legacy_bq_analytics",
+        cls=RemovedOption,
+        default=None,
+        hidden=True,
+        expose_value=False,
+        callback=_reject_removed_bq_analytics_flag,
+        help="Removed: use `agents-cli observability enable --environment <env>` instead.",
     )(f)
     f = click.option(
         "--memory-bank",

@@ -212,7 +212,7 @@ func NewService(ctx context.Context) (session.Service, error) {
 
 // defaultAgentRuntimeLocation is the region Agent Runtime sessions default to
 // when the agent itself is deployed elsewhere.
-const defaultAgentRuntimeLocation = "us-central1"
+const defaultAgentRuntimeLocation = "{{cookiecutter.default_region}}"
 
 // vertexService builds an ADK vertexai session service against an existing Agent Runtime.
 func vertexService(ctx context.Context, engineName string) (session.Service, error) {

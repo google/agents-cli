@@ -13,7 +13,7 @@ agents-cli publish gemini \
   --gemini-app-id projects/123456/locations/global/collections/default_collection/engines/my-app
 ```
 
-- With `deployment_metadata.json` from `agents-cli deploy`, the runtime id and registration type are detected, so `--gemini-app-id` alone is enough.
+- With `.agents-cli/deployment_metadata.json` (or legacy `deployment_metadata.json`) from `agents-cli deploy`, the runtime id and registration type are detected, so `--gemini-app-id` alone is enough.
 - `--tool-description` applies to ADK registration only.
 - It needs the ADK `class_methods` contract on the engine, which deploy declares only when the framework is `google-adk` (`adk-deploy.md`).
 - A2A registration of an ADK agent on Agent Runtime works with `--registration-type a2a`, but the CLI warns: prefer ADK registration there.

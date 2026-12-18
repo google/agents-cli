@@ -29,22 +29,12 @@ from typing import NamedTuple
 import click
 import httpx
 import requests
-from a2a.client import ClientConfig
+from a2a.client.errors import A2AClientError
 from a2a.types import (
-    Message,
     Part,
-    Role,
     SendMessageRequest,
-    TaskArtifactUpdateEvent,
-    TaskState,
-    TaskStatus,
 )
-from a2a.utils.constants import (
-    AGENT_CARD_WELL_KNOWN_PATH,
-    PROTOCOL_VERSION_1_0,
-    VERSION_HEADER,
-    TransportProtocol,
-)
+from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 from google.protobuf.json_format import MessageToDict
 
 from google.agents.cli import _local_auth_check
@@ -55,7 +45,24 @@ from google.agents.cli._adk_client import (
     run_sse,
     stream_live_events,
 )
+from google.agents.cli._agent_transport import (
+    A2aReplyDeltaReader,
+    AgentCardNotFoundError,
+    AgentHttpError,
+    ReplyTooLargeError,
+    a2a_card_bases,
+    a2a_chunk_context_id,
+    a2a_chunk_status,
+    a2a_client_config,
+    a2a_failure_reason,
+    a2a_http_client,
+    a2a_message,
+    create_stream_query_session,
+    find_a2a_base,
+    stream_query_events,
+)
 from google.agents.cli._auth_hints import with_auth_hint
+from google.agents.cli._click import directory_option, preserve_cwd
 from google.agents.cli._modes import (
     MODE_A2A,
     MODE_ADK,
@@ -68,18 +75,12 @@ from google.agents.cli._project import (
     require_agent_directory,
 )
 from google.agents.cli._remote import (
-    build_agent_runtime_passthrough_url,
     build_remote_headers,
     is_legacy_agent_runtime_url,
-    parse_agent_runtime_service_url,
     resolve_agent_endpoints,
     validate_agent_runtime_url,
 )
-from google.agents.cli.run._a2a_pinning import (
-    OriginPinnedAuth,
-    create_pinned_client,
-    origin_of,
-)
+from google.agents.cli.run._a2a_pinning import create_pinned_client
 from google.agents.cli.run._error_text import clean_error_text
 from google.agents.cli.run._local_server import (
     SERVER_LOG_PATH,
@@ -136,6 +137,7 @@ def _resolve_dispatch_target(
     app_name: str | None,
     custom_headers: tuple[str, ...],
     *,
+    directory: Path | None = None,
     otel_to_cloud: bool = False,
     start_server: bool = False,
 ) -> _DispatchTarget:
@@ -157,7 +159,9 @@ def _resolve_dispatch_target(
         if app_name:
             resolved = app_name
         else:
-            chdir_project_root()
+            chdir_project_root(
+                directory
+            ) if directory is not None else chdir_project_root()
             cfg = read_project_config()
             require_agent_directory(cfg)
             resolved = cfg.app_name
@@ -168,7 +172,7 @@ def _resolve_dispatch_target(
             app_name=resolved,
         )
 
-    chdir_project_root()
+    chdir_project_root(directory) if directory is not None else chdir_project_root()
     cfg = read_project_config()
     require_agent_directory(cfg)
     resolved_app_name = app_name or cfg.app_name
@@ -241,18 +245,9 @@ def _print_local_server_banner(port: int, pid: int | None, *, keep_running: bool
         )
 
 
-def _handle_stop_server(ctx: click.Context, _param: click.Parameter, value: bool) -> None:
-    """Eager callback for ``--stop-server``: stop and exit before argument parsing."""
-    if not value:
-        return
-    chdir_project_root()
-    if stop_server(Path.cwd()):
-        ctx.exit(0)
-    raise click.ClickException("No local server is running.")
-
-
 @click.command("run")
-@click.argument("message")
+@click.argument("message", required=False, default=None)
+@directory_option(help="Agent project directory (defaults to current directory).")
 @click.option(
     "--url",
     default=None,
@@ -316,9 +311,6 @@ def _handle_stop_server(ctx: click.Context, _param: click.Parameter, value: bool
     "stop_server_flag",
     is_flag=True,
     default=False,
-    is_eager=True,
-    expose_value=False,
-    callback=_handle_stop_server,
     help="Stop the local background server and exit.",
 )
 @click.option(
@@ -338,8 +330,9 @@ def _handle_stop_server(ctx: click.Context, _param: click.Parameter, value: bool
     help="Print full JSON event payloads.",
 )
 def cmd_run(
-    message: str,
+    message: str | None,
     *,
+    directory: Path | None,
     url: str | None,
     mode: str | None,
     app_name: str | None,
@@ -347,6 +340,7 @@ def cmd_run(
     session_id: str | None,
     custom_headers: tuple[str, ...],
     start_server: bool,
+    stop_server_flag: bool,
     otel_to_cloud: bool,
     verbose: bool,
 ):
@@ -391,75 +385,91 @@ def cmd_run(
     listed in an 'Artifacts:' footer at the end of the response.
     File references returned by URI are not downloaded.
     """
-    if url and start_server:
-        logging.warning("--start-server has no effect when using --url.")
-    if url and otel_to_cloud:
-        logging.warning("--otel-to-cloud has no effect when using --url.")
+    with preserve_cwd():
+        if stop_server_flag:
+            chdir_project_root(
+                directory
+            ) if directory is not None else chdir_project_root()
+            if stop_server(Path.cwd()):
+                return
+            raise click.ClickException("No local server is running.")
 
-    target = _resolve_dispatch_target(
-        url=url,
-        mode=mode,
-        app_name=app_name,
-        custom_headers=custom_headers,
-        otel_to_cloud=otel_to_cloud,
-        start_server=start_server,
-    )
-    if url:
-        click.echo(f"Querying remote agent: {url} (mode: {target.mode})")
+        if message is None:
+            raise click.UsageError("Missing argument 'MESSAGE'.")
 
-    # A remote session lives on the deployed agent, so its resume command must
-    # repeat the routing/auth flags used here
-    # Local runs reuse the running server and need nothing extra.
-    resume_flags = _build_resume_flags(url, target.mode, app_name, custom_headers)
+        # Resolve caller-supplied --file paths before changing cwd into -C/project root.
+        resolved_files = tuple(str(Path(f).resolve()) for f in files)
 
-    # Only tear down a server this invocation started; a reused persistent
-    # server (e.g. from --start-server) is left running.
-    should_stop_server = not url and not start_server and target.started_server
+        if url and start_server:
+            logging.warning("--start-server has no effect when using --url.")
+        if url and otel_to_cloud:
+            logging.warning("--otel-to-cloud has no effect when using --url.")
 
-    # A session can only be resumed if it outlives this run. A remote session
-    # lives on the deployed agent; a local one lives in the local server's
-    # memory and survives only when that server persists (--start-server, or a
-    # reused already-running server). A one-off local server is torn down here,
-    # so its session is gone — advertise --start-server instead of a resume
-    # command that would 404.
-    keep_server = bool(url) or not should_stop_server
-    try:
-        _dispatch_query(
-            service_url=target.service_url,
-            message=message,
-            files=files,
-            headers=target.headers,
-            mode=target.mode,
-            app_name=target.app_name,
-            session_id=session_id,
-            verbose=verbose,
-            local_server=not url,
-            resume_flags=resume_flags,
-            keep_server=keep_server,
+        target = _resolve_dispatch_target(
+            url=url,
+            mode=mode,
+            app_name=app_name,
+            custom_headers=custom_headers,
+            directory=directory,
+            otel_to_cloud=otel_to_cloud,
+            start_server=start_server,
         )
-    except (
-        requests.ConnectionError,
-        requests.Timeout,
-        requests.exceptions.ChunkedEncodingError,
-        httpx.TransportError,
-    ) as exc:
-        if not url:
-            # The local server is unreachable or wedged — stop it (even one we
-            # reused) so a later retry starts a fresh one.
-            should_stop_server = True
+        if url:
+            click.echo(f"Querying remote agent: {url} (mode: {target.mode})")
+
+        # A remote session lives on the deployed agent, so its resume command must
+        # repeat the routing/auth flags used here
+        # Local runs reuse the running server and need nothing extra.
+        resume_flags = _build_resume_flags(url, target.mode, app_name, custom_headers)
+
+        # Only tear down a server this invocation started; a reused persistent
+        # server (e.g. from --start-server) is left running.
+        should_stop_server = not url and not start_server and target.started_server
+
+        # A session can only be resumed if it outlives this run. A remote session
+        # lives on the deployed agent; a local one lives in the local server's
+        # memory and survives only when that server persists (--start-server, or a
+        # reused already-running server). A one-off local server is torn down here,
+        # so its session is gone — advertise --start-server instead of a resume
+        # command that would 404.
+        keep_server = bool(url) or not should_stop_server
+        try:
+            _dispatch_query(
+                service_url=target.service_url,
+                message=message,
+                files=resolved_files,
+                headers=target.headers,
+                mode=target.mode,
+                app_name=target.app_name,
+                session_id=session_id,
+                verbose=verbose,
+                local_server=not url,
+                resume_flags=resume_flags,
+                keep_server=keep_server,
+            )
+        except (
+            requests.ConnectionError,
+            requests.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+            httpx.TransportError,
+        ) as exc:
+            if not url:
+                # The local server is unreachable or wedged — stop it (even one we
+                # reused) so a later retry starts a fresh one.
+                should_stop_server = True
+                raise click.ClickException(
+                    f"Lost the connection to the local server ({type(exc).__name__}). "
+                    f"Check {SERVER_LOG_PATH}; the next run starts a fresh server."
+                ) from exc
             raise click.ClickException(
-                f"Lost the connection to the local server ({type(exc).__name__}). "
-                f"Check {SERVER_LOG_PATH}; the next run starts a fresh server."
+                f"Could not reach remote agent at: {url}\n"
+                f"  {exc}\n"
+                "  Check that the URL is correct and the service is running."
             ) from exc
-        raise click.ClickException(
-            f"Could not reach remote agent at: {url}\n"
-            f"  {exc}\n"
-            "  Check that the URL is correct and the service is running."
-        ) from exc
-    finally:
-        if should_stop_server:
-            # cwd is the project root here (set by _resolve_dispatch_target).
-            stop_server(Path.cwd(), pid=target.server_pid)
+        finally:
+            if should_stop_server:
+                # cwd is the project root here (set by _resolve_dispatch_target).
+                stop_server(Path.cwd(), pid=target.server_pid)
 
 
 def _dispatch_query(
@@ -508,19 +518,8 @@ def _dispatch_query(
             keep_server=keep_server,
         )
     elif mode == MODE_A2A:
-        if is_legacy_agent_runtime_url(service_url):
-            location, runtime_resource = parse_agent_runtime_service_url(service_url)
-            service_url = build_agent_runtime_passthrough_url(location, runtime_resource)
-
-        # Probe the namespaced Python path first (when we have an app name),
-        # then fall back to the root card served by Go and the A2A spec.
-        a2a_bases = []
-        if app_name:
-            a2a_bases.append(f"{service_url}/a2a/{app_name}")
-        a2a_bases.append(service_url)
-
         _query_a2a(
-            a2a_bases=a2a_bases,
+            a2a_bases=a2a_card_bases(service_url, app_name),
             parts=build_a2a_parts(message, files),
             headers=headers,
             session_id=session_id,
@@ -926,24 +925,14 @@ def _query_adk_sse(
 def _create_agent_runtime_session(
     service_url: str, headers: dict, user_id: str = _CLI_USER_ID
 ) -> str:
-    resp = requests.post(
-        f"{service_url}:query",
-        headers=headers,
-        json={
-            "class_method": "async_create_session",
-            "input": {"user_id": user_id},
-        },
-        timeout=30,
-    )
-    if not resp.ok:
+    try:
+        return create_stream_query_session(service_url, headers, user_id=user_id)
+    except AgentHttpError as exc:
         raise click.ClickException(
-            f"Failed to create Agent Runtime session (HTTP {resp.status_code}):\n"
-            f"  {resp.text}"
-        )
-    session_id = resp.json().get("output", {}).get("id")
-    if not session_id:
-        raise click.ClickException("Agent Runtime returned a session with no ID.")
-    return session_id
+            f"Failed to create Agent Runtime session (HTTP {exc.status}):\n  {exc.body}"
+        ) from exc
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _query_legacy_agent_runtime_sse(
@@ -965,19 +954,6 @@ def _query_legacy_agent_runtime_sse(
     if not session_id:
         session_id = _create_agent_runtime_session(service_url, headers)
 
-    stream_url = f"{service_url}:streamQuery"
-
-    input_payload: dict = {
-        "user_id": _CLI_USER_ID,
-        "session_id": session_id,
-        "message": message,
-    }
-
-    payload = {
-        "class_method": "async_stream_query",
-        "input": input_payload,
-    }
-
     # Print user message
     user_text = (
         message
@@ -989,36 +965,35 @@ def _query_legacy_agent_runtime_sse(
     if user_text:
         click.echo(f"[user]: {user_text}")
 
-    with requests.post(
-        stream_url, headers=headers, json=payload, stream=True, timeout=120
-    ) as resp:
-        if not resp.ok:
-            hint = ""
-            if resp.status_code in (400, 404, 405, 500):
-                hint = (
-                    "\n  This agent may not support the ADK :streamQuery API."
-                    "\n  If this is an A2A agent, try --mode a2a instead."
-                )
-            raise click.ClickException(
-                f"Failed to query Agent Runtime (HTTP {resp.status_code}):\n"
-                f"  {resp.text}{hint}"
-            )
-        last_author = None
-        streamed = ""
-        shown_error = ""
-        artifacts: list[str] = []
-        rendered_any = False
-        for line in resp.iter_lines(decode_unicode=True):
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+    last_author = None
+    streamed = ""
+    shown_error = ""
+    artifacts: list[str] = []
+    rendered_any = False
+    try:
+        for event in stream_query_events(
+            service_url,
+            message,
+            headers,
+            user_id=_CLI_USER_ID,
+            session_id=session_id,
+        ):
             last_author, rendered, streamed, shown_error = _print_sse_event(
                 event, last_author, verbose, artifacts, streamed, shown_error=shown_error
             )
             rendered_any = rendered_any or rendered
+    except AgentHttpError as exc:
+        hint = ""
+        if exc.status in (400, 404, 405, 500):
+            hint = (
+                "\n  This agent may not support the ADK :streamQuery API."
+                "\n  If this is an A2A agent, try --mode a2a instead."
+            )
+        raise click.ClickException(
+            f"Failed to query Agent Runtime (HTTP {exc.status}):\n  {exc.body}{hint}"
+        ) from exc
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     click.echo()
     if not rendered_any:
@@ -1043,24 +1018,23 @@ def _query_a2a(
     ``{base}/.well-known/agent-card.json`` is used. If all candidates fail,
     an error is raised listing one line per path tried.
     """
-    failures: list[tuple[str, int, str]] = []  # [(path, status, error)]
-    for base in a2a_bases:
-        card_url = f"{base}{AGENT_CARD_WELL_KNOWN_PATH}"
-        resp = httpx.get(card_url, headers=headers, timeout=30)
-        if resp.status_code == 200:
-            asyncio.run(
-                _query_a2a_async(
-                    base,
-                    parts,
-                    headers,
-                    session_id=session_id,
-                    verbose=verbose,
-                    resume_flags=resume_flags,
-                    keep_server=keep_server,
-                )
+    try:
+        base = find_a2a_base(a2a_bases, headers)
+    except AgentCardNotFoundError as exc:
+        failures = exc.failures
+    else:
+        asyncio.run(
+            _query_a2a_async(
+                base,
+                parts,
+                headers,
+                session_id=session_id,
+                verbose=verbose,
+                resume_flags=resume_flags,
+                keep_server=keep_server,
             )
-            return
-        failures.append((card_url, resp.status_code, resp.text))
+        )
+        return
 
     detail = "\n".join(
         f"  HTTP {status} from {url}:\n    {text}" for url, status, text in failures
@@ -1072,24 +1046,6 @@ def _query_a2a(
     if any(status in (404, 405) for _, status, _ in failures):
         hint += "\n  If this is an ADK agent, try --mode adk instead."
     raise click.ClickException(f"Failed to fetch agent card:\n{detail}{hint}")
-
-
-# Final states that carry no reply. A canceled task is final too, and like a failed
-# one usually ends without an artifact, so it would otherwise print nothing.
-_A2A_FAILED_STATES = (
-    TaskState.TASK_STATE_FAILED,
-    TaskState.TASK_STATE_REJECTED,
-    TaskState.TASK_STATE_CANCELED,
-)
-
-
-def _a2a_failure_reason(status: TaskStatus) -> str | None:
-    """The agent's reason when an A2A task ended failed, rejected or canceled."""
-    if status.state not in _A2A_FAILED_STATES:
-        return None
-    reason = " ".join(p.text for p in status.message.parts if p.text)
-    state = TaskState.Name(status.state).removeprefix("TASK_STATE_").lower()
-    return reason or f"task {state}"
 
 
 async def _query_a2a_async(
@@ -1117,28 +1073,11 @@ async def _query_a2a_async(
     if user_text:
         click.echo(f"[user]: {user_text}")
 
-    req_headers = dict(headers)
-    # Note that on the 0.3 legacy compatibility path, this header gets overwritten,
-    # so including it should be safely backwards compatible.
-    req_headers.setdefault(VERSION_HEADER, PROTOCOL_VERSION_1_0)
-
-    # Headers ride on an origin-pinned auth rather than as client-wide defaults,
-    # which httpx would attach to every request no matter which host the agent
-    # card sends us to.
-    async with httpx.AsyncClient(
-        auth=OriginPinnedAuth(req_headers, origin_of(base_url)), timeout=120
-    ) as http_client:
-        config = ClientConfig(
-            httpx_client=http_client,
-            # INVARIANT: keep JSONRPC here. The a2a-sdk v0.3 compat transport is
-            # JSON-RPC only; dropping it silently breaks consuming v0.3 agents.
-            supported_protocol_bindings=[
-                TransportProtocol.JSONRPC,
-                TransportProtocol.HTTP_JSON,
-            ],
-        )
+    async with a2a_http_client(base_url, headers) as http_client:
         try:
-            a2a_client, redirected = await create_pinned_client(base_url, config)
+            a2a_client, redirected = await create_pinned_client(
+                base_url, a2a_client_config(http_client)
+            )
         except Exception as exc:
             raise click.ClickException(
                 f"Could not resolve an A2A agent at {base_url}: {exc}\n"
@@ -1154,12 +1093,7 @@ async def _query_a2a_async(
                 base_url,
             )
 
-        msg = Message(
-            message_id=str(uuid.uuid4()),
-            role=Role.ROLE_USER,
-            parts=parts,
-            context_id=session_id or "",
-        )
+        msg = a2a_message(parts, session_id)
 
         last_author = None
         response_session_id = None
@@ -1179,55 +1113,24 @@ async def _query_a2a_async(
                 _print_a2a_part(part, artifacts)
                 rendered_any = True
 
-        # Text printed so far, per artifact id.
-        printed: dict[str, str] = {}
+        reply_reader = A2aReplyDeltaReader()
+        try:
+            async for chunk in a2a_client.send_message(SendMessageRequest(message=msg)):
+                response_session_id = response_session_id or a2a_chunk_context_id(chunk)
+                _render_a2a_parts(reply_reader.parts_for_chunk(chunk))
+                status = a2a_chunk_status(chunk)
+                reason = a2a_failure_reason(status) if status is not None else None
+                if reason and not failure_shown:
+                    click.secho(with_auth_hint(f"\n[error]: {reason}"), fg="red")
+                    rendered_any = failure_shown = True
 
-        def _render_artifact_update(update: TaskArtifactUpdateEvent) -> None:
-            """Print an artifact chunk; a chunk that replaces printed text (no
-            append) prints only what it adds, so a reply streamed in deltas and
-            then sent whole shows once.
-            """
-            render_parts = list(update.artifact.parts)
-            artifact_id = update.artifact.artifact_id
-            shown = printed.get(artifact_id, "")
-            text = "".join(part.text for part in render_parts)
-            full = shown + text if update.append else text
-            printed[artifact_id] = full
-            if not update.append and shown and all(part.text for part in render_parts):
-                if full.startswith(shown):
-                    render_parts = [Part(text=full[len(shown) :])]
-                elif shown.endswith(full):
-                    # The whole reply can leave out what streamed before a tool call.
-                    render_parts = []
-            _render_a2a_parts(render_parts)
-
-        async for chunk in a2a_client.send_message(SendMessageRequest(message=msg)):
-            status = None
-            if chunk.HasField("artifact_update"):
-                if not response_session_id and chunk.artifact_update.context_id:
-                    response_session_id = chunk.artifact_update.context_id
-                _render_artifact_update(chunk.artifact_update)
-            elif chunk.HasField("task"):
-                if not response_session_id and chunk.task.context_id:
-                    response_session_id = chunk.task.context_id
-                for artifact in chunk.task.artifacts:
-                    _render_a2a_parts(list(artifact.parts))
-                status = chunk.task.status
-            elif chunk.HasField("status_update"):
-                if not response_session_id and chunk.status_update.context_id:
-                    response_session_id = chunk.status_update.context_id
-                status = chunk.status_update.status
-            elif chunk.HasField("message"):
-                _render_a2a_parts(list(chunk.message.parts))
-
-            reason = _a2a_failure_reason(status) if status is not None else None
-            if reason and not failure_shown:
-                click.secho(with_auth_hint(f"\n[error]: {reason}"), fg="red")
-                rendered_any = failure_shown = True
-
-            if verbose:
+                if verbose:
+                    click.echo()
+                    click.secho(str(chunk), dim=True)
+        except (ReplyTooLargeError, A2AClientError) as exc:
+            if last_author is not None:
                 click.echo()
-                click.secho(str(chunk), dim=True)
+            raise click.ClickException(f"The A2A call failed: {exc}") from exc
 
     click.echo()
     # Never let a run look like it silently succeeded: if nothing was rendered, say

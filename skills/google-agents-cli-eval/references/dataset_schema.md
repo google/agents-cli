@@ -1,9 +1,11 @@
 # Eval dataset schema
 
 - [Two kinds of dataset](#two-kinds-of-dataset)
+- [Dataset identity and native evalsets](#dataset-identity-and-native-evalsets)
 - [Types](#types)
 - [Single-turn case](#single-turn-case)
 - [Multi-turn and multi-agent case](#multi-turn-and-multi-agent-case)
+- [Per-case session ID and initial state](#per-case-session-id-and-initial-state)
 - [Per-case rubrics](#per-case-rubrics)
 - [Common mistakes](#common-mistakes)
 
@@ -12,9 +14,53 @@ The format is the Gemini platform eval SDK's `EvaluationDataset`. The authoritat
 ## Two kinds of dataset
 
 - Inference input, for `eval generate` and `eval run`: each case has either a top-level `prompt` (one user message), or `agent_data` whose turns end with a user message (prior turns are history; the agent answers the last one). You write these.
-- Grading input, for `eval grade`: complete traces with the agent's replies and tool calls. `eval generate` and `eval dataset synthesize` write these; you don't.
+- Grading input, for `eval grade`: complete traces with the agent's replies and tool calls. `eval generate` writes these; you don't.
 
 `eval generate` runs each case in a new session, all under one fixed user ID (`eval-cli-user`), several cases at a time (`--concurrency`). So user-scoped state (ADK: `user:` keys), memory and per-user files one case writes are visible to the others. Keep cases independent of that, and test memory across sessions in its own dataset run with `--concurrency 1`.
+
+## Dataset identity and native evalsets
+
+`eval run`, `eval generate`, and `eval dataset list` / `show` read two JSON layouts natively:
+
+1. **Standard `eval_cases` JSON** (below): optional top-level `dataset_id` (or `id`) sets the URL-safe ID, `name` sets the display name shown in Command Center and `eval dataset list`, and `description` describes the suite. If `dataset_id` is omitted, a URL-safe `name` or the filename stem becomes the ID.
+2. **Native `*.evalset.json`**: top-level `eval_set_id` (URL-safe ID), optional display `name` and `description`, and `eval_cases[]` where each case has:
+   - `eval_id`: case ID
+   - `conversation[]`: ordered turns, each with `user_content`, optional `invocation_id`, optional `final_response` (reference answer), optional `intermediate_data` (`tool_uses: [{"name", "args"}]` or `invocation_events`), and optional `rubrics` (`{"rubric_id", "rubric_content": {"text_property": "..."}}`)
+   - optional `session_input` (`app_name`, `user_id`, `session_id`, `state`) and `final_session_state`
+   - `conversation_scenario` (LLM text user simulator) runs over HTTP `/run_sse` (refused only with `--replay history`); `user_simulator_config.type: llm_audio` needs ADK's in-process evaluator.
+
+```json
+{
+  "eval_set_id": "support_suite",
+  "name": "Support Voice Suite",
+  "description": "Core single- and multi-turn support checks.",
+  "eval_cases": [
+    {
+      "eval_id": "lookup_order",
+      "conversation": [
+        {
+          "invocation_id": "turn_0",
+          "user_content": {"role": "user", "parts": [{"text": "Where is order 42?"}]},
+          "final_response": {"role": "model", "parts": [{"text": "Order 42 shipped yesterday."}]},
+          "intermediate_data": {"tool_uses": [{"name": "get_order", "args": {"order_id": "42"}}]}
+        }
+      ]
+    }
+  ]
+}
+```
+
+Verify discovery and canonical IDs with `agents-cli eval dataset list` and `agents-cli eval dataset show <dataset_id>`.
+
+### Dataset discovery paths
+
+By default, `eval dataset list` / `show` and Agent Command Center discover datasets in these locations (skipping `.git`, `.venv`, `node_modules`, `artifacts`, `.adk`, `.agents-cli`, and build caches):
+
+- All `*.json` files recursively under `tests/eval/datasets/` and `eval/datasets/` (supports nested `tests/eval/datasets/<agent>/*.json`).
+- Nested dataset `*.json` files recursively under `evals/` and `eval/` (such as `evals/<agent>/dataset.json`). Plain `*.json` files there must contain a top-level cases key (`eval_cases`, `evalCases`, `cases`, or `test_cases`); non-dataset configs or result files like `test_config.json`, `session_input.json`, or commented `tsconfig.json` are silently ignored.
+- All `*.evalset.json` and `*.test.json` files at the repo root and recursively under `<agent_directory>/`, `tests/`, `eval/`, `evals/`, `eval_sets/`, and `test_files/`.
+
+To configure extra dataset directories for both CLI and Agent Command Center, set `eval.dataset_dirs` (repo-relative paths) in `.agents-cli/manifest.yaml` (or `[tool.agents-cli.eval] dataset_dirs` in legacy `pyproject.toml`). You can also pass repeatable `--dataset-dir <path>` flags to `agents-cli eval dataset list` and `agents-cli eval dataset show` (relative paths are resolved against the current working directory).
 
 ## Types
 
@@ -29,8 +75,17 @@ EvalCase
 ├── reference: ResponseCandidate          # ground truth, for final_response_match
 ├── context: str | Content                # source text, for grounding
 ├── agent_data: AgentData                 # multi-turn trajectory
+├── session: Session                      # optional session_id, state, user_id, app_name
+├── session_id: str                       # top-level shorthand for session.session_id
+├── initial_state: dict[str, Any]         # top-level shorthand for session.state
 ├── rubric_groups: dict[str, RubricGroup] # per-case rubrics
 └── (extra fields allowed)                # for custom metrics
+
+Session
+├── session_id: str                       # fixed session ID (POST .../sessions body)
+├── state: dict[str, Any]                 # initial session state
+├── user_id: str                          # overrides default eval-cli-user
+└── app_name: str                         # ADK app name hint
 
 ResponseCandidate
 └── response: Content
@@ -107,6 +162,44 @@ In inference input, `eval generate` seeds every event's `state_delta` into the c
 ```
 
 As inference input, end `turns` on a user event.
+
+## Per-case session ID and initial state
+
+Set an explicit session ID or seed initial session state on any case when the agent keys state off `ctx.session.id` or reads session state keys at turn 0. Three forms are accepted and normalized into `session`:
+
+1. Top-level shorthand: `session_id` (non-empty string) and `initial_state` (JSON object).
+2. Canonical object: `session: {"session_id", "state", "user_id", "app_name"}`.
+3. ADK alias: `session_input` (or `sessionInput`).
+
+When multiple forms appear on the same case, `session.*` takes precedence over `session_input.*`, which takes precedence over top-level `session_id` and `initial_state` (state keys merge with the same precedence).
+
+```json
+{
+  "eval_cases": [
+    {
+      "eval_case_id": "claim_status_lookup",
+      "session_id": "claim-2026-0042",
+      "initial_state": {"claim_id": "CLM-42", "tier": "priority"},
+      "prompt": {"role": "user", "parts": [{"text": "What is the status of my claim?"}]}
+    },
+    {
+      "eval_case_id": "claim_with_user",
+      "session": {
+        "session_id": "claim-2026-0099",
+        "user_id": "adjuster-7",
+        "app_name": "claims_app",
+        "state": {"claim_id": "CLM-99"}
+      },
+      "prompt": {"role": "user", "parts": [{"text": "Summarize claim CLM-99."}]}
+    }
+  ]
+}
+```
+
+When `session_id` is set, `eval run` and `eval generate` create the session via `POST /apps/{app}/users/{user}/sessions` with `{"session_id": ..., "state": ..., "events": ...}` (values containing `/`, `\`, or control characters, or equal to `.` or `..`, are rejected). `agents-cli` never deletes existing sessions on the server:
+
+- When `session_id` is set without `user_id`, `agents-cli` scopes `user_id` per run, case, trial, and retry so `ctx.session.id` matches the requested ID while multi-trial runs stay parallel and re-runs never collide with existing sessions.
+- When both `user_id` and `session_id` are set, both are sent verbatim; if that session already exists on the server, HTTP 409 fails the case clearly without deleting server state.
 
 ## Per-case rubrics
 

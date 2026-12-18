@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from pathlib import Path, PureWindowsPath
 from typing import Literal, TypeAlias
 from urllib.parse import urlsplit
 
@@ -37,6 +39,51 @@ from google.agents.cli._releases import (
 
 # Installed without a trust prompt.
 _VERIFIED_REPOS = frozenset({"google/adk-recipes", *CLI_RELEASE_REPOS})
+
+FIRST_PARTY_REPO = AGENTS_CLI_REPO
+
+# Built-in public first-party extensions. Internal-only extensions attach dynamically
+# when `_internal` is bundled.
+PUBLIC_FIRST_PARTY_EXTENSIONS: frozenset[str] = frozenset({"claude", "langchain"})
+
+
+def first_party_extensions() -> frozenset[str]:
+    """Return known first-party extension shorthands for this build."""
+    from google.agents.cli._internal_loader import load_internal
+
+    internal = load_internal()
+    if internal is None:
+        return PUBLIC_FIRST_PARTY_EXTENSIONS
+    return PUBLIC_FIRST_PARTY_EXTENSIONS | internal.first_party_extensions()
+
+
+def first_party_extension_aliases() -> Mapping[str, str]:
+    """Return legacy first-party extension aliases mapped to their canonical name."""
+    from google.agents.cli._internal_loader import load_internal
+
+    internal = load_internal()
+    if internal is None:
+        return {}
+    return dict(internal.first_party_extension_aliases())
+
+
+def bundled_first_party_extensions() -> frozenset[str]:
+    """First-party extensions materialized from this build's bundled directory."""
+    from google.agents.cli._internal_loader import load_internal
+
+    internal = load_internal()
+    if internal is None:
+        return frozenset()
+    return frozenset(internal.first_party_extensions())
+
+
+def is_bundled_first_party_name(selector: str | None) -> bool:
+    """Return True when ``selector`` (or its canonical alias) is bundled locally."""
+    if not selector:
+        return False
+    canonical = first_party_extension_aliases().get(selector, selector)
+    return canonical in bundled_first_party_extensions()
+
 
 # "verified" is a repo in `_VERIFIED_REPOS` or a package in `_VERIFIED_PACKAGES`,
 # "first_party" any other repo in the `google` GitHub org.
@@ -70,7 +117,9 @@ _GIT_RANGE_HINT = "join versions and conditions with ',', e.g. '1.9' or '>=1.9,<
 _BARE_VERSION_RE = re.compile(r"[0-9]+(\.[0-9]+(\.[0-9]+|\.\*)?|\.\*)?")
 _VERSION_RANGE_RE = re.compile(r"~=|===?|!=|<=?|>=?")
 
-_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
+_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+)://")
+# Host-prefixed shorthand like `github.com/org/repo` (not a local path).
+_HOST_PREFIX_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/")
 
 
 class RefParseError(Exception):
@@ -156,6 +205,24 @@ def _repo_identity(url: str) -> str:
     return "/".join(parts[-2:])
 
 
+def _looks_like_local_path(base: str) -> bool:
+    """Return True when ``base`` is unambiguously a local filesystem path."""
+    if base in (".", "..", "~"):
+        return True
+    if base.startswith(("/", "./", "../", "~/")) or base.endswith("/"):
+        return True
+    if "\\" in base:
+        return True
+    if PureWindowsPath(base).drive:
+        return True
+    if base.count("/") <= 1 or _HOST_PREFIX_RE.match(base):
+        return False
+    # Known multi-segment GitHub repo subpaths (e.g. `google/agents-cli/extensions/...`)
+    # are deprecated remote template/extension specs, not local filesystem paths.
+    org_repo = "/".join(base.split("/")[:2]).lower()
+    return org_repo not in CLI_RELEASE_REPOS
+
+
 def parse_ref(raw: str, *, ref_override: str | None = None) -> ExtensionRef:
     """Parse an extension reference string into a structured ExtensionRef.
 
@@ -182,11 +249,20 @@ def parse_ref(raw: str, *, ref_override: str | None = None) -> ExtensionRef:
         path_part, selector = _split_selector(raw[len(LOCAL_PREFIX) :])
         if not path_part:
             raise RefParseError(f"local reference missing a path: {raw!r}.")
+        if path_part == "~" or path_part.startswith(("~/", "~\\")):
+            try:
+                local_path = str(Path(path_part).expanduser())
+            except RuntimeError as exc:
+                raise RefParseError(
+                    f"could not expand home directory in {raw!r}: {exc}"
+                ) from exc
+        else:
+            local_path = path_part
         return ExtensionRef(
             raw=raw,
             kind="local",
             tier="third_party",
-            upstream=path_part,
+            upstream=local_path,
             url=None,
             selector=selector,
             ref=ref_override,
@@ -197,14 +273,16 @@ def parse_ref(raw: str, *, ref_override: str | None = None) -> ExtensionRef:
 
 
 def _parse_repo(raw: str, ref_override: str | None) -> ExtensionRef:
-    base, selector = _split_selector(raw)
     if ref_override is not None and is_commit_sha(ref_override.strip()):
         ref_override = ref_override.strip()
 
-    # Checked before the org/repo shorthand: a URL contains slashes too, and
-    # would otherwise be silently mangled into one.
-    url = _as_git_url(base)
+    pre_selector = raw.split("#", 1)[0].strip()
+    # Check git URLs before local paths so `file:///...` and `https://a/b/c` stay git refs,
+    # and check local paths before validating `#selector` so Windows paths like `D:\repo#ext\sub`
+    # still surface the `local@` hint.
+    url = _as_git_url(pre_selector)
     if url is not None:
+        _, selector = _split_selector(raw)
         return ExtensionRef(
             raw=raw,
             kind="git",
@@ -215,6 +293,14 @@ def _parse_repo(raw: str, ref_override: str | None) -> ExtensionRef:
             ref=ref_override,
             version_range=None,
         )
+
+    if _looks_like_local_path(pre_selector):
+        raise RefParseError(
+            f"{raw!r} looks like a local path, not a GitHub 'owner/repo' shorthand. "
+            f"Did you mean 'local@{raw}'?"
+        )
+
+    base, selector = _split_selector(raw)
 
     if "/" in base:
         return ExtensionRef(

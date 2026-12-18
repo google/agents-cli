@@ -68,6 +68,7 @@ def validate_agent_runtime_deployment(
     update_only: bool,
     agent_identity: bool | None,
     identity_type_default: str,
+    allow_new_service_name: bool = False,
 ) -> ValidationReport:
     """Check what an Agent Runtime deploy needs, and print the results."""
     click.echo(_VALIDATION_HEADER)
@@ -95,6 +96,7 @@ def validate_agent_runtime_deployment(
             region=region,
             display_name=display_name,
             update_only=update_only,
+            allow_new_service_name=allow_new_service_name,
         )
         results.append(engine_result)
     # None when the engine lookup could not run.
@@ -150,7 +152,12 @@ def validate_agent_runtime_deployment(
 
 
 def _check_target_engine(
-    *, project: str, region: str, display_name: str, update_only: bool
+    *,
+    project: str,
+    region: str,
+    display_name: str,
+    update_only: bool,
+    allow_new_service_name: bool = False,
 ) -> tuple[CheckResult, str | None, bool]:
     """Find the engine the deploy will update, with the deploy's own lookup.
 
@@ -162,7 +169,13 @@ def _check_target_engine(
     def check() -> CheckResult:
         client = AgentPlatformClient(project=project, location=region)
         try:
-            agents = _resolve_target_agent(client, display_name)
+            agents = _resolve_target_agent(
+                client,
+                display_name,
+                project=project,
+                location=region,
+                allow_new_service_name=allow_new_service_name,
+            )
         except click.ClickException as exc:
             code = _transient_api_error_code(exc)
             if code is None:

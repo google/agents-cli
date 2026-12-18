@@ -134,7 +134,7 @@
     host.innerHTML = "";
     host.classList.add("lc-transcript");
     const head = htmlEl("div", { class: "lc-transcript__head" });
-    head.appendChild(htmlEl("span", { class: "lc-transcript__title" }, "$ agents-cli playground · root_agent"));
+    head.appendChild(htmlEl("span", { class: "lc-transcript__title" }, "$ agents-cli ui · root_agent"));
     const status = htmlEl("span", { class: "lc-transcript__status" }, "Idle");
     head.appendChild(status);
     const body = htmlEl("div", { class: "lc-transcript__body" });
@@ -355,7 +355,7 @@
     {
       key: "bq",
       q: "Log agent events (model calls, tool use) to BigQuery?",
-      help: "Optional, but you'll want it in production for analytics and replay.",
+      help: "On by default for ADK. Cheap at typical volume, and you'll want it in production for analytics and replay.",
       options: [
         { v: "yes", l: "Yes" },
         { v: "no",  l: "No" },
@@ -416,12 +416,12 @@
       const c = state;
       const lines = [
         "agents-cli create outage-recovery-bot \\",
-        "  --agent adk_python \\",
+        "  --template adk_python \\",
       ];
       lines.push("  --deployment-target " + c.target + " \\");
       if (c.session !== "in_memory") lines.push("  --session-type " + c.session + " \\");
       if (c.cicd !== "skip") lines.push("  --cicd-runner " + c.cicd + " \\");
-      lines.push(c.bq === "yes" ? "  --bq-analytics" : "  --auto-approve");
+      lines.push(c.bq === "yes" ? "  --auto-approve" : "  --auto-approve \\\n  --no-bq-analytics");
       cmdCode.textContent = lines.join("\n");
 
       // Crude file-count estimate using the deltas we know about.
@@ -1041,7 +1041,7 @@
     host.innerHTML = "";
     host.classList.add("lc-transcript", "lc-playground");
     const head = htmlEl("div", { class: "lc-transcript__head" });
-    head.appendChild(htmlEl("span", { class: "lc-transcript__title" }, "$ agents-cli playground · root_agent"));
+    head.appendChild(htmlEl("span", { class: "lc-transcript__title" }, "$ agents-cli ui · root_agent"));
     const counter = htmlEl("span", { class: "lc-mono lc-muted" }, "0/" + PLAYGROUND_TURNS.length);
     head.appendChild(counter);
     const body = htmlEl("div", { class: "lc-transcript__body" });

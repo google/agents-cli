@@ -27,11 +27,17 @@ import click
 from rich.prompt import Prompt
 
 from google.agents.cli import _tools
+from google.agents.cli._click import directory_option, is_set_on_command_line
 from google.agents.cli._output import Console, configure_logging
 from google.agents.cli._project import (
+    DEPLOYMENT_METADATA_RELPATH,
+    EXTENSIONS_RELPATH,
+    MANIFEST_RELPATH,
     ProjectConfig,
     find_project_config,
     find_project_root,
+    has_manifest,
+    uses_legacy_config_layout,
 )
 from google.agents.cli.extension._deprecation import move_template_if_deprecated
 
@@ -45,8 +51,8 @@ from ..utils.backup import make_backup_pre_apply_hook
 from ..utils.cli_options import InteractionMode
 from ..utils.eval_migration import migrate_legacy_evalsets, warn_legacy_eval_config
 from ..utils.file_categories import FILE_CATEGORIES, categorize_file
-from ..utils.generation_metadata import metadata_to_cli_args
-from ..utils.language import get_language_config
+from ..utils.generation_metadata import metadata_to_cli_args, with_bq_writer
+from ..utils.language import format_command_for_platform, get_language_config
 from ..utils.merge import (
     MergeResult,
     copy_file,
@@ -69,6 +75,7 @@ from ..utils.upgrade import (
     update_acli_metadata,
 )
 from ..utils.version import get_current_version
+from .create import fallback_project_name
 
 console = Console()
 
@@ -193,13 +200,21 @@ def _run_force_upgrade(
         template_project = output_dir / project_name
         rendered_sha = _read_rendered_base_template_sha(template_project)
 
+        legacy_layout = uses_legacy_config_layout(project_dir)
         overwrite: list[str] = []
         protected: list[str] = []
         for relative_path in sorted(collect_all_files([template_project])):
             category = categorize_file(relative_path, agent_directory)
             template_file = template_project / relative_path
             project_file = project_dir / relative_path
-            if category not in ("scaffolding", "user_content"):
+            normalized_rel = relative_path.replace("\\", "/")
+            if legacy_layout and normalized_rel in (
+                MANIFEST_RELPATH,
+                EXTENSIONS_RELPATH,
+                DEPLOYMENT_METADATA_RELPATH,
+            ):
+                protected.append(relative_path)
+            elif category not in ("scaffolding", "user_content"):
                 protected.append(relative_path)
             elif not project_file.exists():
                 overwrite.append(relative_path)
@@ -216,7 +231,7 @@ def _run_force_upgrade(
         display_dependency_changes(dep_resolutions)
 
         extension_entries = pending_template_extensions(project_dir, template_project)
-        display_extension_changes(extension_entries)
+        display_extension_changes(extension_entries, project_dir=project_dir)
 
         _warn_force_mode_risks(agent_directory, agent_file)
 
@@ -277,9 +292,12 @@ def _run_force_upgrade(
         )
 
         if wrote_dependencies:
+            install_cmd = format_command_for_platform(
+                get_language_config(language)["install_command_name"]
+            )
             console.print()
             console.print(
-                "[dim] Dependencies updated — run [bold]agents-cli install[/bold] "
+                f"[dim] Dependencies updated — run [bold]{install_cmd}[/bold] "
                 "to install the new versions.[/dim]"
             )
         console.print()
@@ -295,6 +313,9 @@ def _run_force_upgrade(
     type=click.Path(exists=True, path_type=pathlib.Path),
     default=".",
     required=False,
+)
+@directory_option(
+    help="Project directory to upgrade (defaults to current directory). Cannot be combined with PROJECT_PATH."
 )
 @click.option(
     "--dry-run",
@@ -330,6 +351,7 @@ def _run_force_upgrade(
 def upgrade(
     project_path: pathlib.Path,
     *,
+    directory: pathlib.Path | None = None,
     dry_run: bool,
     auto_approve: bool,
     interactive: bool,
@@ -346,6 +368,13 @@ def upgrade(
     template and keeps agent code and config files. It never removes dependencies
     or files the new template dropped.
     """
+    if directory is not None:
+        if is_set_on_command_line("project_path"):
+            raise click.UsageError(
+                "Pass either -C/--directory or a positional PROJECT_PATH, not both."
+            )
+        project_path = directory
+
     if debug:
         configure_logging(logging.DEBUG)
         console.print("[dim]Debug mode enabled[/dim]")
@@ -427,16 +456,25 @@ def upgrade(
         )
 
     # Get project name and CLI args from metadata
-    project_name = metadata.project_name or project_dir.name
+    project_name = metadata.project_name or fallback_project_name(project_dir)
     agent_directory = metadata.agent_directory or "app"
     old_base_template, new_pinned_sha = _resolve_upgrade_pins(
         metadata, moved_base_template, old_version, force=force
     )
-    cli_args = metadata_to_cli_args(
-        dataclasses.replace(metadata, base_template=moved_base_template)
+    cli_args = with_bq_writer(
+        metadata_to_cli_args(
+            dataclasses.replace(metadata, base_template=moved_base_template)
+        ),
+        project_dir,
+        agent_directory,
     )
-    old_cli_args = metadata_to_cli_args(
-        dataclasses.replace(metadata, base_template=old_base_template),
+    old_cli_args = with_bq_writer(
+        metadata_to_cli_args(
+            dataclasses.replace(metadata, base_template=old_base_template),
+            target_version=old_version,
+        ),
+        project_dir,
+        agent_directory,
         target_version=old_version,
     )
 
@@ -581,7 +619,7 @@ def _resolve_upgrade_pins(
 
 
 def _read_rendered_base_template_sha(template_project: pathlib.Path) -> str | None:
-    if not (template_project / "agents-cli-manifest.yaml").is_file():
+    if not has_manifest(template_project):
         return None
     rendered = find_project_config(template_project)
     return rendered.base_template_sha if rendered is not None else None

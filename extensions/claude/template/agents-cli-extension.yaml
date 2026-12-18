@@ -36,11 +36,3 @@ commands:
     playground:
       run: ["uv", "run", "python", "scripts/unsupported.py", "playground"]
       description: Unsupported for Claude agents (the SDK has no local dev UI).
-
-    eval.dataset:
-      run: ["uv", "run", "python", "scripts/unsupported.py", "eval dataset"]
-      description: Unsupported for Claude agents (needs an ADK agent to introspect).
-
-    eval.optimize:
-      run: ["uv", "run", "python", "scripts/unsupported.py", "eval optimize"]
-      description: Unsupported for Claude agents (needs an ADK agent to introspect).

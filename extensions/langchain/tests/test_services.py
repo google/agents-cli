@@ -274,7 +274,12 @@ class TestA2AThreadAndLifespanWiring:
         )
 
         asyncio.run(executor.execute(fake_ctx, FakeEventQueue()))
-        assert seen_configs == [{"configurable": {"thread_id": "ctx-thread-42"}}]
+        assert seen_configs == [
+            {
+                "configurable": {"thread_id": "ctx-thread-42"},
+                "metadata": {"session_id": "ctx-thread-42"},
+            }
+        ]
 
         seen_configs.clear()
         unthreaded_task = types.SimpleNamespace(id="task-99", context_id=None)
@@ -283,7 +288,12 @@ class TestA2AThreadAndLifespanWiring:
             current_task=unthreaded_task,
         )
         asyncio.run(executor.execute(unthreaded_ctx, FakeEventQueue()))
-        assert seen_configs == [{"configurable": {"thread_id": "task-99"}}]
+        assert seen_configs == [
+            {
+                "configurable": {"thread_id": "task-99"},
+                "metadata": {"session_id": "task-99"},
+            }
+        ]
 
     def test_lifespan_preserves_custom_store_when_fallback_active(self, monkeypatch):
         fast_api_path = _EXTENSION_DIR / "app/fast_api_app.py"

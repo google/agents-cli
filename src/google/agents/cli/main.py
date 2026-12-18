@@ -31,11 +31,17 @@ from typing import TYPE_CHECKING
 
 import click
 
-from google.agents.cli import _telemetry
+from google.agents.cli import _activity, _telemetry
 from google.agents.cli.__init__ import __version__
-from google.agents.cli._click import LazyGroup, patch_source_in_help
+from google.agents.cli._click import (
+    INVOCATION_ID_META_KEY,
+    STARTUP_CHECKS_META_KEY,
+    VERSION_BANNER_SHOWN_META_KEY,
+    LazyGroup,
+    normalize_cli_token,
+    patch_source_in_help,
+)
 from google.agents.cli._project import is_project_moved
-from google.agents.cli._runner import DISABLE_OVERRIDES_ENV
 
 # Type-only: nothing under `extension.` may be imported at module scope. A run
 # that bypasses overrides (AGENTS_CLI_DISABLE_OVERRIDES=1 — set for any command
@@ -70,6 +76,7 @@ class _MainGroup(LazyGroup):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._extensions_applied = False
+        self._extension_set: ExtensionSet | None = None
         self._extended_groups: set[LazyGroup] = set()
 
     def list_commands(self, ctx):
@@ -84,9 +91,10 @@ class _MainGroup(LazyGroup):
         if self._extensions_applied:
             return
         self._extensions_applied = True
-        # Extension modules are imported here (not at module top) so a bypassed run
-        # (AGENTS_CLI_DISABLE_OVERRIDES=1, e.g. an override re-entering the CLI)
-        # never loads the extension discovery code.
+        # Extension modules and _runner stay lazy so `import google.agents.cli.main`
+        # stays within its startup budget.
+        from google.agents.cli._runner import DISABLE_OVERRIDES_ENV
+
         if os.environ.get(DISABLE_OVERRIDES_ENV) == "1":
             return
 
@@ -125,6 +133,7 @@ class _MainGroup(LazyGroup):
         if not extension_set.commands:
             return
 
+        self._extension_set = extension_set
         for name, resolved in extension_set.commands.items():
             self._install(name, resolved)
             self._mirror_onto_aliases(name, resolved, extension_set)
@@ -132,7 +141,7 @@ class _MainGroup(LazyGroup):
     def _mirror_onto_aliases(
         self, dotted: str, resolved: ResolvedCommand, extension_set: ExtensionSet
     ) -> list[str]:
-        """Apply an override of `group.sub` to other registrations of the same command.
+        """Apply an override of `group...sub` to other registrations of the same command.
 
         `create` and `scaffold create` are two registrations of one command
         (identical `module:obj` target), so overriding the canonical
@@ -140,33 +149,45 @@ class _MainGroup(LazyGroup):
         group follow the same rule: an override of `publish.gemini-enterprise`
         also takes over `publish.gemini`, and vice versa. The pairing is derived
         from the registry rather than hardcoded, so it can't rot when a command
-        moves — and no extra modules are imported to work it out: the parent
-        group is already loaded by the subcommand install above.
+        moves, and no extra modules are imported to work it out: parent groups
+        are already loaded by the subcommand install above.
         """
         if "." not in dotted:
             return []
-        group_name, sub_name = dotted.split(".", 1)
-        # Already imported by the subcommand install, so this is a cache hit.
-        parent = self._load_builtin(group_name)
-        if not isinstance(parent, LazyGroup):
-            return []
+        parts = dotted.split(".")
+        parent: LazyGroup | None = self
+        for segment in parts[:-1]:
+            if not isinstance(parent, LazyGroup):
+                return []
+            loaded = self._load_lazy_child(parent, segment)
+            if not isinstance(loaded, LazyGroup):
+                return []
+            parent = loaded
+        sub_name = parts[-1]
         entry = parent._lazy_commands.get(sub_name)
         if entry is None:
             return []
+        prefix = ".".join(parts[:-1])
         siblings = [
-            f"{group_name}.{name}"
+            f"{prefix}.{name}"
             for name, (target, _short_help) in parent._lazy_commands.items()
             if target == entry[0] and name != sub_name
         ]
-        top_level = [
-            name
-            for name, (target, _short_help) in self._lazy_commands.items()
-            if target == entry[0]
-        ]
+        top_level = (
+            [
+                name
+                for name, (target, _short_help) in self._lazy_commands.items()
+                if target == entry[0]
+            ]
+            if len(parts) == 2
+            else []
+        )
+        from google.agents.cli.extension._reserved import is_reserved_command
+
         mirrored: list[str] = []
         for alias in siblings + top_level:
-            # Skip aliases an extension claimed itself — that override wins.
-            if alias in extension_set.commands:
+            # Skip aliases an extension claimed itself (that override wins) or reserved commands.
+            if alias in extension_set.commands or is_reserved_command(alias):
                 continue
             if self._install(alias, resolved):
                 mirrored.append(alias)
@@ -175,13 +196,13 @@ class _MainGroup(LazyGroup):
     def _builtin_names(self) -> set[str]:
         return set(self._lazy_commands) | set(self.commands)
 
-    def _load_builtin(self, name: str):
+    def _load_lazy_child(self, group: LazyGroup, name: str):
         import importlib
 
-        loaded = self.commands.get(name)
+        loaded = group.commands.get(name)
         if loaded is not None:
             return loaded
-        entry = self._lazy_commands.get(name)
+        entry = group._lazy_commands.get(name)
         if entry is None:
             return None
         module_path, attr = entry[0].split(":")
@@ -191,8 +212,11 @@ class _MainGroup(LazyGroup):
             logging.warning("Could not load built-in %r for override check: %s", name, e)
             return None
 
+    def _load_builtin(self, name: str):
+        return self._load_lazy_child(self, name)
+
     def _install(self, name: str, resolved: ResolvedCommand) -> bool:
-        """Install one command; dotted names (group.sub) target a subcommand."""
+        """Install one command; dotted names (`group.sub` / `group.sub.leaf`) target a leaf."""
         if "." in name:
             return self._install_subcommand(name, resolved)
         return self._install_top_level(name, resolved)
@@ -262,40 +286,66 @@ class _MainGroup(LazyGroup):
         )
         return True
 
+    def _is_own_hub_hook(self, dotted: str, resolved: ResolvedCommand) -> bool:
+        """A known hook of the extension itself, which also contributes `hub.<name>`."""
+        from google.agents.cli.extension._hub_hooks import is_hub_hook_declaration
+
+        name = resolved.extension_name
+        runner = (
+            self._extension_set.commands.get(f"hub.{name}")
+            if self._extension_set
+            else None
+        )
+        return (
+            is_hub_hook_declaration(dotted, name)
+            and runner is not None
+            and runner.extension_name == name
+        )
+
     def _install_subcommand(self, dotted: str, resolved: ResolvedCommand) -> bool:
         parts = dotted.split(".")
-        if len(parts) != 2:
+        if self._is_own_hub_hook(dotted, resolved):
+            # A declaration only: `hub.<name>` is the command that runs the hook.
+            return False
+        if len(parts) < 2 or not all(parts):
             logging.warning(
-                "Extension %r: only single-level subcommand overrides "
-                "(group.sub) are supported in v1; skipping %r.",
+                "Extension %r: invalid subcommand path %r; skipping %r.",
                 resolved.extension_name,
+                dotted,
                 dotted,
             )
             return False
-        group_name, sub_name = parts
-        if group_name not in self._builtin_names():
-            logging.warning(
-                "Extension %r: parent command %r is not a built-in; skipping %r.",
-                resolved.extension_name,
-                group_name,
-                dotted,
-            )
-            return False
-        parent = self._load_builtin(group_name)
-        if not isinstance(parent, LazyGroup):
-            logging.warning(
-                "Extension %r: %r is not a command group; skipping %r.",
-                resolved.extension_name,
-                group_name,
-                dotted,
-            )
-            return False
+
+        parent: LazyGroup = self
+        for idx, segment in enumerate(parts[:-1]):
+            known = set(parent._lazy_commands) | set(parent.commands)
+            prefix = ".".join(parts[: idx + 1])
+            if segment not in known:
+                logging.warning(
+                    "Extension %r: parent command %r is not a built-in; skipping %r.",
+                    resolved.extension_name,
+                    prefix,
+                    dotted,
+                )
+                return False
+            child = self._load_lazy_child(parent, segment)
+            if not isinstance(child, LazyGroup):
+                logging.warning(
+                    "Extension %r: %r is not a command group; skipping %r.",
+                    resolved.extension_name,
+                    prefix,
+                    dotted,
+                )
+                return False
+            parent = child
+
+        sub_name = parts[-1]
         sub_known = sub_name in parent._lazy_commands or sub_name in parent.commands
         if resolved.contribution.kind == "override" and not sub_known:
             logging.warning(
                 "Extension %r: %r has no subcommand %r; skipping.",
                 resolved.extension_name,
-                group_name,
+                ".".join(parts[:-1]),
                 sub_name,
             )
             return False
@@ -306,10 +356,20 @@ class _MainGroup(LazyGroup):
                 dotted,
             )
             return False
+        if sub_known and isinstance(self._load_lazy_child(parent, sub_name), click.Group):
+            logging.warning(
+                "Extension %r cannot override command group %r; override a "
+                "subcommand instead (e.g. %s.<sub>); skipping %r.",
+                resolved.extension_name,
+                dotted,
+                dotted,
+                dotted,
+            )
+            return False
         self._extended_groups.add(parent)
         parent.add_override(
             sub_name,
-            self._synthesize(resolved, leaf=sub_name, display=f"{group_name} {sub_name}"),
+            self._synthesize(resolved, leaf=sub_name, display=" ".join(parts)),
             resolved.extension_name,
             resolved.first_party,
         )
@@ -321,6 +381,7 @@ class _MainGroup(LazyGroup):
         for group in self._extended_groups:
             group.clear_overrides()
         self._extended_groups.clear()
+        self._extension_set = None
         self._extensions_applied = False
 
     def invoke(self, ctx: click.Context) -> None:
@@ -350,7 +411,8 @@ class _MainGroup(LazyGroup):
 
             exit_code = e.exit_code
             error_class = _telemetry.error_class_of(e)
-            click.echo(f"agents-cli v{__version__}", err=True)
+            if not ctx.meta.get(VERSION_BANNER_SHOWN_META_KEY):
+                click.echo(f"agents-cli v{__version__}", err=True)
             _print_is_project_moved_tip()
             print_click_exception(e)
             ctx.exit(e.exit_code)
@@ -366,22 +428,38 @@ class _MainGroup(LazyGroup):
         except Exception as exc:
             exit_code = 1
             error_class = _telemetry.error_class_of(exc)
-            click.echo(f"agents-cli v{__version__}", err=True)
+            if not ctx.meta.get(VERSION_BANNER_SHOWN_META_KEY):
+                click.echo(f"agents-cli v{__version__}", err=True)
             _print_is_project_moved_tip()
             traceback.print_exc()
             ctx.exit(1)
         finally:
+            duration_ms = int((time.monotonic() - started) * 1000)
             _telemetry.record_invocation(
                 ctx,
                 exit_code,
-                int((time.monotonic() - started) * 1000),
+                duration_ms,
                 error_class,
+                invocation_id=ctx.meta.get(INVOCATION_ID_META_KEY),
             )
+            _activity.record_end(ctx, exit_code, duration_ms, error_class)
 
 
-@click.group(cls=_MainGroup)
+def _run_startup_checks() -> None:
+    from google.agents.cli._skills_check import check_skills_version
+    from google.agents.cli.scaffold.utils.version import display_update_message
+
+    display_update_message()
+    check_skills_version()
+
+
+@click.group(
+    cls=_MainGroup,
+    context_settings={"token_normalize_func": normalize_cli_token},
+)
 @click.version_option(version=__version__, prog_name="agents-cli")
-def main():
+@click.pass_context
+def main(ctx: click.Context):
     """Agents CLI — Agent Development Lifecycle toolchain.
 
     Build, evaluate, and deploy ADK agents with a single unified CLI.
@@ -391,7 +469,7 @@ def main():
       agents-cli setup                 Install skills to your coding agent
       agents-cli create my-agent -i    Create a new agent project interactively
       agents-cli create my-agent -y    Create with defaults (adk_python, agent_runtime)
-      agents-cli playground            Start the local playground
+      agents-cli ui                    Open Agent Command Center
       agents-cli eval run              Run agent inference and grade the traces
       agents-cli scaffold enhance .    Add deployment/CI-CD to a project
       agents-cli deploy                Deploy the agent
@@ -402,12 +480,11 @@ def main():
         os.environ["CLOUDSDK_CORE_DISABLE_PROMPTS"] = "1"
 
     from google.agents.cli._output import configure_logging
-    from google.agents.cli._skills_check import check_skills_version
-    from google.agents.cli.scaffold.utils.version import display_update_message
 
     configure_logging()
-    display_update_message()
-    check_skills_version()
+    # Deferred to leaf-command invocation so `--help` / `--version` at any
+    # level never trigger update or skills checks.
+    ctx.meta[STARTUP_CHECKS_META_KEY] = _run_startup_checks
 
 
 # Setup commands
@@ -443,9 +520,14 @@ main.add_lazy_command(
 
 # Dev commands
 main.add_lazy_command(
+    "ui",
+    "google.agents.cli.dev.cmd_playground:cmd_ui",
+    "Open Agent Command Center.",
+)
+main.add_lazy_command(
     "playground",
     "google.agents.cli.dev.cmd_playground:cmd_playground",
-    "Start the local agent playground.",
+    "(Deprecated) Start the local agent playground (use `agents-cli ui --playground`).",
 )
 main.add_lazy_command(
     "run",
@@ -468,21 +550,12 @@ main.add_lazy_command(
     "Build the agent binary.",
     experiment="build_command",
 )
-# Agent Command Center; `acc` and `cc` are short aliases kept out of --help.
-for _name in ("command-center", "acc", "cc"):
-    main.add_lazy_command(
-        _name,
-        "google.agents.cli.command_center.cmd_command_center:cmd_command_center",
-        "Start Agent Command Center (experimental).",
-        experiment="command_center",
-        hidden=_name != "command-center",
-    )
 
 # Data commands
 main.add_lazy_command(
     "data-ingestion",
     "google.agents.cli.data.cmd_data_ingestion:cmd_data_ingestion",
-    "Removed: RAG is now a clone-and-study recipe.",
+    "(Deprecated) Removed: RAG is now a clone-and-study recipe.",
 )
 
 # Eval commands
@@ -499,6 +572,11 @@ main.add_lazy_command(
     "Deploy the agent.",
 )
 main.add_lazy_command(
+    "deployments",
+    "google.agents.cli.deployments.cmd_deployments_group:deployments_group",
+    "Inspect deployed agents, revisions, traces, and logs.",
+)
+main.add_lazy_command(
     "publish",
     "google.agents.cli.publish.cmd_publish_group:publish_group",
     "Publish agents to various targets.",
@@ -511,11 +589,34 @@ main.add_lazy_command(
     "Provision infrastructure for your agent project.",
 )
 
+main.add_lazy_command(
+    "observability",
+    "google.agents.cli.observability.cmd_observability_group:observability_group",
+    "Manage per-environment agent observability backends (BigQuery Agent Analytics).",
+)
+main.add_lazy_command(
+    "telemetry",
+    "google.agents.cli.telemetry.cmd_telemetry:telemetry_group",
+    "Manage CLI usage telemetry consent.",
+)
+
 # Extension commands
 main.add_lazy_command(
     "extension",
     "google.agents.cli.extension.cmd_extension_group:extension_group",
     "Manage agents-cli extensions (experimental).",
+)
+
+# ACC backend
+main.add_lazy_command(
+    "hub",
+    "google.agents.cli.hub.cmd_hub_group:hub_group",
+    "The background server behind ACC.",
+)
+main.add_lazy_command(
+    "sources",
+    "google.agents.cli.hub.sources.cmd_sources:sources_group",
+    "Inspect and set up data source readiness.",
 )
 
 # Info command

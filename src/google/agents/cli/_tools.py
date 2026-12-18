@@ -19,20 +19,12 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 from functools import cache
 from pathlib import Path
 
 import click
 
 _tool_paths: dict[str, str] = {}
-
-# Matches ANSI escape sequences (CSI/SGR), used to scrub any residual color
-# codes from captured subprocess output. We disable color at the source via
-# NO_COLOR/FORCE_COLOR, but strip defensively in case the tool emits them anyway
-# (e.g. on Windows PowerShell, where embedded escapes have caused error lines
-# to render as the previous line's color — see b/525049570).
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 
 _GCLOUD_RELATIVE_PATH = (
     Path("Google") / "Cloud SDK" / "google-cloud-sdk" / "bin" / "gcloud.cmd"
@@ -161,79 +153,112 @@ def require_tool(name: str, install_hint: str = "") -> str:
     return path
 
 
-# Where `agents-cli setup` fetches the bundled skills from.
+# Where `agents-cli setup` fetches skills from when no bundled skills dir is found.
 DEFAULT_SKILLS_SOURCE = "https://github.com/google/agents-cli"
 
-# Markers in `npx skills` output: the arrow before an install path, and the
-# rail drawn along the left edge of its result boxes.
-_PATH_ARROW = "→".encode()
-_BOX_RAIL = "│".encode()
+_NODE_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)")
+
+# Offline/fail-fast defaults for npx skills so offline or broken registries
+# don't hang for minutes retrying. Users can override any of these explicitly.
+_NPX_ENV_DEFAULTS = {
+    "npm_config_prefer_offline": "true",
+    "npm_config_fetch_retries": "1",
+    "npm_config_fetch_retry_mintimeout": "2000",
+    "npm_config_fetch_retry_maxtimeout": "5000",
+    "DISABLE_TELEMETRY": "1",
+}
 
 
-def run_npx_skills(args: list[str]):
+def _find_on_path(name: str) -> str | None:
+    path = shutil.which(name)
+    if path is None and is_windows():
+        path = shutil.which(name, path=_get_cleaned_path())
+    return path
+
+
+def check_npx_skills_ready(
+    min_node: tuple[int, int] = (22, 20),
+) -> tuple[bool, str | None]:
+    """Check whether ``npx`` and a compatible Node.js version are available.
+
+    ``skills@1.11.0`` requires Node.js 22.20+ (older Node 20 crashes with
+    ``Map.groupBy is not a function``). Returns ``(True, None)`` when ready,
+    or ``(False, reason)`` otherwise.
+    """
+    from google.agents.cli._runner import run_resolved
+    from google.agents.cli._skills_check import SKILLS_NPX_PACKAGE
+
+    if _find_on_path("npx") is None:
+        return (False, "npx is not on PATH")
+
+    node_path = _find_on_path("node")
+    if node_path is None:
+        return (False, "node is not on PATH")
+
+    try:
+        proc = run_resolved(
+            [node_path, "--version"],
+            resolve_executable=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except (subprocess.SubprocessError, OSError, ToolNotExecutableError):
+        return (False, "could not determine Node.js version")
+
+    if proc.returncode != 0:
+        return (False, "could not determine Node.js version")
+
+    raw = (proc.stdout or "").strip()
+    match = _NODE_VERSION_RE.match(raw)
+    if not match:
+        return (False, f"could not parse Node.js version ({raw or 'empty'})")
+
+    major, minor = int(match.group(1)), int(match.group(2))
+    if (major, minor) < min_node:
+        return (
+            False,
+            f"Node.js {raw} found; {SKILLS_NPX_PACKAGE} requires Node.js "
+            f"{min_node[0]}.{min_node[1]}+",
+        )
+    return (True, None)
+
+
+def run_npx_skills(args: list[str], *, timeout: int = 120):
     """Run an npx skills command, streaming output in real-time.
 
     Always starts with ``["npx", "-y", SKILLS_NPX_PACKAGE]`` and appends
     the additional ``args`` provided.
 
     Raises:
-        click.ClickException: If the npx process exits non-zero.
+        click.ClickException: If the npx process exits non-zero or times out.
     """
-    from google.agents.cli._runner import popen_resolved, run_resolved
+    from google.agents.cli._runner import run_resolved
     from google.agents.cli._skills_check import SKILLS_NPX_PACKAGE
 
     full_args = ["npx", "-y", SKILLS_NPX_PACKAGE, *args]
     click.secho(f"  ▸ {shlex.join(full_args)}", fg="cyan", dim=True)
 
+    env = os.environ.copy()
+    # On Windows, os.environ.copy() is a case-sensitive dict with uppercased keys.
+    windows = is_windows()
+    existing = {k.lower() for k in env} if windows else env
+    for key, value in _NPX_ENV_DEFAULTS.items():
+        if (key.lower() if windows else key) not in existing:
+            env[key] = value
+
     try:
-        # skills@1.5.9 lists a copied skill's path once per coding agent, so
-        # with --workspace the same "→ path" line repeats for every agent
-        # sharing .agents/skills (b/567853687). Newer releases fix that but
-        # bring back google/agents-cli#59, so collapse the repeats here. Only
-        # for "add": it never prompts (always -y), while other commands such as
-        # "update" can show prompts that break when stdout is a pipe.
-        if args[0] == "add":
-            with popen_resolved(
-                full_args, stdout=subprocess.PIPE, env=_npx_color_env()
-            ) as process:
-                _copy_without_repeated_paths(
-                    process.stdout, click.get_binary_stream("stdout")
-                )
-            if process.returncode:
-                raise subprocess.CalledProcessError(process.returncode, full_args)
-        else:
-            run_resolved(full_args, check=True, encoding="utf-8", errors="replace")
+        run_resolved(
+            full_args,
+            check=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=timeout,
+        )
+    except click.ClickException:
+        raise
     except Exception as e:
         raise click.ClickException("Error running npx skills") from e
-
-
-def _npx_color_env():
-    """Return an environment that keeps npx colors when its stdout is a pipe."""
-    env = os.environ.copy()
-    # Not on Windows, where re-emitted escapes can render wrongly (b/525049570).
-    if os.name != "nt" and sys.stdout.isatty() and "NO_COLOR" not in env:
-        env.setdefault("FORCE_COLOR", "1")
-    return env
-
-
-def _copy_without_repeated_paths(source, out):
-    """Copy ``source`` to ``out``, dropping consecutive duplicate path lines."""
-    previous = None
-    pending = b""
-    while chunk := source.read1(4096):
-        *lines, pending = (pending + chunk).split(b"\n")
-        for line in lines:
-            if _PATH_ARROW in line and line == previous:
-                continue
-            out.write(line + b"\n")
-            previous = line
-        # Flush partial lines (spinner frames) right away, but hold back a
-        # partial box line so it can still be compared once complete.
-        if pending and _BOX_RAIL not in pending:
-            out.write(pending)
-            pending = b""
-            previous = None
-        out.flush()
-    if pending:
-        out.write(pending)
-        out.flush()

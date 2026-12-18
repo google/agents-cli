@@ -1,6 +1,6 @@
 # Migrate eval datasets
 
-If you started using Agents CLI before the eval commands were rebuilt around the [GenAI Eval SDK in Gemini platform](https://docs.cloud.google.com/gemini-enterprise-agent-platform/optimize/evaluation/agent-evaluation), you may have evaluation files under `tests/eval/evalsets/` using the older ADK `EvalSet` schema. The `agents-cli eval generate` command and related commands no longer read those files. This page walks through converting them to the new format.
+If you started using Agents CLI before the eval commands were rebuilt around the [GenAI Eval SDK in Gemini platform](https://docs.cloud.google.com/gemini-enterprise-agent-platform/optimize/evaluation/agent-evaluation), you may have evaluation files under `tests/eval/evalsets/` using the older ADK `EvalSet` schema. While Run Bundle mode (`eval run` and `eval generate --format bundle`) reads `*.evalset.json` directly, legacy mode (`--format legacy`) expects the newer `eval_cases` schema under `tests/eval/datasets/`. This page walks through converting legacy `*.evalset.json` files to that format.
 
 If your project doesn't have a `tests/eval/evalsets/` directory, you don't need to do anything.
 
@@ -16,7 +16,7 @@ If you'd rather do the conversion by hand, the rest of this page walks through t
 
 ## Why this changed
 
-The new eval commands (`eval run`, `eval generate`, `eval grade`, `eval dataset synthesize`, `eval compare`, `eval analyze`, `eval metric list`, `eval optimize`, `eval submit`, `eval results`) are built on the GenAI Eval SDK's `EvaluationDataset` / `EvalCase` types. Using the platform's own schema gives Agents CLI the Gemini platform evaluation features without converting between two data formats: built-in and custom metrics, LLM-as-judge grading, dataset synthesis, regression comparison, failure-mode analysis, and prompt optimization.
+The `eval_cases` format maps directly to the GenAI Eval SDK's `EvaluationDataset` / `EvalCase` types used by `--format legacy`, `eval analyze`, and `eval submit` (note: `eval dataset synthesize`, `eval optimize`, `eval submit`, and `eval results` are deprecated). In Run Bundle mode (`eval run` / `eval generate --format bundle`), `*.evalset.json` files are also supported directly alongside `eval_cases` JSON datasets.
 
 ---
 
@@ -29,7 +29,7 @@ The new eval commands (`eval run`, `eval generate`, `eval grade`, `eval dataset 
 | Default file | `basic.evalset.json` | `basic-dataset.json` |
 | Schema source | `google.adk.evaluation` | `agentplatform._genai.types.EvaluationDataset` |
 
-By default, `agents-cli eval generate` looks for `tests/eval/datasets/basic-dataset.json`. Use `--dataset PATH` to point at a different file.
+By default, `agents-cli eval run` and `agents-cli eval generate` look for `tests/eval/datasets/basic-dataset.json` (and Run Bundle mode also discovers `*.evalset.json` datasets). Use `--dataset PATH` to point at a different file.
 
 ---
 

@@ -111,8 +111,8 @@ resource "google_cloud_run_v2_service" "app" {
       image = "us-docker.pkg.dev/cloudrun/container/hello"
       resources {
         limits = {
-          cpu    = "1"
-          memory = "4Gi"
+          cpu    = "{{cookiecutter.default_cpu}}"
+          memory = "{{cookiecutter.default_memory}}"
         }
       }
 
@@ -189,11 +189,11 @@ resource "google_cloud_run_v2_service" "app" {
 {%- endif %}
 
     service_account                  = google_service_account.app_sa.email
-    max_instance_request_concurrency = 8
+    max_instance_request_concurrency = {{cookiecutter.default_concurrency}}
 
     scaling {
       min_instance_count = 1
-      max_instance_count = 10
+      max_instance_count = {{cookiecutter.default_max_instances}}
     }
 
     session_affinity = true

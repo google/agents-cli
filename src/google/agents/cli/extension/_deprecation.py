@@ -29,6 +29,7 @@ from google.agents.cli.extension._refs import (
     UNPINNED_REF,
     ExtensionRef,
     RefParseError,
+    is_bundled_first_party_name,
     parse_ref,
     with_version_range,
 )
@@ -53,6 +54,8 @@ def move_if_deprecated(
     so it is dropped. Without a pin, a shorthand gets the newest release, as it
     always has, and an ``org/repo`` or URL follows the default branch.
     """
+    if _stays_bundled_first_party(ref, pin=pin, recorded=recorded):
+        return ref
     path = _old_extension_path(ref)
     if path is None:
         return ref
@@ -69,6 +72,20 @@ def move_if_deprecated(
         moved = parse_ref(new_source, ref_override=pin)
     _warn_moved("Extension source", ref.raw, moved.raw)
     return moved
+
+
+def _stays_bundled_first_party(
+    ref: ExtensionRef, *, pin: str | None, recorded: str | None
+) -> bool:
+    """Internal bundled first-party shorthands materialize from the bundled copy."""
+    return (
+        ref.kind == "first_party"
+        and is_bundled_first_party_name(ref.selector)
+        and pin is None
+        and ref.ref is None
+        and ref.version_range is None
+        and (recorded is None or recorded == UNPINNED_REF)
+    )
 
 
 def _is_branch(recorded: str) -> bool:
@@ -93,6 +110,8 @@ def warn_if_installed_from_agents_cli_repo(
         ref = parse_ref(source)
     except RefParseError:
         # A source that does not parse names no repo, so it can't be the old one.
+        return
+    if _stays_bundled_first_party(ref, pin=None, recorded=None):
         return
     if _old_extension_path(ref) is None:
         return

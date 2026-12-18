@@ -22,7 +22,7 @@ agents-cli run "What's the weather like in Paris?" --url https://my-agent.run.ap
 
 In a LangChain project, prefix the command with `AGENTS_CLI_DISABLE_OVERRIDES=1`. See [First-party frameworks](extensions/first-party.md).
 
-To try prompts interactively, run `agents-cli playground`. In ADK templates it opens the ADK web UI at `localhost:8080`. The LangChain template runs the LangGraph dev server, and the Claude template has no playground.
+To try prompts interactively, run `agents-cli ui --playground` (or its deprecated alias `agents-cli playground`). In ADK Python and Go templates it opens Agent Command Center's Playground (pass `--fallback` to launch the standalone ADK web UI at `localhost:8080`); Java, Kotlin, and TypeScript projects automatically fall back to their standalone playground. The LangChain template runs the LangGraph dev server, and the Claude template has no playground.
 
 ---
 
@@ -52,7 +52,7 @@ agents-cli eval run
 
 ## How do I see which cases fail and why?
 
-The `eval run` command prints scores for each case, lists the failing metrics and cases under `Failures:` above its final `RESULT:` line, and writes `results_<timestamp>.json` and `.html` files to `artifacts/grade_results/`. Open the `.html` file for per-case scores and the judge's rationale for each metric.
+The `eval run` command prints scores for each case, lists the failing metrics and cases under `Failures:` above its final `RESULT:` line, and writes a Run Bundle under `artifacts/runs/<run_id>/` (inspectable in Agent Command Center or in `scores.jsonl`; `--format legacy` writes `results_<timestamp>.json` to `artifacts/grade_results/`). Open the Run Bundle in Agent Command Center (or read `comment` in `scores.jsonl`) for per-case scores and the judge's rationale for each metric.
 
 The failing metric points to the fix:
 
@@ -66,31 +66,31 @@ When 10 or more cases fail, cluster them into failure modes instead of reading e
 agents-cli eval analyze --eval-result artifacts/grade_results/results_<timestamp>.json
 ```
 
-The `--metric` flag accepts `multi_turn_task_success` and `multi_turn_tool_use_quality`. The CLI marks this command as experimental. To grade existing traces again without running the agent, use `agents-cli eval grade --traces artifacts/traces/`. See [Iterate on failures](evaluation.md#the-eval-fix-loop) for the full loop.
+The `--metric` flag accepts `multi_turn_task_success` and `multi_turn_tool_use_quality`. The CLI marks this command as experimental. To grade existing traces again without running the agent, use `agents-cli eval grade <run_id>` (or `agents-cli eval grade --traces artifacts/traces/` for legacy traces). See [Iterate on failures](evaluation.md#the-eval-fix-loop) for the full loop.
 
 ---
 
 ## How do I see what the agent did step by step?
 
-In the playground of an ADK template, the ADK web UI has a **Trace** tab. It groups traces by user message and shows the event, the model request, the model response, and a graph of the tool calls. See [Debugging with the Trace View](https://adk.dev/evaluate/#debugging-with-the-trace-view) in the ADK docs.
+In Agent Command Center (`agents-cli ui --playground`), open the **Traces** view for the agent (or pass `--fallback` to use the standalone ADK web UI's **Trace** tab). It groups traces by user message and shows the event, the model request, the model response, and a graph of the tool calls. See [Debugging with the Trace View](https://adk.dev/evaluate/#debugging-with-the-trace-view) in the ADK docs.
 
 For a deployed agent, Cloud Trace is on by default. Open **Trace > Trace explorer** in the Google Cloud console. ADK spans nest as `invoke_agent`, `call_llm`, and `execute_tool` (other frameworks emit their own span names), so you can check whether the agent called the tool you expected, how long it took, and where an error occurred. Spans carry no prompt or response text unless you turn on content capture. See [Cloud Trace](observability/cloud-trace.md#how-do-i-view-traces).
 
-To send traces from a local run to Cloud Trace, add `--otel-to-cloud` (ADK templates):
+To send traces from a standalone local ADK playground run to Cloud Trace, add `--fallback --otel-to-cloud` (ADK templates):
 
 ```bash
-agents-cli playground --otel-to-cloud
+agents-cli ui --playground --fallback --otel-to-cloud
 ```
 
 ---
 
 ## How do I confirm the fix and catch regressions?
 
-Change one thing, then rerun the whole dataset, not only the case you fixed. Compare the new results file with the previous one:
+Change one thing, then rerun the whole dataset, not only the case you fixed. Compare the new run with the previous one:
 
 ```bash
 agents-cli eval run
-agents-cli eval compare artifacts/grade_results/results_<before>.json artifacts/grade_results/results_<after>.json
+agents-cli eval compare <before_run_id> <after_run_id>
 ```
 
 The `eval compare` command prints the keys that changed between the two files, with a delta for numeric values. Check that the target metric improved and no other case dropped.

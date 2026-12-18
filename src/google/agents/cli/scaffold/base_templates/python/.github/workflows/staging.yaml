@@ -79,13 +79,15 @@ jobs:
 {%- endif %}
             --project {% raw %}${{ vars.STAGING_PROJECT_ID }}{% endraw %} \
             --region {% raw %}${{ vars.REGION }}{% endraw %} \
+            --environment staging \
+            --service-name {% raw %}${{ vars.SERVICE_NAME_STAGING || '{% endraw %}{{ cookiecutter.project_name | replace('_', '-') }}{% raw %}' }}{% endraw %} \
             --image {% raw %}${{ vars.REGION }}{% endraw %}-docker.pkg.dev/{% raw %}${{ vars.CICD_PROJECT_ID }}{% endraw %}/{% raw %}${{ vars.ARTIFACT_REGISTRY_REPO_NAME }}{% endraw %}/{% raw %}${{ vars.CONTAINER_NAME }}{% endraw %}:{% raw %}${{ github.sha }}{% endraw %} \
             --update-env-vars="OTEL_RESOURCE_ATTRIBUTES=service.version={% raw %}${{ github.sha }}{% endraw %}"
 
       - name: Fetch Staging Service URL
         id: fetch-url
         run: |
-          _STAGING_URL=$(gcloud run services describe {{cookiecutter.project_name}} \
+          _STAGING_URL=$(gcloud run services describe {% raw %}${{ vars.SERVICE_NAME_STAGING || '{% endraw %}{{ cookiecutter.project_name | replace('_', '-') }}{% raw %}' }}{% endraw %} \
             --region {% raw %}${{ vars.REGION }}{% endraw %} --project {% raw %}${{ vars.STAGING_PROJECT_ID }}{% endraw %} --format="value(status.url)")
           echo "_staging_url=${_STAGING_URL}" >> $GITHUB_OUTPUT
 
@@ -118,6 +120,7 @@ jobs:
 {%- endif %}
             --project {% raw %}${{ vars.STAGING_PROJECT_ID }}{% endraw %} \
             --region {% raw %}${{ vars.REGION }}{% endraw %} \
+            --environment staging \
             --cluster-name {% raw %}${{ vars.GKE_CLUSTER_NAME_STAGING }}{% endraw %} \
             --image {% raw %}${{ vars.REGION }}{% endraw %}-docker.pkg.dev/{% raw %}${{ vars.CICD_PROJECT_ID }}{% endraw %}/{% raw %}${{ vars.ARTIFACT_REGISTRY_REPO_NAME }}{% endraw %}/{% raw %}${{ vars.CONTAINER_NAME }}{% endraw %}:{% raw %}${{ github.sha }}{% endraw %} \
             --update-env-vars="OTEL_RESOURCE_ATTRIBUTES=service.version={% raw %}${{ github.sha }}{% endraw %}"
@@ -151,6 +154,8 @@ jobs:
 {%- endif %}
             --project {% raw %}${{ vars.STAGING_PROJECT_ID }}{% endraw %} \
             --region {% raw %}${{ vars.REGION }}{% endraw %} \
+            --environment staging \
+            --service-name {% raw %}${{ vars.SERVICE_NAME_STAGING || '{% endraw %}{{ cookiecutter.project_name | replace('_', '-') }}{% raw %}' }}{% endraw %} \
 {%- if not cookiecutter.agent_identity_enabled %}
             --service-account={% raw %}${{ vars.APP_SERVICE_ACCOUNT_STAGING }}{% endraw %} \
 {%- endif %}

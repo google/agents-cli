@@ -25,7 +25,12 @@ module don't load the rest of the SDK.
 from __future__ import annotations
 
 import functools
+import importlib.util
+import json
+import runpy
 import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -113,7 +118,7 @@ def _runtimes(client: AgentPlatformClient) -> Runtimes:
 
 # --- Eval ---------------------------------------------------------------------
 #
-# The SDK renders its evaluation and loss-analysis HTML reports, and lists its
+# The SDK renders its loss-analysis HTML report, and lists its
 # predefined metrics, only from private modules (b/512125999).
 
 
@@ -124,14 +129,18 @@ def supported_predefined_metrics() -> frozenset[str]:
     The public ``types.PrebuiltMetric`` loader drops the versions and adds legacy
     metrics, so it isn't a drop-in.
     """
+    # Read the file directly so agentplatform/__init__.py does not load aiplatform.
+    spec = importlib.util.find_spec("agentplatform")
+    if spec and spec.origin:
+        path = Path(spec.origin).with_name("_genai") / "_evals_constant.py"
+        try:
+            return frozenset(runpy.run_path(str(path))["SUPPORTED_PREDEFINED_METRICS"])
+        except (OSError, ImportError, KeyError):
+            pass  # layout changed: use the import below
+
     from agentplatform._genai._evals_constant import SUPPORTED_PREDEFINED_METRICS
 
     return frozenset(SUPPORTED_PREDEFINED_METRICS)
-
-
-def evaluation_html(eval_result_json: str) -> str:
-    """Render the SDK's HTML report for a serialized ``EvaluationResult``."""
-    return _visualization().get_evaluation_html(eval_result_json)
 
 
 def loss_analysis_html(loss_analysis_json: str) -> str:
@@ -140,8 +149,82 @@ def loss_analysis_html(loss_analysis_json: str) -> str:
 
 
 def dataset_rows(dataset: types.EvaluationDataset) -> list[dict[str, Any]]:
-    """Flatten a dataset into the per-case rows the HTML report displays."""
+    """Flatten a dataset into per-case rows for the results JSON."""
     return _visualization()._extract_dataset_rows(dataset)
+
+
+def install_eval_not_applicable_guard(
+    client: Any,
+    *,
+    is_not_applicable: Callable[[BaseException], bool],
+    explanation: str,
+    is_cancelled: Callable[[], bool] | None = None,
+    deadline_monotonic: float | None = None,
+    before_evaluate_request: Callable[[], None] | None = None,
+) -> None:
+    """Prevent retries when EvaluateInstances reports no applicable rubrics or is cancelled.
+
+    Both google-genai's ``BaseApiClient._retry`` and agentplatform's
+    ``_evals_metric_handlers._call_with_retry`` retry HTTP 500 responses.
+    Converting a matching ``:evaluateInstances`` error inside ``_request_once``
+    into an empty ``metricResults`` payload avoids both retry loops and the
+    SDK's error-traceback logging while leaving generic 500s retried.
+
+    When ``is_cancelled`` returns True or ``deadline_monotonic`` has elapsed,
+    raising a non-retryable ``RuntimeError`` stops ``_call_with_retry``
+    immediately and clamps in-flight socket timeouts to the remaining budget so
+    background SDK worker pools shut down cleanly.
+
+    ``before_evaluate_request`` runs before every ``:evaluateInstances``
+    attempt, retries included, so a caller can pace requests across clients.
+    """
+    from google.genai import _api_client as genai_api_client
+    from google.genai import errors as genai_errors
+
+    inner = getattr(client, "_client", client)
+    api_client = getattr(inner, "_api_client", None)
+    if not isinstance(api_client, genai_api_client.BaseApiClient):
+        return
+    if getattr(api_client, "_agents_cli_na_guard_installed", False):
+        return
+
+    # google-genai is unpinned: a renamed private method skips the guard instead of crashing eval.
+    orig_request_once = getattr(api_client, "_request_once", None)
+    if not callable(orig_request_once):
+        return
+
+    def _request_once_with_na_guard(
+        http_request: Any,
+        stream: bool = False,
+    ) -> Any:
+        if is_cancelled is not None and is_cancelled():
+            raise RuntimeError("Evaluation request cancelled after timeout.")
+        url = str(getattr(http_request, "url", ""))
+        if before_evaluate_request is not None and ":evaluateInstances" in url:
+            before_evaluate_request()
+            if is_cancelled is not None and is_cancelled():
+                raise RuntimeError("Evaluation request cancelled after timeout.")
+        if deadline_monotonic is not None:
+            remaining = deadline_monotonic - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Evaluation request cancelled after timeout.")
+            current_timeout = getattr(http_request, "timeout", None)
+            if current_timeout is None or remaining < current_timeout:
+                http_request.timeout = remaining
+        try:
+            return orig_request_once(http_request, stream)
+        except genai_errors.APIError as exc:
+            if (is_cancelled is not None and is_cancelled()) or (
+                deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+            ):
+                raise RuntimeError("Evaluation request cancelled after timeout.") from exc
+            if ":evaluateInstances" in url and is_not_applicable(exc):
+                body = json.dumps({"metricResults": [{"explanation": explanation}]})
+                return genai_api_client.HttpResponse({}, [body])
+            raise
+
+    api_client._request_once = _request_once_with_na_guard  # type: ignore[method-assign]
+    api_client._agents_cli_na_guard_installed = True  # type: ignore[attr-defined]
 
 
 def _visualization() -> Any:

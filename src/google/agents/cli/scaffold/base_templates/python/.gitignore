@@ -219,3 +219,6 @@ credentials*.json
 
 # Files `scaffold enhance` moved aside from a repo it adopted.
 /.agents-cli-original/
+
+# Local run state: agent_events hold prompts and tool results
+artifacts/agent_events/

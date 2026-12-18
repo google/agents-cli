@@ -30,7 +30,9 @@ import yaml
 
 
 def _deployment_target() -> str:
-    manifest = pathlib.Path("agents-cli-manifest.yaml")
+    manifest = pathlib.Path(".agents-cli/manifest.yaml")
+    if not manifest.exists():
+        manifest = pathlib.Path("agents-cli-manifest.yaml")
     if not manifest.exists():
         return ""
     data = yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}

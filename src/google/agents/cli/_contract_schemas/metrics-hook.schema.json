@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/google/agents-cli/main/schemas/metrics-hook.schema.json",
+  "title": "Extension Metrics Hook Output (hub <ext> metrics --json)",
+  "description": "What an extension's `hub.<name>.metrics` hook prints for `--window 24h|7d [--fleet F] --json`: the metrics it measures, their values per row and totals for the window, always as the signed-in person, so a person gets only the agents and totals the extension lets them see. `{}` means the extension has nothing here. `agents-cli hub metrics` and `agents-cli sources query` keep only what fits this schema: a bad metric, row, value or total is dropped and counted in one note per source, lists past their caps are cut with a note, and nothing a hook prints fails the read.",
+  "oneOf": [
+    {
+      "title": "Nothing here",
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    {
+      "$ref": "#/$defs/answer"
+    }
+  ],
+  "$defs": {
+    "metricId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "maxLength": 40,
+      "description": "Lowercase snake_case, unique within the answer. Sources that send the same id with the same unit and aggregate merge cleanly. Use the common ids where they fit (`spend` in usd for everything spent, `tokens`, `runs`), and another id for a part of it (Substrate's `run_spend`)."
+    },
+    "value": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1e15,
+      "description": "Finite, from 0 to 10^15 (core drops a value past it). In the metric's unit."
+    },
+    "basis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "enum": ["measured", "reported", "estimated", "unmeasured"]
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "caveats": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {"type": "string", "minLength": 1, "maxLength": 240}
+        }
+      }
+    },
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["window", "metrics", "rows"],
+      "properties": {
+        "window": {
+          "enum": ["1h", "6h", "1d", "24h", "7d", "30d"],
+          "description": "The window asked for with --window; an answer for another window is dropped."
+        },
+        "basis": {
+          "$ref": "#/$defs/basis",
+          "description": "Optional top-level measurement basis for source-query/v1 projection."
+        },
+        "metrics": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "label", "unit", "aggregate"],
+            "properties": {
+              "id": {"$ref": "#/$defs/metricId"},
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40,
+                "description": "Plain text on one line, at most 40 code points with no control, bidi or zero-width characters, such as Spend. ACC adds the window to a sum or avg metric's label."
+              },
+              "unit": {
+                "enum": [
+                  "usd",
+                  "tokens",
+                  "count",
+                  "seconds",
+                  "ms",
+                  "ratio",
+                  "agents",
+                  "bytes",
+                  "custom"
+                ]
+              },
+              "unit_label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "description": "Optional display unit label when unit is custom or needs clarification (for example req/s)."
+              },
+              "kind": {
+                "enum": ["count", "ratio", "percentile", "flow", "stock"],
+                "description": "Optional rollup kind; inferred from aggregate and unit when omitted."
+              },
+              "aggregate": {
+                "enum": ["sum", "latest", "avg"],
+                "description": "sum: the total over the window. latest: the reading now, whatever the window (a counter to date, a gauge). avg: the mean over the window. Only sum totals merge across sources."
+              },
+              "dimensions": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
+                  "maxLength": 64
+                },
+                "description": "Optional dimensions supported by this metric (such as agent, env, service, region)."
+              },
+              "caveats": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {"type": "string", "minLength": 1, "maxLength": 240}
+              }
+            }
+          }
+        },
+        "rows": {
+          "type": "array",
+          "maxItems": 500,
+          "description": "One entry per agent or resource row the person may see. Core stamps each with the extension and the fleet it asked about when projecting metrics/v1.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["values"],
+            "properties": {
+              "agent": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                "description": "The row's agent, as agents-list/v1 names it. Optional for non-agent external metrics."
+              },
+              "env": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                "description": "The row's env, when its agents-list/v1 row has one."
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "Optional human-readable label for non-agent resource rows."
+              },
+              "dimensions": {
+                "type": "object",
+                "propertyNames": {"pattern": "^[a-z][a-z0-9_.-]{0,63}$"},
+                "additionalProperties": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "description": "Optional open dimension key-value attributes (such as service or region)."
+              },
+              "values": {
+                "type": "object",
+                "propertyNames": {"$ref": "#/$defs/metricId"},
+                "additionalProperties": {"$ref": "#/$defs/value"},
+                "description": "By metric id; a metric the row has no value for is left out."
+              }
+            }
+          }
+        },
+        "totals": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/metricId"},
+          "additionalProperties": {"$ref": "#/$defs/value"},
+          "description": "The totals over what the person may see, by metric id, which may count more than the rows (a run no agent row shows). When a sum metric has none, core adds up its rows; a latest or avg metric then has no total."
+        },
+        "notes": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {"type": "string", "minLength": 1, "maxLength": 500}
+        }
+      }
+    }
+  }
+}

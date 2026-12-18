@@ -9,8 +9,8 @@
 .gcloudignore
 
 # Extensions are vendored into the repository and committed, but the deployed
-# agent never reads them: `agents-cli install` restores them from the pins in
-# agents-cli-extensions.yaml, and their code runs on the developer's machine.
+# agent never reads them: `agents-cli extension sync` restores them from the pins in
+# .agents-cli/extensions.yaml, and their code runs on the developer's machine.
 # Uploading them costs image size and ships their sources with the agent.
 /extensions/
 

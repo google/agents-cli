@@ -16,33 +16,54 @@
 
 from __future__ import annotations
 
+import contextlib
+import datetime
 import json
 import logging
 import os
 import sys
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
 import click
+import requests
 from google.genai import types as genai_types
 
 from google.agents.cli._adk_client import (
+    _RUN_SSE_TIMEOUT,
     DEFAULT_WS_PATH,
     create_session,
     fetch_app_info,
+    format_session_create_error,
     run_sse,
 )
 from google.agents.cli._agent_platform_types import types
+from google.agents.cli._click import directory_option
+from google.agents.cli._json_output import emit_result, json_output
 from google.agents.cli._modes import MODE_ADK, MODE_ADK_LIVE
 from google.agents.cli._output import Console
 from google.agents.cli._project import (
     ProjectConfig,
+    find_project_root,
     read_project_config,
     require_agent_directory,
     require_project_root,
 )
 from google.agents.cli._remote import build_remote_headers, resolve_agent_endpoints
-from google.agents.cli.eval import _live, _paths
+from google.agents.cli.eval import (
+    _bundle_writer,
+    _config,
+    _dataset_catalog,
+    _datasets,
+    _evalset_loader,
+    _labels,
+    _live,
+    _local_grader,
+    _paths,
+)
 from google.agents.cli.eval._events import (
     final_response_content_from_events,
     parse_content_event,
@@ -50,13 +71,50 @@ from google.agents.cli.eval._events import (
     strip_thought_signatures,
     to_adk_event_payload,
 )
+from google.agents.cli.eval.eval_utils import load_eval_dotenv
 from google.agents.cli.run._local_server import ensure_server, stop_server
 
-_DEFAULT_CONCURRENCY = min(32, (os.cpu_count() or 4))
+_DEFAULT_LOCAL_CONCURRENCY = min(8, (os.cpu_count() or 4))
+_DEFAULT_REMOTE_CONCURRENCY = min(32, (os.cpu_count() or 4))
+_DEFAULT_LOCAL_RETRIES = 1
+_DEFAULT_REMOTE_RETRIES = 0
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_local_url(url: str | None) -> bool:
+    if not url:
+        return True
+    host = (urlparse(url).hostname or "").lower()
+    return host in _LOOPBACK_HOSTS
+
+
+def default_concurrency(url: str | None = None) -> int:
+    """Default inference concurrency: conservative for local servers, higher for remote."""
+    if _is_local_url(url):
+        return _DEFAULT_LOCAL_CONCURRENCY
+    return _DEFAULT_REMOTE_CONCURRENCY
+
+
+def default_retries(url: str | None = None) -> int:
+    """Default read-timeout retries: 1 for local servers, 0 for remote --url."""
+    if _is_local_url(url):
+        return _DEFAULT_LOCAL_RETRIES
+    return _DEFAULT_REMOTE_RETRIES
+
+
+# Default agent app name in the local ADK URL path (/apps/<app-name>/...).
+_DEFAULT_APP_NAME = _bundle_writer.DEFAULT_APP_NAME
 
 # Fallback root-agent name for the rewrite_model_author_events rewrite
 # when /app-info is unavailable.
 _FALLBACK_ROOT_AGENT_NAME = "root_agent"
+
+EVAL_GENERATE_SCHEMA = "eval-generate/v1"
+
+
+def _called_from_eval_run() -> bool:
+    ctx = click.get_current_context(silent=True)
+    return ctx is not None and ctx.info_name == "run"
 
 
 def split_case_history(
@@ -160,6 +218,7 @@ def run_case(
     agents_map: dict[str, types.evals.AgentConfig],
     user_id: str = "eval-cli-user",
     live: bool,
+    turn_timeout: float | None = None,
 ) -> tuple[types.EvalCase, str | None]:
     """Run one eval case against a running ADK server.
 
@@ -182,20 +241,58 @@ def run_case(
     # ---- Default transport: POST /run_sse ----
     try:
         prior_events, user_message = split_case_history(case)
+        session_cfg = _dataset_catalog.normalize_case_session(
+            case.model_extra or {},
+            case_id=case.eval_case_id or "<unnamed>",
+        )
     except Exception as exc:
         return case, str(exc)
 
+    pinned_user_id = (
+        str(session_cfg["user_id"])
+        if session_cfg and session_cfg.get("user_id")
+        else None
+    )
+    requested_session_id = session_cfg.get("session_id") if session_cfg else None
+    initial_state = (
+        dict(session_cfg["state"])
+        if session_cfg and session_cfg.get("state") is not None
+        else None
+    )
+    if pinned_user_id is not None:
+        effective_user_id = pinned_user_id
+    elif requested_session_id is not None:
+        effective_user_id = f"{user_id}-{uuid.uuid4().hex[:8]}"
+    else:
+        effective_user_id = user_id
+
     try:
+        session_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "prior_events": [to_adk_event_payload(e) for e in prior_events] or None,
+        }
+        if initial_state is not None:
+            session_kwargs["state"] = initial_state
+        if requested_session_id is not None:
+            session_kwargs["session_id"] = requested_session_id
         session = create_session(
             base_url,
             app_name,
-            user_id,
-            headers=headers,
-            prior_events=[to_adk_event_payload(e) for e in prior_events] or None,
+            effective_user_id,
+            **session_kwargs,
         )
-        session_id = session["id"]
+        session_id = (
+            session.get("id") or requested_session_id
+            if requested_session_id is not None
+            else session["id"]
+        )
     except Exception as exc:
-        return case, f"Session create failed: {type(exc).__name__}: {exc}"
+        return case, format_session_create_error(
+            exc,
+            base_url=base_url,
+            user_id=effective_user_id,
+            session_id=requested_session_id,
+        )
     # Some servers answer 200 and drop the seeded events. Only an empty list
     # counts as dropped: a response without one can't be checked, and a
     # content-less state delta may be applied without being listed.
@@ -209,6 +306,9 @@ def run_case(
         )
 
     raw_events: list[dict] = []
+    effective_timeout = (
+        float(_RUN_SSE_TIMEOUT) if turn_timeout is None else float(turn_timeout)
+    )
     try:
         for event in run_sse(
             base_url,
@@ -218,9 +318,15 @@ def run_case(
                 exclude_none=True, by_alias=True, mode="json"
             ),
             headers=headers,
-            user_id=user_id,
+            user_id=effective_user_id,
+            timeout=effective_timeout,
         ):
             raw_events.append(event)
+    except requests.exceptions.ReadTimeout:
+        return case, (
+            f"/run_sse read timed out after {effective_timeout:g}s. "
+            "Retry with a higher --timeout or lower --concurrency."
+        )
     except Exception as exc:
         return case, f"/run_sse failed: {type(exc).__name__}: {exc}"
 
@@ -291,6 +397,7 @@ def _dispatch_cases(
     agents_map: dict[str, types.evals.AgentConfig],
     concurrency: int,
     live: bool,
+    turn_timeout: float | None = None,
 ) -> tuple[list[types.EvalCase], list[tuple[int, str]]]:
     """Run all eval_cases in parallel over the selected transport.
 
@@ -313,6 +420,7 @@ def _dispatch_cases(
             root_agent_name=root_agent_name,
             agents_map=agents_map,
             live=live,
+            turn_timeout=turn_timeout,
         )
         return index, merged_case, err
 
@@ -350,6 +458,7 @@ def _run_cases(
     concurrency: int,
     custom_headers: tuple[str, ...],
     live: bool,
+    turn_timeout: float | None = None,
 ) -> None:
     """Run inference against a running ADK server.
 
@@ -395,6 +504,7 @@ def _run_cases(
         agents_map=agents_map,
         concurrency=concurrency,
         live=live,
+        turn_timeout=turn_timeout,
     )
 
     n_cases = len(eval_cases)
@@ -447,16 +557,19 @@ def _print_failure_summary(
 
 
 @click.command("generate")
+@json_output
+@directory_option(help="Agent project directory.")
 @click.option(
+    "-d",
     "--dataset",
-    default=None,
+    "datasets",
+    multiple=True,
     help=(
-        "Path to a JSON dataset file of eval cases ready for inference. "
-        "Each case must provide one of: a top-level 'prompt' field "
-        "(single user message), or 'agent_data' whose turns end with a "
-        "user message (continued conversation; appends the next agent "
-        f"response). Defaults to '{' or '.join(_paths.DEFAULT_INPUT_DATASETS)}' "
-        "(the file scaffolded by `agents-cli create`)."
+        "Path to an ADK `*.evalset.json` or legacy JSON dataset file of eval cases "
+        "ready for inference. Repeatable in Run Bundle mode (emits one Run Bundle "
+        "per dataset sharing a batch_id). Defaults to "
+        f"'{' or '.join(_paths.DEFAULT_INPUT_DATASETS)}' "
+        "(the file scaffolded by `agents-cli scaffold create`)."
     ),
 )
 @click.option(
@@ -464,11 +577,9 @@ def _print_failure_summary(
     "-o",
     default=None,
     help=(
-        "Output path for the populated traces. If an existing directory "
-        "is given, a timestamped file is written inside it; otherwise the "
-        "value is treated as a file path. Defaults to a timestamped file "
-        f"under '{_paths.ARTIFACTS_DIR}/{_paths.TRACES_SUBDIR}/' so that "
-        "`agents-cli eval grade` can consume it directly."
+        "Output path. For Run Bundles, root directory under which `<run_id>/` is "
+        "written (defaults to `artifacts/runs/`). For legacy traces, output file "
+        "or directory (defaults to `artifacts/traces/traces_<ts>.json`)."
     ),
 )
 @click.option(
@@ -493,22 +604,107 @@ def _print_failure_summary(
 )
 @click.option(
     "--app-name",
-    default=None,
+    default=_DEFAULT_APP_NAME,
     help=(
         "Agent app name to use in the ADK URL path "
-        "(/apps/<app-name>/users/...). Only used when --url is set. "
-        "Defaults to the project's app name."
+        "(/apps/<app-name>/users/...). Only used when --url is set; "
+        "when omitted, auto-resolved from the evalset, local agent directory, "
+        "or the server's /list-apps (fallback: 'app')."
     ),
 )
 @click.option(
     "--concurrency",
     type=click.IntRange(min=1),
-    default=_DEFAULT_CONCURRENCY,
-    show_default="number of CPU cores",
+    default=None,
     help=(
         "Number of eval cases dispatched in parallel. Each case runs in its "
-        "own session. Defaults to min(32, number of CPU cores), falling back "
-        "to 4 if that cannot be determined."
+        f"own session. Defaults to {_DEFAULT_LOCAL_CONCURRENCY} for a local "
+        "server or min(32, CPU cores) for a remote --url."
+    ),
+)
+@click.option(
+    "--timeout",
+    "turn_timeout",
+    type=click.FloatRange(min=1.0),
+    default=None,
+    help=(
+        f"Seconds to wait for each /run_sse event before timing out "
+        f"(default: {_RUN_SSE_TIMEOUT}s)."
+    ),
+)
+@click.option(
+    "--retries",
+    type=click.IntRange(min=0),
+    default=None,
+    help=(
+        "Number of times to retry a trial in a fresh session on /run_sse read "
+        f"timeout (default: {_DEFAULT_LOCAL_RETRIES} for a local server, "
+        f"{_DEFAULT_REMOTE_RETRIES} for a remote --url; pass --retries 0 to disable)."
+    ),
+)
+@click.option(
+    "--case",
+    "case_filters",
+    multiple=True,
+    metavar="ID_OR_GLOB",
+    help="Select only cases whose eval ID matches ID_OR_GLOB. Repeatable.",
+)
+@click.option(
+    "--trials",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Number of trials to run per case (writes an RFC-1226 Run Bundle).",
+)
+@click.option(
+    "--samples",
+    type=click.IntRange(min=1),
+    default=None,
+    hidden=True,
+    help="Deprecated alias of --trials.",
+)
+@click.option(
+    "--replay",
+    "replay",
+    type=click.Choice(["history", "turns"], case_sensitive=False),
+    default=None,
+    help=(
+        "Multi-turn replay strategy for Run Bundles: 'turns' replays each user "
+        "turn sequentially; 'history' seeds prior conversation events into the "
+        "session and sends only the trailing user turn."
+    ),
+)
+@click.option(
+    "--tag",
+    "tags",
+    multiple=True,
+    metavar="KEY=VALUE",
+    help="Attach a custom tag to the Run Bundle (format: 'KEY=VALUE'). Repeatable.",
+)
+@click.option(
+    "--label",
+    "labels",
+    multiple=True,
+    metavar="KEY=VALUE",
+    hidden=True,
+    help="Deprecated alias for --tag.",
+)
+@click.option(
+    "--link",
+    "links",
+    multiple=True,
+    metavar="NAME=URL",
+    help="Attach an HTTPS hyperlink to the Run Bundle (format: 'NAME=URL'). Repeatable.",
+)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["atif", "agentdata", "bundle", "legacy"], case_sensitive=False),
+    default=None,
+    help=(
+        "Trajectory/artifact format: 'atif' (or alias 'bundle') writes an "
+        "RFC-1226 Run Bundle with ATIF trajectories; 'agentdata' writes a Run "
+        "Bundle with AgentData trajectories; 'legacy' writes "
+        "`artifacts/traces/*.json`. Auto-detected by default."
     ),
 )
 @click.option(
@@ -520,15 +716,29 @@ def _print_failure_summary(
         "Custom HTTP header (format: 'Key: Value'). Repeatable. Overrides auto-detected auth."
     ),
 )
+@_config.log_level_option
 def cmd_generate(
     *,
-    dataset: str | None,
-    output: str | None,
-    url: str | None,
-    mode: str,
-    app_name: str | None,
-    concurrency: int,
-    custom_headers: tuple[str, ...],
+    directory: Path | None = None,
+    datasets: tuple[str, ...] = (),
+    dataset: str | None = None,
+    output: str | None = None,
+    url: str | None = None,
+    mode: str = MODE_ADK,
+    app_name: str = _DEFAULT_APP_NAME,
+    concurrency: int | None = None,
+    turn_timeout: float | None = None,
+    retries: int | None = None,
+    case_filters: tuple[str, ...] = (),
+    trials: int | None = None,
+    samples: int | None = None,
+    replay: str | None = None,
+    tags: tuple[str, ...] = (),
+    labels: tuple[str, ...] = (),
+    links: tuple[str, ...] = (),
+    output_format: str | None = None,
+    custom_headers: tuple[str, ...] = (),
+    log_level: str | None = None,
 ):
     """Generate agent traces by running inference over eval cases.
 
@@ -552,27 +762,134 @@ def cmd_generate(
     \b
     Example:
       agents-cli eval generate --dataset eval_cases.json --output artifacts/traces/
+      agents-cli eval generate -d suite_a.evalset.json -d suite_b.evalset.json --format atif --json
       agents-cli eval generate --url https://my-agent.run.app --app-name app
-      agents-cli eval generate --mode adk_live
       agents-cli eval generate --mode adk_live --url https://my-live-agent.run.app --app-name app
     """
+    _config.apply_log_level(log_level)
     console = Console()
     live = mode == MODE_ADK_LIVE
-    project_root = require_project_root()
-    cfg = read_project_config(str(project_root))
-    require_agent_directory(cfg)
+    effective_concurrency = (
+        concurrency if concurrency is not None else default_concurrency(url)
+    )
+    effective_retries = retries if retries is not None else default_retries(url)
+    if trials is not None and samples is not None and trials != samples:
+        raise click.UsageError("Pass either --trials or --samples, not both.")
+    effective_trials = trials if trials is not None else samples
+    if labels:
+        logging.warning("`--label` is deprecated; use `--tag` instead.")
 
-    dataset = _paths.resolve_input_dataset(project_root, dataset)
-    if not dataset:
+    all_datasets = tuple(datasets) + ((dataset,) if dataset else ())
+    project_root = (
+        find_project_root(directory) if directory is not None else find_project_root()
+    )
+    fmt = (output_format or "").lower() or None
+    normalized_replay: _bundle_writer.ReplayMode | None = (
+        "history"
+        if (replay or "").lower() == "history"
+        else ("turns" if (replay or "").lower() == "turns" else None)
+    )
+
+    if fmt == "legacy":
+        if len(all_datasets) > 1:
+            raise click.UsageError(
+                "Multiple --dataset flags require Run Bundle mode "
+                "(remove --format legacy)."
+            )
+        if normalized_replay == "turns":
+            raise click.UsageError(
+                "--replay turns requires Run Bundle mode (remove --format legacy)."
+            )
+
+    probe_paths = [
+        _paths.resolve_relative_dataset_path(
+            raw_ds, directory=directory, project_root=project_root
+        )
+        for raw_ds in all_datasets
+    ]
+
+    cwd_is_bare_adk = project_root is None and _bundle_writer.is_bare_adk_agent_dir(
+        Path.cwd()
+    )
+    wants_bundle = fmt in ("bundle", "atif", "agentdata") or (
+        fmt != "legacy"
+        and (
+            directory is not None
+            or cwd_is_bare_adk
+            or bool(case_filters)
+            or effective_trials is not None
+            or bool(tags)
+            or bool(labels)
+            or bool(links)
+            or len(all_datasets) > 1
+            or normalized_replay is not None
+            or any(_dataset_catalog.peek_is_adk_evalset(p) for p in probe_paths)
+        )
+    )
+
+    if wants_bundle:
+        if live:
+            raise click.UsageError(
+                "Run Bundle generation over --mode adk_live is not supported yet; "
+                "pass --format legacy for live traces."
+            )
+        trajectory_format: _bundle_writer.TrajectoryFormat = (
+            "agentdata" if fmt == "agentdata" else "atif"
+        )
+        effective_replay: _bundle_writer.ReplayMode = normalized_replay or "turns"
+        bundle_result = _run_bundle_generate(
+            console=console,
+            project_root=project_root,
+            directory=directory,
+            datasets=all_datasets,
+            output=output,
+            url=url,
+            app_name=app_name,
+            concurrency=effective_concurrency,
+            turn_timeout=turn_timeout,
+            retries=effective_retries,
+            case_filters=case_filters,
+            trials=effective_trials or 1,
+            replay=effective_replay,
+            trajectory_format=trajectory_format,
+            labels=_labels.parse_label_options(labels, links, tags=tags),
+            custom_headers=custom_headers,
+        )
+        if bundle_result is not None and not _called_from_eval_run():
+            generated_runs, batch_id = bundle_result
+            emit_result(
+                _build_generate_json_result(
+                    generated_runs=generated_runs,
+                    batch_id=batch_id,
+                    trajectory_format=trajectory_format,
+                    replay=effective_replay,
+                )
+            )
+        return
+
+    if not project_root:
+        project_root = require_project_root()
+    cfg = read_project_config(str(project_root))
+    require_agent_directory(cfg, project_root)
+
+    single_dataset = all_datasets[0] if all_datasets else None
+    resolved_dataset = _paths.resolve_input_dataset(project_root, single_dataset)
+    if resolved_dataset is not None:
+        resolved_dataset = str(
+            _paths.resolve_relative_dataset_path(
+                resolved_dataset, directory=directory, project_root=project_root
+            )
+        )
+    if not resolved_dataset:
         raise click.ClickException(
             "No --dataset specified and default "
             f"({' or '.join(_paths.DEFAULT_INPUT_DATASETS)}) not found. "
             "Specify --dataset PATH."
         )
 
-    dataset = str(Path(dataset).resolve())
+    resolved_dataset = str(Path(resolved_dataset).resolve())
 
-    with open(dataset, encoding="utf-8") as f:
+    with open(resolved_dataset, encoding="utf-8") as f:
         try:
             data = json.load(f)
         except json.JSONDecodeError as exc:
@@ -606,29 +923,280 @@ def cmd_generate(
     )
 
     if url:
+        resolved_app_name = _bundle_writer.resolve_remote_app_name(
+            base_url=url,
+            explicit_app_name=_bundle_writer.explicit_cli_app_name(app_name),
+            eval_cases=eval_cases,
+            agent_directory=cfg.app_name,
+            workspace_root=project_root,
+            custom_headers=custom_headers,
+        )
         _run_against_remote_server(
             console=console,
             eval_cases=eval_cases,
-            dataset=dataset,
+            dataset=resolved_dataset,
             url=url,
-            app_name=app_name or cfg.app_name,
+            app_name=resolved_app_name,
             output_path=output_path,
-            concurrency=concurrency,
+            concurrency=effective_concurrency,
             custom_headers=custom_headers,
             live=live,
+            turn_timeout=turn_timeout,
         )
     else:
         _run_against_local_server(
             console=console,
             project_root=project_root,
             cfg=cfg,
-            dataset=dataset,
+            dataset=resolved_dataset,
             eval_cases=eval_cases,
             output_path=output_path,
-            concurrency=concurrency,
+            concurrency=effective_concurrency,
             custom_headers=custom_headers,
             live=live,
+            turn_timeout=turn_timeout,
         )
+
+    if not _called_from_eval_run():
+        emit_result(
+            {
+                "schema": EVAL_GENERATE_SCHEMA,
+                "format": "legacy",
+                "replay": normalized_replay or "history",
+                "batch_id": None,
+                "runs": [],
+                "traces_path": str(output_path),
+            }
+        )
+
+
+def _build_generate_json_result(
+    *,
+    generated_runs: list[_bundle_writer.GeneratedRunBundle],
+    batch_id: str | None,
+    trajectory_format: _bundle_writer.TrajectoryFormat,
+    replay: _bundle_writer.ReplayMode,
+) -> dict[str, Any]:
+    return {
+        "schema": EVAL_GENERATE_SCHEMA,
+        "format": trajectory_format,
+        "replay": replay,
+        "batch_id": batch_id,
+        "runs": [
+            {
+                "run_id": gen.run_id,
+                "bundle_dir": str(gen.run_dir),
+                "dataset_id": gen.dataset.dataset_id,
+                "dataset_path": str(gen.dataset.path),
+                "trajectory_format": gen.trajectory_format,
+                "replay": gen.replay,
+                "total_trials": gen.total_trials,
+                "ok_trials": gen.ok_trials,
+                "agent_errors": gen.agent_errors,
+            }
+            for gen in generated_runs
+        ],
+        "traces_path": None,
+    }
+
+
+def _run_bundle_generate(
+    *,
+    console: Console,
+    project_root: Path | None,
+    directory: Path | None,
+    datasets: tuple[str, ...] = (),
+    dataset: str | None = None,
+    output: str | None,
+    url: str | None,
+    app_name: str,
+    concurrency: int,
+    turn_timeout: float | None = None,
+    retries: int = _DEFAULT_LOCAL_RETRIES,
+    case_filters: tuple[str, ...],
+    trials: int,
+    replay: _bundle_writer.ReplayMode = "turns",
+    trajectory_format: _bundle_writer.TrajectoryFormat = "atif",
+    labels: dict[str, str],
+    custom_headers: tuple[str, ...],
+) -> tuple[list[_bundle_writer.GeneratedRunBundle], str | None]:
+    """Run HTTP replay over one or more datasets and write RFC-1226 Run Bundle(s)."""
+    input_base = directory.resolve() if directory else Path.cwd()
+    workspace_root = _datasets.resolve_eval_workspace_root(project_root, input_base)
+    cfg: ProjectConfig | None = None
+    if project_root is not None:
+        cfg = read_project_config(str(project_root))
+
+    raw_datasets = list(datasets)
+    if dataset:
+        raw_datasets.append(dataset)
+    if not raw_datasets:
+        default_ds = _paths.resolve_default_bundle_dataset(workspace_root)
+        if default_ds:
+            raw_datasets = [default_ds]
+    if not raw_datasets:
+        raise click.UsageError(
+            "No --dataset specified and default "
+            f"({' or '.join(_paths.DEFAULT_INPUT_DATASETS)}) not found. "
+            "Specify --dataset PATH."
+        )
+
+    repo_catalog = _dataset_catalog.DatasetCatalog.for_repo(workspace_root, cfg=cfg)
+    loaded_datasets: list[_evalset_loader.LoadedDataset] = []
+    for raw_ds in raw_datasets:
+        ds_path = _evalset_loader.resolve_dataset_ref(
+            raw_ds, directory=directory, catalog=repo_catalog
+        )
+        loaded_datasets.append(
+            _evalset_loader.load_dataset(
+                ds_path, case_filters=case_filters, catalog=repo_catalog
+            )
+        )
+
+    has_scenario_cases = any(
+        getattr(case, "user_scenario", None) is not None
+        for ds in loaded_datasets
+        for case in ds.cases
+    )
+    discovered_sim_cfg: dict[str, Any] | None = None
+    if has_scenario_cases:
+        load_eval_dotenv(workspace_root)
+        cfg_path = _config.discover_eval_config(
+            [ds.path for ds in loaded_datasets],
+            workspace_root,
+        )
+        if cfg_path is not None:
+            loaded_cfg = _config.load_eval_config_file(cfg_path, reject_deferred=False)
+            discovered_sim_cfg = loaded_cfg.user_simulator_config
+
+    batch_id: str | None = None
+    if len(loaded_datasets) > 1:
+        from google.agent_eval import ids as eval_ids
+
+        now_utc = datetime.datetime.now(datetime.UTC)
+        seed = "|".join(ds.dataset_id for ds in loaded_datasets)
+        batch_id = eval_ids.new_batch_id(now_utc, seed)
+
+    runs_root = (
+        Path(output).resolve()
+        if output
+        else (workspace_root / _paths.ARTIFACTS_DIR / _local_grader.RUNS_SUBDIR)
+    )
+
+    generated_runs: list[_bundle_writer.GeneratedRunBundle] = []
+    explicit_app_name = _bundle_writer.explicit_cli_app_name(app_name)
+
+    with contextlib.ExitStack() as stack:
+        target_url = url
+        local_app_name = app_name
+        remote_server_apps: list[str] | None = None
+
+        if target_url:
+            if explicit_app_name is None:
+                remote_server_apps = _bundle_writer.fetch_remote_apps(
+                    target_url, custom_headers=custom_headers
+                )
+        elif project_root is None and _bundle_writer.is_bare_adk_agent_dir(
+            workspace_root
+        ):
+            bare = _bundle_writer.resolve_bare_adk_agent(workspace_root)
+            if bare is not None:
+                _config.reject_python_reset_data_hook(bare[0] / bare[1])
+            console.print(
+                f"[bold]Booting local ADK server (bare agent={workspace_root.name})[/bold]"
+            )
+            target_url, local_app_name = stack.enter_context(
+                _bundle_writer.temporary_adk_api_server(workspace_root)
+            )
+            console.print(f"[dim]Server ready at {target_url}[/dim]")
+        else:
+            if project_root is None or cfg is None:
+                raise click.ClickException(
+                    "Could not find project root (no manifest or pyproject.toml found) "
+                    "or a standalone ADK agent (agent.py). Pass -C <agent_dir> or --url."
+                )
+            require_agent_directory(cfg, project_root)
+            if (cfg.language or "python") == "python":
+                _config.reject_python_reset_data_hook(project_root / cfg.agent_directory)
+            local_app_name = cfg.app_name
+            console.print(
+                f"[bold]Booting local ADK server (app_name={local_app_name})[/bold]"
+            )
+            server_info = ensure_server(
+                project_root,
+                cfg.agent_directory,
+                language=cfg.language,
+                use_in_memory_session=False,
+            )
+            target_url = f"http://127.0.0.1:{server_info.port}"
+            if server_info.started:
+                stack.callback(stop_server, project_root, pid=server_info.pid)
+            console.print(f"[dim]Server ready at {target_url}[/dim]")
+
+        for loaded in loaded_datasets:
+            if url:
+                resolved_app_name = _bundle_writer.resolve_remote_app_name(
+                    base_url=url,
+                    explicit_app_name=explicit_app_name,
+                    dataset=loaded,
+                    agent_directory=cfg.app_name if cfg else None,
+                    workspace_root=workspace_root,
+                    custom_headers=custom_headers,
+                    server_apps=remote_server_apps,
+                )
+                console.print(
+                    f"[bold]Target:[/bold] [cyan]{url}[/cyan] "
+                    f"(app_name={resolved_app_name})"
+                )
+            else:
+                resolved_app_name = local_app_name
+
+            source_dir, source_label = _bundle_writer.resolve_agent_source_dir(
+                project_root=project_root,
+                agent_directory=cfg.agent_directory if cfg else None,
+                workspace_root=workspace_root,
+                url=url,
+                app_name=resolved_app_name,
+            )
+            console.print(
+                f"[bold]Running inference on dataset:[/bold] [cyan]{loaded.path}[/cyan]"
+            )
+            assert target_url is not None
+            generated = _bundle_writer.run_bundle_inference(
+                dataset=loaded,
+                runs_root=runs_root,
+                base_url=target_url,
+                app_name=resolved_app_name,
+                trials=trials,
+                concurrency=concurrency,
+                turn_timeout=turn_timeout,
+                timeout_retries=retries,
+                replay=replay,
+                trajectory_format=trajectory_format,
+                custom_headers=custom_headers,
+                agent_name=(
+                    cfg.project_name if cfg and cfg.project_name else resolved_app_name
+                ),
+                framework=(cfg.framework or "adk") if cfg else "adk",
+                language=(cfg.language or "python") if cfg else "python",
+                agent_source_dir=source_dir,
+                agent_source_label=source_label,
+                batch_id=batch_id,
+                labels=labels or None,
+                user_simulator_config=discovered_sim_cfg,
+            )
+            console.print(
+                f"Run Bundle saved to [green]{generated.run_dir}[/green] "
+                f"(ok={generated.ok_trials}/{generated.total_trials}, "
+                f"agent_errors={generated.agent_errors})"
+            )
+            generated_runs.append(generated)
+
+    if batch_id is not None:
+        console.print(
+            f"[dim]Batch {batch_id}: wrote {len(generated_runs)} Run Bundle(s).[/dim]"
+        )
+    return generated_runs, batch_id
 
 
 def _run_against_remote_server(
@@ -642,6 +1210,7 @@ def _run_against_remote_server(
     concurrency: int,
     custom_headers: tuple[str, ...],
     live: bool,
+    turn_timeout: float | None = None,
 ) -> None:
     console.print(f"[bold]Target:[/bold] [cyan]{url}[/cyan]")
     console.print(f"[bold]Running inference on dataset:[/bold] [cyan]{dataset}[/cyan]")
@@ -654,6 +1223,7 @@ def _run_against_remote_server(
         concurrency=concurrency,
         custom_headers=custom_headers,
         live=live,
+        turn_timeout=turn_timeout,
     )
 
 
@@ -668,6 +1238,7 @@ def _run_against_local_server(
     concurrency: int,
     custom_headers: tuple[str, ...],
     live: bool,
+    turn_timeout: float | None = None,
 ) -> None:
     """Run inference against a local ADK server booted for this command."""
     local_app_name = cfg.app_name
@@ -691,6 +1262,7 @@ def _run_against_local_server(
             concurrency=concurrency,
             custom_headers=custom_headers,
             live=live,
+            turn_timeout=turn_timeout,
         )
     finally:
         if server_info.started:

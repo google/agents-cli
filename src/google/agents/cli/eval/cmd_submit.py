@@ -14,6 +14,7 @@
 
 import logging
 import re
+from pathlib import Path
 
 import click
 from rich.table import Table
@@ -22,6 +23,7 @@ import google.agents.cli._gcp_project as _gcp_project
 import google.agents.cli._project as _project
 from google.agents.cli._agent_platform import AgentPlatformClient
 from google.agents.cli._agent_platform_types import types
+from google.agents.cli._click import directory_option
 from google.agents.cli._output import Console
 from google.agents.cli.deploy._operation import (
     METADATA_FILE,
@@ -29,7 +31,7 @@ from google.agents.cli.deploy._operation import (
 )
 from google.agents.cli.eval import _paths
 from google.agents.cli.eval.eval_utils import (
-    prepare_eval_metrics,
+    prepare_eval_metrics_full,
     print_results_table,
     resolve_eval_region,
     save_evaluation_artifacts,
@@ -50,7 +52,9 @@ def _get_eval_client(project: str | None, region: str | None) -> AgentPlatformCl
     )
 
 
-def _deployed_agent_labels(console: Console) -> dict[str, str] | None:
+def _deployed_agent_labels(
+    console: Console, directory: Path | None = None
+) -> dict[str, str] | None:
     """Labels that tag a run with the agent `agents-cli deploy` last deployed.
 
     Only the label is set, not the run's `agent`: passing `agent` would make the
@@ -58,7 +62,12 @@ def _deployed_agent_labels(console: Console) -> dict[str, str] | None:
     """
     # `agents-cli deploy` writes the file at the project root; submit doesn't
     # chdir there because --dataset is relative to the cwd.
-    deployed = read_remote_agent_runtime_id(_project.find_project_root())
+    project_root = (
+        _project.find_project_root(directory)
+        if directory is not None
+        else _project.find_project_root()
+    )
+    deployed = read_remote_agent_runtime_id(project_root)
     if not deployed:
         return None
     engine_id = deployed.rsplit("/", 1)[-1]
@@ -69,7 +78,8 @@ def _deployed_agent_labels(console: Console) -> dict[str, str] | None:
     return {_AGENT_RUNTIME_LABEL: engine_id}
 
 
-@click.command("submit")
+@click.command("submit", deprecated=True)
+@directory_option(help="Agent project directory (defaults to current directory).")
 @click.option(
     "--resource-name",
     help="Resource name of the deployment on Agent Runtime in Gemini platform "
@@ -125,6 +135,7 @@ def cmd_submit(
     dataset: str,
     dest: str,
     *,
+    directory: Path | None = None,
     resource_name: str | None = None,
     metrics_str: str | None = None,
     config_path: str | None = None,
@@ -133,8 +144,7 @@ def cmd_submit(
     experiment: str | None = None,
     display_name: str | None = None,
 ) -> None:
-    """[Experimental] Submit an E2E cloud-side evaluation run on the Eval Service in Gemini platform."""
-    logging.warning("`eval submit` is experimental and may change.")
+    """Submit an E2E cloud-side evaluation run on the Eval Service in Gemini platform."""
     console = Console()
 
     # Managed Gemini agents accept only the v1 built-ins, which the SDK picks
@@ -142,7 +152,7 @@ def cmd_submit(
     is_gemini_agent = bool(
         resource_name and _GEMINI_AGENT_RESOURCE.fullmatch(resource_name)
     )
-    prepared = prepare_eval_metrics(
+    prepared = prepare_eval_metrics_full(
         config_path=config_path,
         metrics_str=metrics_str,
         default_metrics=["final_response_quality"],
@@ -165,7 +175,7 @@ def cmd_submit(
         raise click.ClickException("Failed to load evaluation dataset.") from e
 
     # With --resource-name the SDK labels the run itself.
-    labels = None if resource_name else _deployed_agent_labels(console)
+    labels = None if resource_name else _deployed_agent_labels(console, directory)
 
     console.print(f"Submitting cloud evaluation run to [cyan]{dest}[/cyan]...")
     try:
@@ -185,7 +195,7 @@ def cmd_submit(
         if run_name:
             console.print(f"Resource Name: [bold]{run_name}[/bold]")
             console.print(
-                f"View results using: [bold]agents-cli eval results --run-id {run_name}[/bold]"
+                f"View results using: [bold]agents-cli eval results --run-id {run_name}[/bold] (deprecated)"
             )
         else:
             console.print("Resource Name: [bold]Unknown[/bold]")
@@ -199,7 +209,8 @@ def cmd_submit(
         raise click.ClickException("Failed to submit cloud evaluation run.") from e
 
 
-@click.command("results")
+@click.command("results", deprecated=True)
+@directory_option(help="Agent project directory (defaults to current directory).")
 @click.option(
     "--run-id",
     required=True,
@@ -227,9 +238,10 @@ def cmd_results(
     output_path: str | None = None,
     project: str | None = None,
     region: str | None = None,
+    *,
+    directory: Path | None = None,
 ) -> None:
-    """[Experimental] Fetch results from a completed cloud evaluation run."""
-    logging.warning("`eval results` is experimental and may change.")
+    """Fetch results from a completed cloud evaluation run (use `eval runs show` for local/GCS Run Bundles)."""
     console = Console()
     console.print(f"Retrieving results for evaluation run [cyan]{run_id}[/cyan]...")
     try:
@@ -263,7 +275,11 @@ def cmd_results(
         results_obj = getattr(run, "evaluation_item_results", None)
         if results_obj:
             if not output_path:
-                project_root = _project.find_project_root()
+                project_root = (
+                    _project.find_project_root(directory)
+                    if directory is not None
+                    else _project.find_project_root()
+                )
                 if not project_root:
                     raise click.ClickException(
                         "Must be in a valid agent project directory unless --output is specified."
@@ -278,7 +294,7 @@ def cmd_results(
                 f"[yellow]Run does not have summary metrics yet (current state: {state}).[/yellow]"
             )
             console.print(
-                f"If the run is still in progress, check back later using: [bold]agents-cli eval results --run-id {run_id}[/bold]"
+                f"If the run is still in progress, check back later using: [bold]agents-cli eval results --run-id {run_id}[/bold] (deprecated)"
             )
 
     except click.ClickException:

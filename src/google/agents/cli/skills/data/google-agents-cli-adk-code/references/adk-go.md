@@ -65,7 +65,7 @@ func NewRootAgent(ctx context.Context) (agent.Agent, error) {
 }
 ```
 
-Put tools you write in `app/tools.go` (same `app` package), leaving `agent.go` to the model, instruction and wiring. When you replace the sample tools, rewrite `app/agent_test.go` in the same change: `go build` and `agents-cli build` skip `_test.go` files, so only `go test ./...` shows the breakage.
+Put tools you write in `app/tools.go` (same `app` package), leaving `agent.go` to the model, instruction and wiring. When you replace the sample tools, rewrite `app/agent_test.go` in the same change: `go build ./...` skips `_test.go` files, so only `go test ./...` shows the breakage.
 
 Other `llmagent.Config` fields (`go doc google.golang.org/adk/v2/agent/llmagent Config`): `SubAgents`, `OutputKey`, `Mode` (`ModeChat` default, `ModeTask`, `ModeSingleTurn`), `GenerateContentConfig`, `InputSchema` and `OutputSchema` (`*genai.Schema`; `OutputSchema` injects a `set_model_response` tool), `InstructionProvider`, `GlobalInstruction` (only the root agent's applies), `IncludeContents`, `DisallowTransferToParent`, `DisallowTransferToPeers`, the callback slices and `Toolsets`.
 
@@ -234,7 +234,7 @@ Plugins apply the same hooks to every agent and tool under a runner: build one w
 
 ## 7. Serving, A2A, triggers
 
-`main.go` registers sub-launchers (`webui`, `a2a`, `pubsub`, `eventarc`, `api` under `web.NewLauncher(...)`); command-line keywords pick which ones run. The Dockerfile `ENTRYPOINT` runs `web ... api -path_prefix / a2a appinfo`, so the API sits at the root (the `api` default is `/api`). The rest varies by target: GKE adds `--port 8080` and `webui`, Agent Runtime adds `--port 8080` and `agentengine` with no `webui`, Cloud Run adds `webui`.
+`main.go` registers sub-launchers (`webui`, `a2a`, `pubsub`, `eventarc`, `api` under `web.NewLauncher(...)`); command-line keywords pick which ones run. The Dockerfile `ENTRYPOINT` runs `web ... api -path_prefix / a2a appinfo`, so the API sits at the root (the `api` default is `/api`). The rest varies by target: Agent Runtime adds `--port 8080` and `agentengine` with no `webui`, Cloud Run adds `webui`.
 
 For your own routes, build the REST server and mount it; the `api` launcher calls `adkrest.NewServer` itself, so this is the same layer with a mux you own:
 

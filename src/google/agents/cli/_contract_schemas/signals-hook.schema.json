@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/google/agents-cli/main/schemas/signals-hook.schema.json",
+  "title": "Extension Signals Hook Output (hub <ext> signals --json)",
+  "description": "What an extension's `hub.<name>.signals` hook prints for `[--fleet F] --json`: structured signals for agents the signed-in person may see. `{}` means the extension has nothing here. Core stamps `source` with the extension's name, merges persisted state (open, acknowledged, snoozed, resolved), and applies the hub's Needs attention admission rule.",
+  "oneOf": [
+    {
+      "title": "Nothing here",
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    {
+      "$ref": "#/$defs/answer"
+    }
+  ],
+  "$defs": {
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signals"],
+      "properties": {
+        "signals": {
+          "type": "array",
+          "maxItems": 200,
+          "items": { "$ref": "#/$defs/hookSignal" }
+        },
+        "notes": {
+          "type": "array",
+          "maxItems": 5,
+          "items": { "type": "string", "minLength": 1, "maxLength": 500 }
+        }
+      }
+    },
+    "hookSignal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "agent", "category", "kind", "severity", "title", "reason"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "agent": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "env": {
+          "type": ["string", "null"],
+          "maxLength": 128
+        },
+        "category": {
+          "type": "string",
+          "enum": ["reliability", "quality", "cost", "security", "governance", "deploy"]
+        },
+        "kind": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+          "maxLength": 80
+        },
+        "class": {
+          "type": "string",
+          "enum": ["threat", "vulnerability", "secret", "misconfiguration", "content_safety"]
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["critical", "high", "medium", "low", "info"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$"
+        },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "metric": { "type": "string", "minLength": 1 },
+            "value": { "type": ["number", "string", "null"] },
+            "threshold": { "type": ["number", "string", "null"] },
+            "detail": { "type": "string", "maxLength": 500 }
+          }
+        },
+        "links": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "fix_route": { "type": "string", "minLength": 1, "maxLength": 300 },
+            "console_url": { "type": "string", "format": "uri", "pattern": "^https://", "maxLength": 2000 },
+            "docs_url": { "type": "string", "format": "uri", "pattern": "^https://", "maxLength": 2000 }
+          }
+        },
+        "first_seen": { "type": "string", "format": "date-time" },
+        "last_seen": { "type": "string", "format": "date-time" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "category": { "const": "security" } },
+            "required": ["category"]
+          },
+          "then": {
+            "required": ["class"]
+          }
+        }
+      ]
+    }
+  }
+}

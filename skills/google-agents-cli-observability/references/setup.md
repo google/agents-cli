@@ -19,7 +19,7 @@ In the Python templates, model-call spans (`generate_content`) come from the goo
 
 Local export needs ADC (`gcloud auth application-default login`) and a project (`GOOGLE_CLOUD_PROJECT` or `gcloud config set project`). Traces go to that project.
 
-Whether `agents-cli playground` and `agents-cli run` export depends on the framework; its skill says which command to use. On ADK Python, `playground` exports only with `--otel-to-cloud`, and `run` boots `app/fast_api_app.py` and ignores that flag. If neither exports, serve the deploy entrypoint locally and send it the deployed marked request with `--url http://127.0.0.1:<port>`.
+Whether `agents-cli ui` and `agents-cli run` export depends on the framework; its skill says which command to use. On ADK Python, `ui` runs on the shared local hub and ignores `--otel-to-cloud`: use `uv run adk web --otel_to_cloud .`. If neither exports, serve the deploy entrypoint locally and send it the deployed marked request with `--url http://127.0.0.1:<port>`.
 
 Local runs write no transcripts: the upload variables (`OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK` and the rest below) come from Terraform's `service.tf`. Check the trace instead.
 
@@ -31,7 +31,6 @@ A local `run` server started without telemetry keeps running for later calls: st
 |---|---|---|
 | Agent Runtime | `service.tf` sets telemetry on, the content upload to the logs bucket, `OTEL_SERVICE_NAME` | `deploy` sets `GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true`, content capture off (`NO_CONTENT` for Python, `false` for Go) and `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false`. No bucket, so no transcripts |
 | Cloud Run | `service.tf` sets the template's upload variables; the framework's skill lists any it leaves out | `deploy` sets `AGENT_VERSION` and `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false`, and leaves capture unset. Traces flow; no transcripts |
-| GKE | `service.tf` sets the same variables on the Kubernetes deployment | `deploy` runs targeted Terraform that includes the Kubernetes deployment, so it creates the logs bucket and sets the upload variables: text lands in GCS, with no BigQuery dataset, sink or view |
 
 The CI/CD variant (`agents-cli infra cicd`) provisions the same telemetry per environment, and the pipelines set `OTEL_RESOURCE_ATTRIBUTES=service.version=<commit>` on each deploy.
 
@@ -64,21 +63,21 @@ Writers, on the runtime identity:
 | Content upload | `roles/storage.objectAdmin` on the logs bucket only. Terraform grants Agent Identity that; it grants `app_sa` project-wide `roles/storage.admin`, which a manual grant shouldn't copy |
 | Quota | `roles/serviceusage.serviceUsageConsumer` |
 
-Terraform's lists are `app_sa_roles` and `agent_identity_roles` in `deployment/terraform/single-project/variables.tf`. Two gaps: `deploy` without Terraform grants Agent Identity (Agent Runtime or Cloud Run) its baseline roles, including `roles/monitoring.metricWriter` but not `roles/cloudtrace.agent`, and `app_sa_roles` (Cloud Run, GKE, Agent Runtime with a service account) has no `roles/monitoring.metricWriter`, so OTLP metrics may be denied there. <!-- remove when AGENT_IDENTITY_ROLES gains roles/cloudtrace.agent and app_sa_roles gains roles/monitoring.metricWriter -->
+Terraform's lists are `app_sa_roles` and `agent_identity_roles` in `deployment/terraform/single-project/variables.tf`. `agent_identity_roles` grants `roles/cloudtrace.agent` and `roles/monitoring.metricWriter` (as does `agents-cli deploy` without Terraform), while `app_sa_roles` (Cloud Run, Agent Runtime with a service account) lacks `roles/monitoring.metricWriter`, so OTLP metrics may be denied there. <!-- remove when app_sa_roles gains roles/monitoring.metricWriter -->
 
 ```bash
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
-  --member="principal://..." --role="roles/cloudtrace.agent"
+  --member="serviceAccount:<email>" --role="roles/monitoring.metricWriter"
 ```
 
-Use `--member="serviceAccount:<email>"` for a service account. Grant the bucket role on the bucket, not the project:
+Pass `--member="principal://..."` for Agent Identity. Grant the bucket role on the bucket, not the project:
 
 ```bash
 gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
   --member="principal://..." --role="roles/storage.objectAdmin"
 ```
 
-Readers: `roles/cloudtrace.user` and `roles/logging.viewer` for the console views; `roles/bigquery.dataViewer` on the telemetry dataset plus `roles/bigquery.jobUser`; `roles/storage.objectViewer` on the logs bucket for message text.
+Readers: `roles/cloudtrace.user` and `roles/logging.viewer` for the console views; `roles/bigquery.dataViewer` on the telemetry dataset plus `roles/bigquery.jobUser`; `roles/storage.objectViewer` on the logs bucket for message text. A BigQuery-analytics agent's writer (the default for `adk_python` scaffolds) needs only dataset-level WRITER, which `agents-cli deploy` grants (no project role).
 
 APIs:
 
@@ -93,16 +92,16 @@ gcloud services enable telemetry.googleapis.com cloudtrace.googleapis.com \
 |---|---|---|
 | Cloud Trace | The template's telemetry setup | Spans with token counts; text only if the capture variable allows |
 | `<project>_telemetry` dataset: the log sink table and `completions_view` | `infra single-project --apply` (`telemetry.tf`) | What the template logs. ADK Python: one log entry per model call with conversation ID, agent name, tokens and GCS pointers to the text. Other templates fill it partly or need a setting first (the framework's skill) |
-| `agent_events` (BigQuery agent analytics) | A framework plugin or callback, where the framework has one (on ADK Python and the Claude template, `--bq-analytics`; Claude writes the same table and views without ADK-only events: state, human-in-the-loop, transfer) | Structured agent, model and tool events with text |
+| `<agent>_telemetry.agent_events` and the `trajectory_summaries` view (BigQuery agent analytics) | The dataset, table and view: `agents-cli observability enable --environment <env>` or `agents-cli deploy` on Cloud Run and Agent Runtime (or `agents-cli observability enable --provision-only`). The rows: a framework plugin or callback, where the framework has one (on ADK Python, dormant by default and opt-in per environment with `BQ_ANALYTICS=on`) | Structured agent, model and tool events with text; the view, one row per session per day |
 | `_AllSpans` linked dataset | You, by linking a Cloud Observability dataset to BigQuery | Every span, queryable in SQL |
 
-The sink table name depends on the template and target; the framework's skill names it. ADK Python: `aiplatform_googleapis_com_reasoning_engine_stdout` on Agent Runtime and `gen_ai_client_inference_operation_details` on Cloud Run and GKE. `agents-cli infra show` prints `telemetry_dataset_id` and `logs_bucket_name`. <!-- remove when infra show outputs the sink table name -->
+The sink table name depends on the template and target; the framework's skill names it. ADK Python: `aiplatform_googleapis_com_reasoning_engine_stdout` on Agent Runtime and `gen_ai_client_inference_operation_details` on Cloud Run. `agents-cli infra show` prints `telemetry_dataset_id` and `logs_bucket_name`. <!-- remove when infra show outputs the sink table name -->
 
 BigQuery jobs run in the dataset's region (`var.region`), so pass `bq --location=<region>` when the default differs. A linked `_AllSpans` dataset also needs project-wide `roles/logging.viewAccessor`; dataset access alone returns "403 Permission denied for all log views".
 
 ## Hand-written apps
 
-Bring the app under agents-cli first if you can (call the Skill tool with `google-agents-cli-scaffold` for `scaffold enhance`): it gets the template's telemetry and Terraform. Otherwise export OTLP to `telemetry.googleapis.com` with ADC; the `opentelemetry-exporter-gcp-*` packages are deprecated. Then instrument the model SDK (`opentelemetry-instrumentation-google-genai`) and the framework, and set the env vars above.
+Bring the app under agents-cli first if you can (call the Skill tool with `google-agents-cli-scaffold`): it gets the template's telemetry and Terraform. Otherwise export OTLP to `telemetry.googleapis.com` with ADC; the `opentelemetry-exporter-gcp-*` packages are deprecated. Then instrument the model SDK (`opentelemetry-instrumentation-google-genai`) and the framework, and set the env vars above.
 
 ```python
 import google.auth

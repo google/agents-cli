@@ -43,6 +43,8 @@ steps:
 {%- endif %}
           --project ${_PROD_PROJECT_ID} \
           --region ${_REGION} \
+          --environment prod \
+          --service-name ${_SERVICE_NAME} \
           --image $_REGION-docker.pkg.dev/$PROJECT_ID/$_ARTIFACT_REGISTRY_REPO_NAME/$_CONTAINER_NAME:$SHORT_SHA \
           --update-env-vars="OTEL_RESOURCE_ATTRIBUTES=service.version=$COMMIT_SHA"
 
@@ -76,6 +78,7 @@ steps:
 {%- endif %}
           --project ${_PROD_PROJECT_ID} \
           --region ${_REGION} \
+          --environment prod \
           --cluster-name ${_GKE_CLUSTER_NAME} \
           --image $_REGION-docker.pkg.dev/$PROJECT_ID/$_ARTIFACT_REGISTRY_REPO_NAME/$_CONTAINER_NAME:$SHORT_SHA \
           --update-env-vars="OTEL_RESOURCE_ATTRIBUTES=service.version=$COMMIT_SHA"
@@ -105,6 +108,8 @@ steps:
 {%- endif %}
           --project ${_PROD_PROJECT_ID} \
           --region ${_REGION} \
+          --environment prod \
+          --service-name ${_SERVICE_NAME} \
 {%- if not cookiecutter.agent_identity_enabled %}
           --service-account=${_APP_SERVICE_ACCOUNT_PROD} \
 {%- endif %}
@@ -113,7 +118,10 @@ steps:
 
 substitutions:
   _PROD_PROJECT_ID: YOUR_PROD_PROJECT_ID
-  _REGION: us-east1
+  _REGION: {{cookiecutter.default_region}}
+{%- if cookiecutter.deployment_target in ['cloud_run', 'agent_runtime'] %}
+  _SERVICE_NAME: {{ cookiecutter.project_name | replace('_', '-') }}
+{%- endif %}
 
 logsBucket: gs://${PROJECT_ID}-{{ cookiecutter.project_name | replace('_', '-') }}-logs/build-logs
 options:

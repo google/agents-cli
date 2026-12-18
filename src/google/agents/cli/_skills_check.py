@@ -24,8 +24,13 @@ from pathlib import Path
 
 import yaml
 
+from google.agents.cli._coding_agent import is_ci
+
 # Pin the skills npm package to avoid executing an unverified version.
-SKILLS_NPX_PACKAGE = "skills@1.5.9"
+SKILLS_NPX_PACKAGE = "skills@1.11.0"
+
+# Truthy value skips the startup update and skills checks (servers, containers).
+NO_UPDATE_CHECK_ENV = "AGENTS_CLI_NO_UPDATE_CHECK"
 
 _SKILLS_CHECK_INTERVAL = 12 * 60 * 60  # 12 hours in seconds
 _SKILLS_CHECK_STAMP = Path.home() / ".agents" / ".acli_skills_check"
@@ -41,6 +46,10 @@ def _parse_skill_version(skill_md: Path) -> str | None:
         content = skill_md.read_text(encoding="utf-8")
     except OSError:
         return None
+    except ValueError:
+        # Covers UnicodeDecodeError on non-UTF-8 bytes.
+        logging.warning(f"Malformed skill file (invalid UTF-8): {skill_md}")
+        return None
 
     if not content.startswith("---"):
         logging.warning(f"Malformed skill file (no frontmatter): {skill_md}")
@@ -55,10 +64,20 @@ def _parse_skill_version(skill_md: Path) -> str | None:
         logging.warning(f"Malformed skill file (invalid YAML): {skill_md}")
         return None
 
-    version = (frontmatter or {}).get("metadata", {}).get("version")
+    if not isinstance(frontmatter, dict):
+        logging.warning(
+            f"Malformed skill file (frontmatter must be a mapping): {skill_md}"
+        )
+        return None
+    metadata = frontmatter.get("metadata")
+    if not isinstance(metadata, dict):
+        logging.warning(f"Malformed skill file (missing metadata.version): {skill_md}")
+        return None
+    version = metadata.get("version")
     if not version:
         logging.warning(f"Malformed skill file (missing metadata.version): {skill_md}")
-    return str(version) if version else None
+        return None
+    return str(version)
 
 
 def list_skills_all_scopes() -> list[dict]:
@@ -114,67 +133,94 @@ def list_skills_all_scopes() -> list[dict]:
     return entries
 
 
-def _find_installed_skills() -> dict[str, str] | None:
-    """Return ``{skill_name: version}`` for every installed agents-cli skill.
+def _local_skill_dirs() -> list[Path]:
+    """Return local skills store directories (global, then current workspace)."""
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for base_fn in (Path.home, Path.cwd):
+        try:
+            skills_dir = base_fn() / ".agents" / "skills"
+        except (OSError, RuntimeError):
+            continue
+        try:
+            key = skills_dir.resolve()
+        except (OSError, RuntimeError):
+            key = skills_dir
+        if key not in seen:
+            seen.add(key)
+            dirs.append(skills_dir)
+    return dirs
 
-    Fast path (~8 ms): scan ``~/.agents/skills/google-agents-cli-*/SKILL.md``
-    directly.  Falls back to ``npx skills list [-g] --json`` (~800 ms+) if
-    the well-known directory is empty or missing, which is more robust
-    when skills are installed to a non-default location.
 
-    Returns ``None`` if the npx query fails, so callers can tell "no skills
-    installed" apart from "could not check".
+def _scan_skills_dir(skills_dir: Path, result: dict[str, str]) -> None:
+    """Populate ``result`` with ``{skill_name: version}`` from one skills store."""
+    try:
+        if not skills_dir.is_dir():
+            return
+        entries = sorted(skills_dir.iterdir())
+    except OSError:
+        return
+
+    for skill_dir in entries:
+        if not skill_dir.name.startswith("google-agents-cli-"):
+            continue
+        version = _parse_skill_version(skill_dir / "SKILL.md")
+        if version:
+            result[skill_dir.name] = version
+
+
+def _find_installed_skills() -> dict[str, str]:
+    """Return ``{skill_name: version}`` for locally installed agents-cli skills.
+
+    Scans ``~/.agents/skills`` and ``<cwd>/.agents/skills`` directly without
+    spawning ``npx``, so passive startup checks stay fast, work offline, and
+    never fail in sandboxed shells where ``~/.agents`` is inaccessible.
     """
     result: dict[str, str] = {}
-
-    # Fast path: well-known global install location
-    skills_dir = Path.home() / ".agents" / "skills"
-    if skills_dir.is_dir():
-        for skill_dir in sorted(skills_dir.iterdir()):
-            if not skill_dir.name.startswith("google-agents-cli-"):
-                continue
-            version = _parse_skill_version(skill_dir / "SKILL.md")
-            if version:
-                result[skill_dir.name] = version
-
-    if result:
-        return result
-
-    # Slow path: ask npx skills for actual install locations
-    try:
-        entries = list_skills_all_scopes()
-    except subprocess.CalledProcessError:
-        return None
-    except Exception as e:
-        # Broad by design: this freshness check runs on every CLI invocation and
-        # must never abort a user's command, so any failure degrades to "could
-        # not check" rather than propagating.
-        logging.warning("Could not query installed skills via npx: %s", e)
-        return None
-
-    for entry in entries:
-        if not isinstance(entry, dict):
-            logging.warning(
-                "Skipping malformed skills entry (expected an object): %r", entry
-            )
-            continue
-        name = entry.get("name", "")
-        if not name.startswith("google-agents-cli-"):
-            continue
-        path = entry.get("path")
-        if not path:
-            continue
-        version = _parse_skill_version(Path(path) / "SKILL.md")
-        if version:
-            result[name] = version
-
+    for skills_dir in _local_skill_dirs():
+        _scan_skills_dir(skills_dir, result)
     return result
+
+
+def _scan_local_skills() -> list[dict]:
+    """Scan local project and global ``.agents/skills`` dirs for agents-cli skills."""
+    entries: list[dict] = []
+    seen_dirs: set[Path] = set()
+    scopes = (
+        ("project", Path.cwd() / ".agents" / "skills"),
+        ("global", Path.home() / ".agents" / "skills"),
+    )
+    for scope, skills_dir in scopes:
+        try:
+            if not skills_dir.is_dir():
+                continue
+            resolved_dir = skills_dir.resolve()
+            if resolved_dir in seen_dirs:
+                continue
+            seen_dirs.add(resolved_dir)
+            for skill_dir in sorted(skills_dir.iterdir()):
+                if not skill_dir.name.startswith("google-agents-cli-"):
+                    continue
+                if not (skill_dir / "SKILL.md").is_file():
+                    continue
+                entries.append(
+                    {
+                        "name": skill_dir.name,
+                        "path": str(skill_dir),
+                        "scope": scope,
+                    }
+                )
+        except OSError:
+            continue
+    return entries
 
 
 def get_installed_skills() -> list[dict] | None:
     """Return installed agents-cli skills as a list of dicts.
 
-    Returns None if the query fails.
+    Falls back to scanning ``<cwd>/.agents/skills`` and ``~/.agents/skills``
+    when ``npx`` is unavailable or fails. Returns None if ``npx`` fails and no
+    agents-cli skills are found locally.
     """
     try:
         skills = list_skills_all_scopes()
@@ -185,10 +231,11 @@ def get_installed_skills() -> list[dict] | None:
             e.returncode,
             (e.stderr or "").strip(),
         )
-        return None
     except Exception as e:
         logging.warning("Could not query installed skills: %s", e)
-        return None
+
+    local = _scan_local_skills()
+    return local or None
 
 
 def find_parent_workspace_skills(start: Path) -> Path | None:
@@ -221,15 +268,16 @@ def _has_workspace_skills(directory: Path) -> bool:
 
 
 def _is_ci() -> bool:
-    """Return True when running in a CI/automation environment.
+    """Return True when running in a CI/automation environment."""
+    return is_ci()
 
-    The skills version-drift warning is a local developer-experience nicety: in
-    CI there is no human to act on it and skills are not installed, so the check
-    only adds noise (and may spawn a doomed ``npx`` subprocess). We skip it when
-    a well-known CI marker is present.
-    """
-    return any(
-        os.environ.get(var) for var in ("CI", "BUILD_ID", "GITHUB_ACTIONS", "GITLAB_CI")
+
+def update_checks_disabled() -> bool:
+    """Return True when `AGENTS_CLI_NO_UPDATE_CHECK` is set to a truthy value."""
+    return os.environ.get(NO_UPDATE_CHECK_ENV, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
     )
 
 
@@ -254,36 +302,36 @@ def _record_skills_check() -> None:
 def check_skills_version() -> None:
     """Warn if any installed skill version doesn't match the running CLI version.
 
-    Rate-limited to once per 24 hours via a timestamp file so it can
+    Rate-limited to once per 12 hours via a timestamp file so it can
     run globally on every command without adding latency.
 
-    Scans all installed ``google-agents-cli-*`` skills, compares each
+    Scans locally installed ``google-agents-cli-*`` skills, compares each
     ``metadata.version`` with the running ``__version__``, and lists
-    the mismatched ones.  Never blocks execution. Skipped entirely in CI.
+    the mismatched ones. Never blocks execution or spawns subprocesses.
+    Skipped in CI and when ``AGENTS_CLI_NO_UPDATE_CHECK`` is set.
     """
-    if _is_ci() or not _skills_check_is_due():
-        return
+    try:
+        if _is_ci() or update_checks_disabled() or not _skills_check_is_due():
+            return
 
-    installed = _find_installed_skills()
-    if installed is None:
-        # The query failed: don't record the stamp, so the next command retries.
-        return
+        installed = _find_installed_skills()
+        _record_skills_check()
+        if not installed:
+            return
 
-    _record_skills_check()
-    if not installed:
-        return
+        from google.agents.cli import __version__
 
-    from google.agents.cli import __version__
+        mismatched = {name: ver for name, ver in installed.items() if ver != __version__}
+        if not mismatched:
+            return
 
-    mismatched = {name: ver for name, ver in installed.items() if ver != __version__}
-    if not mismatched:
-        return
-
-    lines = [f"  - {name} (v{ver})" for name, ver in mismatched.items()]
-    logging.warning(
-        "Skills version mismatch — CLI is v%s, but %d skill(s) differ:\n%s\n"
-        "Run 'agents-cli update' to sync.",
-        __version__,
-        len(mismatched),
-        "\n".join(lines),
-    )
+        lines = [f"  - {name} (v{ver})" for name, ver in mismatched.items()]
+        logging.warning(
+            "Skills version mismatch — CLI is v%s, but %d skill(s) differ:\n%s\n"
+            "Run 'agents-cli update' to sync.",
+            __version__,
+            len(mismatched),
+            "\n".join(lines),
+        )
+    except Exception as exc:
+        logging.debug("Skills version check failed unexpectedly: %s", exc)

@@ -16,15 +16,142 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import importlib
 import inspect
+import os
+import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, NamedTuple, TypeVar, cast
 
 import click
 from click.core import ParameterSource
 
 from google.agents.cli._experiments import resolve_experiment
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+class RemovedOption(click.Option):
+    """Hidden fail-fast option for a renamed or removed flag.
+
+    Excluded from ``walk_builtin_commands`` option sets so exported CLI schemas
+    and doc-reference validators reject stale references instead of treating
+    them as accepted flags.
+    """
+
+
+def normalize_cli_token(token: str) -> str:
+    """Normalize ``_`` and ``-`` so both spellings match commands, flags, and choices."""
+    return token.replace("_", "-")
+
+
+@contextlib.contextmanager
+def preserve_cwd() -> Iterator[Path]:
+    """Yield the caller's cwd and restore it on exit."""
+    original = Path.cwd()
+    try:
+        yield original
+    finally:
+        with contextlib.suppress(OSError):
+            os.chdir(original)
+
+
+def resolve_caller_path(
+    path: str | Path,
+    caller_cwd: Path,
+    *,
+    fallback_dir: Path | None = None,
+) -> Path:
+    """Resolve a path typed by the caller before chdir-ing into ``-C``.
+
+    Relative paths resolve against ``caller_cwd`` first; when ``fallback_dir``
+    is provided and the caller-relative path does not exist, falls back to
+    ``fallback_dir / path``.
+    """
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return candidate
+    caller_candidate = (caller_cwd / candidate).resolve()
+    if fallback_dir is None or caller_candidate.exists():
+        return caller_candidate
+    return (fallback_dir / candidate).resolve()
+
+
+def directory_option(
+    param_name: str = "directory",
+    *,
+    exists: bool = True,
+    help: str = "Project directory (defaults to the current directory).",
+) -> Callable[[_F], _F]:
+    """Attach canonical ``-C/--directory`` option to a directory-scoped command."""
+
+    def _decorator(fn: _F) -> _F:
+        return click.option(
+            "-C",
+            "--directory",
+            param_name,
+            type=click.Path(
+                exists=exists, file_okay=False, resolve_path=True, path_type=Path
+            ),
+            default=None,
+            help=help,
+        )(fn)
+
+    return _decorator
+
+
+def directory_option_with_legacy_path(
+    param_name: str = "repo_path",
+    *,
+    help: str = "Project directory (defaults to the current directory).",
+) -> Callable[[_F], _F]:
+    """Attach canonical ``-C/--directory`` and hidden deprecated ``--path`` alias.
+
+    Place below ``@click.command`` and ``@json_output`` so conflicts surface as
+    a ``bad_param`` error in JSON mode too.
+    """
+
+    def _decorator(fn: _F) -> _F:
+        legacy_param = f"_legacy_path_for_{param_name}"
+
+        @functools.wraps(fn)
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            legacy_path = kwargs.pop(legacy_param, None)
+            directory = kwargs.get(param_name)
+            if legacy_path is not None:
+                if directory is not None:
+                    raise click.UsageError(
+                        "Pass either -C/--directory or --path, not both."
+                    )
+                kwargs[param_name] = legacy_path
+            return fn(*args, **kwargs)
+
+        wrapped = click.option(
+            "--path",
+            legacy_param,
+            type=click.Path(file_okay=False, path_type=Path),
+            default=None,
+            hidden=True,
+            help="Deprecated alias for -C/--directory.",
+        )(wrapped)
+        wrapped = click.option(
+            "-C",
+            "--directory",
+            param_name,
+            type=click.Path(
+                exists=True, file_okay=False, resolve_path=True, path_type=Path
+            ),
+            default=None,
+            help=help,
+        )(wrapped)
+        return cast(_F, wrapped)
+
+    return _decorator
+
 
 # Key under which the dispatched subcommand chain is recorded on ``ctx.meta``
 # (root -> leaf, e.g. ``["scaffold", "create"]``). ``ctx.meta`` is shared across
@@ -40,7 +167,21 @@ COMMAND_INVOKED_META_KEY = "agents_cli.command_invoked"
 # for any other. A command an extension adds is recorded as ``~<extension>``,
 # never by name, since the extension author chose that name.
 EXTENSION_PATH_SEPARATOR = "~"
+# Compatibility alias used by hub and internal callers.
+EXTENSION_PATH_MARKER = EXTENSION_PATH_SEPARATOR
 _UNNAMED_EXTENSION = "ext"
+# Activity feed (#898): the record's own copy of what telemetry hides.
+COMMAND_NAMES_META_KEY = "agents_cli.command_names"
+ARGV_META_KEY = "agents_cli.argv"
+EXTENSION_NAME_META_KEY = "agents_cli.extension_name"
+INVOCATION_ID_META_KEY = "agents_cli.invocation_id"
+ACTIVITY_STARTED_META_KEY = "agents_cli.activity_started"
+# Set on ``ctx.meta`` when a command already printed the CLI version banner so
+# `_MainGroup.invoke` does not print a second version line on error.
+VERSION_BANNER_SHOWN_META_KEY = "agents_cli.version_banner_shown"
+# Set on ``ctx.meta`` by ``main()`` to run update/skills checks once a leaf
+# command actually runs (skipping ``--help``, ``--version``, and bare groups).
+STARTUP_CHECKS_META_KEY = "agents_cli.startup_checks"
 
 
 @dataclass(frozen=True)
@@ -137,7 +278,25 @@ class LazyGroup(click.Group):
         ) - self._hidden
         return sorted(filter(self._is_visible, names))
 
+    def _resolve_canonical_name(self, ctx: click.Context, cmd_name: str) -> str:
+        """Map a normalized alias (e.g. ``trace_series`` <-> ``trace-series``) to its registered key."""
+        if (
+            cmd_name in self._overrides
+            or cmd_name in self._lazy_commands
+            or cmd_name in self.commands
+        ):
+            return cmd_name
+        norm = ctx.token_normalize_func
+        if norm is None:
+            return cmd_name
+        target = norm(cmd_name)
+        for candidate in (*self._overrides, *self._lazy_commands, *self.commands):
+            if self._is_visible(candidate) and norm(candidate) == target:
+                return candidate
+        return cmd_name
+
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        cmd_name = self._resolve_canonical_name(ctx, cmd_name)
         # Overrides are consulted only after the visibility check, so an installed
         # extension cannot expose a command that is gated off.
         if not self._is_visible(cmd_name):
@@ -157,6 +316,7 @@ class LazyGroup(click.Group):
     ) -> tuple[str | None, click.Command | None, list[str]]:
         cmd_name, cmd, rest = super().resolve_command(ctx, args)
         if cmd_name is not None and cmd is not None:
+            cmd_name = self._resolve_canonical_name(ctx, cmd_name)
             # Record the dispatched command chain on ctx.meta as Click resolves
             # each level, so we can avoid parsing arguments later. Recorded here
             # rather than in get_command, which also runs for lookups that
@@ -164,6 +324,9 @@ class LazyGroup(click.Group):
             ctx.meta.setdefault(COMMAND_PATH_META_KEY, []).append(
                 self._path_segment(cmd_name)
             )
+            ctx.meta.setdefault(COMMAND_NAMES_META_KEY, []).append(cmd_name)
+            if not isinstance(cmd, click.Group):
+                ctx.meta[ARGV_META_KEY] = list(rest)
             _flag_invocation(cmd)
         return cmd_name, cmd, rest
 
@@ -221,6 +384,20 @@ def _flag_invocation(cmd: Any) -> None:
 
     def _invoke(ctx: click.Context) -> Any:
         ctx.meta[COMMAND_INVOKED_META_KEY] = True
+        ctx.meta[INVOCATION_ID_META_KEY] = uuid.uuid4().hex
+        if ext := getattr(cmd, "extension_name", None):
+            ctx.meta[EXTENSION_NAME_META_KEY] = ext
+        if startup_checks := ctx.meta.pop(STARTUP_CHECKS_META_KEY, None):
+            startup_checks()
+        from google.agents.cli import _activity
+
+        _activity.record_start(ctx, cmd)
+        from google.agents.cli import _auto_start
+
+        _auto_start.run_hook(
+            ctx.meta.get(COMMAND_NAMES_META_KEY, []),
+            ".".join(ctx.meta.get(COMMAND_PATH_META_KEY) or []) or None,
+        )
         return original(ctx)
 
     cmd.invoke = _invoke
@@ -239,12 +416,20 @@ def _source_path(cmd: Any) -> str | None:
         return None
 
 
-def patch_source_in_help(cmd: Any) -> None:
-    """Recursively patch all commands to show source location in --help epilog.
+# Opt-in debug env var for showing `Source: <path>` in `--help` epilogs.
+HELP_SOURCE_ENV = "AGENTS_CLI_DEBUG_HELP_SOURCE"
 
-    Idempotent: a command registered as lazy in two parents (e.g., the
-    `create` alias) would otherwise get its `format_epilog` wrapped twice
-    and render two `Source:` lines.
+
+def _help_source_enabled() -> bool:
+    return os.environ.get(HELP_SOURCE_ENV, "").strip().lower() in ("1", "true", "yes")
+
+
+def patch_source_in_help(cmd: Any) -> None:
+    """Recursively patch commands to show source location in --help when debugging.
+
+    Hidden from user-facing `--help` by default; set `AGENTS_CLI_DEBUG_HELP_SOURCE=1`
+    to display `Source: <path>`. Idempotent so a command shared between two parents
+    never renders two `Source:` lines.
     """
     if getattr(cmd, "_source_patched", False):
         return
@@ -253,6 +438,8 @@ def patch_source_in_help(cmd: Any) -> None:
 
     def _patched(ctx: click.Context, formatter: click.HelpFormatter) -> None:
         original(ctx, formatter)
+        if not _help_source_enabled():
+            return
         path = _source_path(cmd)
         if path:
             formatter.write("\n")
@@ -276,3 +463,104 @@ def is_set_on_command_line(option: str) -> bool:
         ctx is not None
         and ctx.get_parameter_source(option) == ParameterSource.COMMANDLINE
     )
+
+
+class BuiltinCommandNode(NamedTuple):
+    """One node yielded by ``walk_builtin_commands``."""
+
+    path: tuple[str, ...]
+    command: click.Command
+    is_group: bool
+    invocable: bool
+    deprecated: bool
+    options: frozenset[str]
+    visible_subcommands: frozenset[str]
+
+
+def _builtin_children(
+    group: click.Group, *, include_hidden: bool
+) -> tuple[frozenset[str], list[tuple[str, click.Command]]]:
+    """Return ``(visible_names, [(name, cmd), ...])`` for built-in subcommands only.
+
+    Bypasses ``LazyGroup._overrides`` and extension discovery so user or repo
+    extensions never pollute Click-tree exports or doc validation.
+    """
+    if isinstance(group, LazyGroup):
+        all_names = set(group.commands) | set(group._lazy_commands)
+        visible_names = frozenset(
+            name for name in all_names - group._hidden if group._is_visible(name)
+        )
+        walk_names = sorted(
+            name
+            for name in (all_names if include_hidden else visible_names)
+            if group._is_visible(name)
+        )
+        children: list[tuple[str, click.Command]] = []
+        filtered_visible: set[str] = set()
+        for name in walk_names:
+            if name in group.commands:
+                sub = group.commands[name]
+            else:
+                import_path, _ = group._lazy_commands[name]
+                module_path, attr = import_path.split(":")
+                sub = getattr(importlib.import_module(module_path), attr)
+            if not sub.hidden and name in visible_names:
+                filtered_visible.add(name)
+            if include_hidden or not sub.hidden:
+                children.append((name, sub))
+        return frozenset(filtered_visible), children
+
+    visible = frozenset(name for name, sub in group.commands.items() if not sub.hidden)
+    children = [
+        (name, sub)
+        for name, sub in sorted(group.commands.items())
+        if include_hidden or not sub.hidden
+    ]
+    return visible, children
+
+
+def walk_builtin_commands(
+    root: click.Group, *, include_hidden: bool = False
+) -> Iterator[BuiltinCommandNode]:
+    """Yield every built-in Click command in ``root`` (root first, sorted paths).
+
+    Ignores extension overrides and clears ``AGENTS_CLI_EXPERIMENTS`` during the
+    walk so callers see the deterministic built-in command tree.
+    """
+    prev_experiments = os.environ.pop("AGENTS_CLI_EXPERIMENTS", None)
+    try:
+
+        def _walk(
+            cmd: click.Command, path: tuple[str, ...]
+        ) -> Iterator[BuiltinCommandNode]:
+            ctx = click.Context(cmd)
+            is_group = isinstance(cmd, click.Group)
+            opts: set[str] = set(ctx.help_option_names)
+            for param in cmd.params:
+                if isinstance(param, click.Option) and not isinstance(
+                    param, RemovedOption
+                ):
+                    opts.update(param.opts)
+                    opts.update(param.secondary_opts)
+            if is_group:
+                visible_subs, children = _builtin_children(
+                    cmd, include_hidden=include_hidden
+                )
+            else:
+                visible_subs, children = frozenset(), []
+            yield BuiltinCommandNode(
+                path=path,
+                command=cmd,
+                is_group=is_group,
+                invocable=(not is_group) or bool(cmd.invoke_without_command),
+                deprecated=bool(cmd.deprecated),
+                options=frozenset(opts),
+                visible_subcommands=visible_subs,
+            )
+            for name, sub in children:
+                yield from _walk(sub, (*path, name))
+
+        yield from _walk(root, ())
+    finally:
+        if prev_experiments is not None:
+            os.environ["AGENTS_CLI_EXPERIMENTS"] = prev_experiments

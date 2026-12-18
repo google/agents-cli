@@ -22,12 +22,13 @@ from pathlib import Path
 
 import click
 
+from google.agents.cli._click import directory_option
 from google.agents.cli._fs import delete_path
 from google.agents.cli._trust import require_confirmation
-from google.agents.cli.extension._loader import is_inline_extension
+from google.agents.cli.extension._loader import clear_cache, is_inline_extension
 from google.agents.cli.extension._manifest import (
-    EXTENSIONS_FILE,
     ExtensionListError,
+    extensions_file_path,
     read_extension_list,
     remove_extension_entry,
 )
@@ -43,15 +44,18 @@ from google.agents.cli.extension._resolver import (
 from google.agents.cli.extension._skills import (
     SkillError,
     installed_skill_names,
-    link_skills_for_antigravity_if_global,
     other_scope_manifest,
     remove_skills,
     skills_dir_for_scope,
+)
+from google.agents.cli.extension.cmd_extension_group import (
+    require_project_root_for_directory,
 )
 
 
 @click.command("remove")
 @click.argument("name")
+@directory_option(help="Project directory (defaults to the current directory).")
 @click.option(
     "--global",
     "global_",
@@ -63,14 +67,23 @@ from google.agents.cli.extension._skills import (
     "Remove this extension and its vendored copy? "
     "Skills that another scope still uses are kept."
 )
-def cmd_remove(name: str, global_: bool, auto_approve: bool) -> None:
+def cmd_remove(
+    name: str,
+    global_: bool,
+    auto_approve: bool,
+    directory: Path | None = None,
+) -> None:
     """Remove an installed extension (project scope first, then user scope)."""
+    if not global_ and directory is not None:
+        require_project_root_for_directory(
+            directory, action="remove a user-scope extension (or pass --global)"
+        )
     unreadable_project_list: Path | None = None
     unreadable_user_list: Path | None = None
-    for scope, root in installed_scope_roots():
+    for scope, root in installed_scope_roots(cwd=directory):
         if global_ and scope == "project":
             continue
-        manifest = root / EXTENSIONS_FILE
+        manifest = extensions_file_path(root, scope)
         extension_list = read_extension_list(manifest, warn=True)
         if not extension_list.complete:
             if scope == "project":
@@ -109,6 +122,7 @@ def cmd_remove(name: str, global_: bool, auto_approve: bool) -> None:
         # extension again and finishes the job.
         try:
             remove_extension_entry(manifest, name)
+            clear_cache()
         except (OSError, ExtensionListError) as e:
             deleted = "Its skills and copy are" if skills_removed else "Its copy is"
             raise click.ClickException(
@@ -126,7 +140,7 @@ def cmd_remove(name: str, global_: bool, auto_approve: bool) -> None:
             raise _unreadable_list_error(
                 name, unreadable, f"it is installed at {scope} scope", global_=global_
             )
-    raise _not_installed_error(name, global_=global_)
+    raise _not_installed_error(name, global_=global_, cwd=directory)
 
 
 def _project_list_unreadable_error(name: str, project_list: Path) -> click.ClickException:
@@ -194,7 +208,6 @@ def _remove_skills_or_fail(
                 global_=global_,
             )
     failures = remove_skills(skills_dir, skill_names) if skill_names else []
-    link_skills_for_antigravity_if_global(skills_dir)
     if failures:
         raise click.ClickException(
             "\n".join(failures) + f"\n{_retry_hint(extension_name, global_=global_)}"
@@ -210,12 +223,16 @@ def _retry_hint(name: str, *, global_: bool) -> str:
     )
 
 
-def _not_installed_error(name: str, *, global_: bool) -> click.ClickException:
+def _not_installed_error(
+    name: str, *, global_: bool, cwd: Path | None = None
+) -> click.ClickException:
     if not global_:
         return click.ClickException(f"Extension {name!r} is not installed.")
-    project_root = scope_root("project")
+    project_root = scope_root("project", cwd=cwd)
     if project_root is not None:
-        project_list = read_extension_list(project_root / EXTENSIONS_FILE, warn=False)
+        project_list = read_extension_list(
+            extensions_file_path(project_root, "project"), warn=False
+        )
         if name in project_list.names:
             return click.ClickException(
                 f"Extension {name!r} is installed at project scope only. To remove "

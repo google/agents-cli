@@ -26,10 +26,12 @@ from typing import Any, NamedTuple, TypedDict
 
 import click
 
+from google.agents.cli import __version__
 from google.agents.cli._fs import delete_folder
-from google.agents.cli._git import is_commit_sha, is_option_like, run_git
+from google.agents.cli._git import github_path, is_commit_sha, is_option_like, run_git
 from google.agents.cli._output import Console
-from google.agents.cli._project import DEFAULT_BASE_TEMPLATE
+from google.agents.cli._project import DEFAULT_BASE_TEMPLATE, resolve_manifest_path
+from google.agents.cli._releases import EXTENSIONS_REPO, release_cap
 
 from ._remote_git import clone_branch_or_tag, clone_pinned_sha
 from .fs import walk_source_tree
@@ -168,7 +170,7 @@ def parse_agent_spec(agent_spec: str) -> RemoteTemplateSpec | None:
     if match:
         repo_url = match.group(1)
         template_path = (match.group(2) or "").strip("/")
-        git_ref = match.group(3) or "main"
+        git_ref = match.group(3) or _default_git_ref(repo_url)
 
         return RemoteTemplateSpec(
             repo_url=repo_url,
@@ -184,9 +186,8 @@ def parse_agent_spec(agent_spec: str) -> RemoteTemplateSpec | None:
         org = match.group(1)
         repo = match.group(2)
         template_path = (match.group(3) or "").strip("/")
-        git_ref = match.group(4) or "main"
-
         repo_url = f"https://github.com/{org}/{repo}"
+        git_ref = match.group(4) or _default_git_ref(repo_url)
 
         return RemoteTemplateSpec(
             repo_url=repo_url,
@@ -196,6 +197,16 @@ def parse_agent_spec(agent_spec: str) -> RemoteTemplateSpec | None:
         )
 
     return None
+
+
+def _default_git_ref(repo_url: str) -> str:
+    """Default to ``v<major>`` for first-party extensions on prerelease builds."""
+    repo = github_path(repo_url)
+    if repo is not None and repo.lower() == EXTENSIONS_REPO:
+        cap = release_cap(__version__)
+        if cap is not None and cap.is_prerelease:
+            return f"v{cap.major}"
+    return "main"
 
 
 def is_adk_shortcut(agent_spec: str) -> bool:
@@ -614,12 +625,12 @@ def _is_valid_agent_directory(path: str, language: str) -> bool:
 
 def _read_template_file_config(template_dir: pathlib.Path) -> _TemplateFileConfig:
     templateconfig_path = template_dir / ".template" / "templateconfig.yaml"
-    manifest_path = template_dir / AGENTS_CLI_MANIFEST_FILE
+    manifest_path = resolve_manifest_path(template_dir)
     pyproject_path = template_dir / "pyproject.toml"
 
     if templateconfig_path.exists():
         return _TemplateFileConfig(_read_templateconfig(templateconfig_path), {})
-    if manifest_path.exists():
+    if manifest_path is not None:
         return _TemplateFileConfig(_read_agents_cli_manifest(manifest_path), {})
     if pyproject_path.exists():
         return _read_pyproject_config(pyproject_path)

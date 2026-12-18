@@ -19,7 +19,6 @@ import time
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-import requests
 from packaging import version as pkg_version
 
 from google.agents.cli._output import Console
@@ -77,6 +76,9 @@ def agents_cli_version_pin() -> str:
 
 def get_latest_version() -> str:
     """Get the latest version available on PyPI."""
+    # Lazy: every command imports this module at startup, and only this needs requests.
+    import requests
+
     try:
         response = requests.get(f"https://pypi.org/pypi/{PACKAGE_NAME}/json", timeout=2)
         if response.status_code == 200:
@@ -101,8 +103,14 @@ def check_for_updates() -> tuple[bool, str, str]:
 
 
 def display_update_message() -> None:
-    """Check for updates and display a message if an update is available."""
-    if not _update_check_is_due():
+    """Check for updates and display a message if an update is available.
+
+    Skipped when ``AGENTS_CLI_NO_UPDATE_CHECK`` is set to a truthy value.
+    """
+    # Lazy: keeps the YAML import in _skills_check off this module's import path.
+    from google.agents.cli._skills_check import update_checks_disabled
+
+    if update_checks_disabled() or not _update_check_is_due():
         return
 
     try:

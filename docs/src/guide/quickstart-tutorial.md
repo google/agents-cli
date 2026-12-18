@@ -39,8 +39,8 @@ Your coding agent activates the `google-agents-cli-workflow` and `google-agents-
 - Scaffold the project:
 
 ```
-agents-cli create caveman-agent --agent adk_python --prototype --yes
-cd caveman-agent && agents-cli install
+agents-cli create caveman-agent --template adk_python --prototype --yes
+cd caveman-agent && uv sync
 ```
 
 You now have a working project with boilerplate agent code, tests, and eval datasets.
@@ -107,7 +107,7 @@ If cases fail, tell your coding agent what to fix:
 
 Your coding agent adjusts the instruction, re-runs the evaluation, and iterates until every case meets the bar you agreed on. Your coding agent records that bar as a threshold in the eval config, so `agents-cli eval run` ends with `RESULT: PASS` or `RESULT: FAIL` and exits 1 on a miss.
 
-Besides `eval run`, the `eval dataset synthesize` (ADK Python), `eval compare`, `eval analyze`, and `eval optimize` (ADK Python) commands cover synthetic case generation, regression diffing, failure clustering, and prompt auto-tuning. See the [Evaluation guide](evaluation.md#beyond-eval-run) for details.
+Besides `eval run`, `eval runs`, `eval dataset list`, `eval compare`, `eval analyze`, `eval dataset synthesize` (deprecated, ADK Python), and [`adk optimize`](https://adk.dev/optimize/) for ADK Python prompt auto-tuning (`eval optimize` is deprecated) cover run history, dataset inspection, regression diffing, failure clustering, and optimization. See the [Evaluation guide](evaluation.md#beyond-eval-run) for details.
 
 ---
 

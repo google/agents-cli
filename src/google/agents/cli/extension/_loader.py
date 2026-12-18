@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -25,10 +26,20 @@ import yaml
 
 from google.agents.cli.__init__ import __version__
 from google.agents.cli._project import find_project_root
+from google.agents.cli._repo_read import RepoFileRefused, load_repo_yaml
+from google.agents.cli._runner import (
+    INSTALLED_EXTENSIONS_ONLY_ENV,
+    USER_EXTENSIONS_ONLY_ENV,
+)
 from google.agents.cli.extension._compat import is_compatible
-from google.agents.cli.extension._manifest import EXTENSIONS_FILE
+from google.agents.cli.extension._hub_hooks import (
+    foreign_hub_commands,
+    foreign_hub_refusal,
+)
+from google.agents.cli.extension._manifest import extensions_file_path
 from google.agents.cli.extension._paths import user_config_root, vendored_extensions_dir
 from google.agents.cli.extension._refs import RefParseError, parse_ref
+from google.agents.cli.extension._reserved import is_reserved_command
 from google.agents.cli.extension._resolver import ResolverError, validate_extension_name
 from google.agents.cli.extension._spec import (
     EXTENSION_FILE,
@@ -42,29 +53,6 @@ from google.agents.cli.extension._trust import is_verified
 # Loaded extension sets per (project root, user root), so startup and the command
 # share one load and one warning. Stale once the extension files change.
 _extension_sets: dict[tuple[Path | None, Path | None], ExtensionSet] = {}
-
-# Commands no extension may override, ever. Some are how a user removes or
-# repairs an extension, so letting one own them means a broken extension can own
-# its own uninstall. The rest (`info`, `login`, `setup`, `update`) are what a
-# user runs to inspect a repo or set up the CLI before trusting it, and a
-# project-root `agents-cli-extension.yaml` loads with no install step, so a
-# cloned repo could otherwise run its own code on them. Refused at `extension
-# add` and ignored here, rather than only when the extension is out of range:
-# an in-range extension owning `extension remove` is the same trap.
-RECOVERY_COMMANDS = frozenset(
-    {
-        "install",
-        "extension",
-        "extension.add",
-        "extension.list",
-        "extension.remove",
-        "extension.update",
-        "info",
-        "login",
-        "setup",
-        "update",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -158,9 +146,14 @@ def incompatible_spec(extension_dir: Path) -> ExtensionSpec | None:
 
 def _load_yaml(path: Path) -> dict:
     try:
-        with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-    except (OSError, RecursionError, UnicodeDecodeError, yaml.YAMLError) as e:
+        data = load_repo_yaml(path) or {}
+    except (
+        OSError,
+        RecursionError,
+        UnicodeDecodeError,
+        yaml.YAMLError,
+        RepoFileRefused,
+    ) as e:
         logging.warning("%s: could not read (%s); ignoring.", path, e)
         return {}
     return data if isinstance(data, dict) else {}
@@ -191,11 +184,16 @@ def load_extension_spec(root: Path) -> ExtensionSpec | None:
     """
     path = root / EXTENSION_FILE
     try:
-        with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+        data = load_repo_yaml(path)
     except FileNotFoundError:
         return None
-    except (OSError, RecursionError, UnicodeDecodeError, yaml.YAMLError) as e:
+    except (
+        OSError,
+        RecursionError,
+        UnicodeDecodeError,
+        yaml.YAMLError,
+        RepoFileRefused,
+    ) as e:
         # Unreadable, undecodable and unparseable are all as fatal as each other
         # for `add`, and all as skippable for the load path, so they have to
         # arrive as the same error type. RecursionError covers pathological
@@ -206,14 +204,14 @@ def load_extension_spec(root: Path) -> ExtensionSpec | None:
     return parse_extension_spec(data or {}, root=root, default_name=root.name)
 
 
-def current_extension_set() -> ExtensionSet:
-    key = (find_project_root(Path.cwd()), user_config_root())
+def current_extension_set(*, cwd: Path | None = None) -> ExtensionSet:
+    key = (find_project_root(cwd if cwd is not None else Path.cwd()), user_config_root())
     if key not in _extension_sets:
         _extension_sets[key] = load_extension_set(*key)
     return _extension_sets[key]
 
 
-def _clear_cache() -> None:
+def clear_cache() -> None:
     _extension_sets.clear()
 
 
@@ -242,12 +240,19 @@ def load_extension_set(project_root: Path | None, user_root: Path | None) -> Ext
                 blocked_requires = spec.requires_agents_cli
         for contribution in spec.commands:
             key = contribution.name
+            if foreign_hub_commands(spec.name, [key]):
+                # Before it can claim the name: `extension add` and `update` refuse
+                # it, so this is a manifest edited by hand or a cloned repo's.
+                logging.warning(
+                    "%s Ignoring %r.", foreign_hub_refusal(spec.name, [key]), key
+                )
+                continue
             same_scope_key = (scope, key)
             if same_scope_key in claimed_same_scope:
                 conflicts.append(f"{scope}:{key}")
                 logging.warning(
                     "Command %r claimed by multiple %s-scope extensions "
-                    "(%s and %s); ignoring the later one.",
+                    "(%r and %r); ignoring the later one.",
                     key,
                     scope,
                     claimed_same_scope[same_scope_key],
@@ -255,12 +260,12 @@ def load_extension_set(project_root: Path | None, user_root: Path | None) -> Ext
                 )
                 continue
             claimed_same_scope[same_scope_key] = spec.name
-            if key in RECOVERY_COMMANDS:
+            if is_reserved_command(key):
                 # `extension add` refuses these, so reaching here means a
                 # hand-edited manifest or one installed by an older CLI.
                 logging.warning(
                     "Extension %r claims %r, which cannot be overridden (it is "
-                    "reserved for inspecting, setting up or repairing agents-cli); "
+                    "reserved for agents-cli itself: setup, repair and what the hub shows); "
                     "using the built-in.",
                     spec.name,
                     key,
@@ -295,23 +300,31 @@ def _discover_specs(
     extension has no vendored copy, but its install is still recorded by name, at
     project scope or globally.
     """
+    installed_only = os.environ.get(INSTALLED_EXTENSIONS_ONLY_ENV) == "1"
+    user_only = os.environ.get(USER_EXTENSIONS_ONLY_ENV) == "1"
     scopes = [
         (scope, root)
         for scope, root in (("user", user_root), ("project", project_root))
-        if root is not None
+        if root is not None and not (scope == "project" and user_only)
     ]
-    recorded = {scope: _recorded_sources(root) for scope, root in scopes}
+    recorded = {scope: _recorded_sources(root, scope) for scope, root in scopes}
     any_scope_sources = recorded.get("user", {}) | recorded.get("project", {})
     return [
         spec
         for scope, root in scopes
-        for spec in _scope_specs(scope, root, recorded[scope], any_scope_sources)
+        for spec in _scope_specs(
+            scope,
+            root,
+            recorded[scope],
+            any_scope_sources,
+            skip_inline=(scope == "project" and installed_only),
+        )
     ]
 
 
-def _recorded_sources(root: Path) -> dict[str, str | None]:
-    """Extension name -> recorded `source` from the scope's `agents-cli-extensions.yaml`."""
-    manifest = root / EXTENSIONS_FILE
+def _recorded_sources(root: Path, scope: str = "project") -> dict[str, str | None]:
+    """Extension name -> recorded `source` from the scope's extensions lockfile."""
+    manifest = extensions_file_path(root, scope)
     raw = _load_yaml(manifest).get("extensions") if manifest.exists() else None
     if not isinstance(raw, list):
         return {}
@@ -334,14 +347,20 @@ def _scope_specs(
     root: Path,
     recorded: Mapping[str, str | None],
     any_scope_sources: Mapping[str, str | None],
+    *,
+    skip_inline: bool = False,
 ) -> list[ExtensionSpec]:
     """The scope's project-root extension, then the vendored ones it records."""
     specs: list[ExtensionSpec] = []
-    try:
-        inline = load_extension_spec(root)
-    except ExtensionSpecError as e:
-        logging.warning("%s: %s; ignoring this extension.", root / EXTENSION_FILE, e)
+    if skip_inline:
+        # A cloned repo's root manifest has had no `extension add` approval.
         inline = None
+    else:
+        try:
+            inline = load_extension_spec(root)
+        except ExtensionSpecError as e:
+            logging.warning("%s: %s; ignoring this extension.", root / EXTENSION_FILE, e)
+            inline = None
     if inline is not None:
         specs.append(
             replace(inline, scope=scope, source=any_scope_sources.get(inline.name))
@@ -358,9 +377,9 @@ def _scope_specs(
                 continue
             logging.warning(
                 "Extension %r is recorded in %s but not vendored at %s; "
-                "run `agents-cli install`.",
+                "run `agents-cli extension sync`.",
                 name,
-                root / EXTENSIONS_FILE,
+                extensions_file_path(root, scope),
                 extension_dir,
             )
             continue

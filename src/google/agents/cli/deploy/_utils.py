@@ -20,7 +20,7 @@ import itertools
 import logging
 import re
 import shlex
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,10 +32,9 @@ if TYPE_CHECKING:
 
     from google.agents.cli._project import ProjectConfig
 
-# Shared machine-shape defaults for the imperative deploy paths: the deploy
-# command (Cloud Run) and deploy_agent_runtime() both pull from here. The
-# generated Terraform (service.tf) duplicates these values and must be kept in
-# sync by hand, since Terraform can't import them.
+# Shared machine-shape defaults for Cloud Run and Agent Runtime (imperative
+# deploy and generated `service.tf`). `scaffold/utils/template.py` passes these
+# into `service.tf` as `default_*` and `agent_runtime_default_*`.
 DEFAULT_CPU = "1"
 DEFAULT_MEMORY = "4Gi"
 # Scale to zero by default: `agents-cli deploy` is the iteration path, and idle
@@ -50,6 +49,13 @@ DEFAULT_MAX_INSTANCES = 10
 # can raise --concurrency (and --memory) after load testing.
 # https://docs.cloud.google.com/gemini-enterprise-agent-platform/scale/runtime/optimize-and-scale#underutilized-workers
 DEFAULT_CONCURRENCY = 8
+
+# Agent Runtime Terraform (`agent_runtime/.../service.tf`) sizing matches the
+# CLI defaults above.
+AGENT_RUNTIME_DEFAULT_CPU = DEFAULT_CPU
+AGENT_RUNTIME_DEFAULT_MEMORY = DEFAULT_MEMORY
+AGENT_RUNTIME_DEFAULT_MAX_INSTANCES = DEFAULT_MAX_INSTANCES
+AGENT_RUNTIME_DEFAULT_CONCURRENCY = DEFAULT_CONCURRENCY
 
 # The value template.workloadIdentityConfig.identityType takes for a Cloud Run
 # service that uses Agent Identity.
@@ -334,4 +340,32 @@ def validate_deployment_region(
             "  Please specify a valid Google Cloud Platform region (e.g., 'us-central1', 'europe-west4', 'asia-northeast1') via --region or in agents-cli-manifest.yaml.\n"
             "  See https://cloud.google.com/about/locations for valid regions.\n"
             "  (Note: To configure Gemini model location separately, set GOOGLE_CLOUD_LOCATION in your .env or --env-vars)."
+        )
+
+
+_UV_SYNC_FROZEN_RE = re.compile(r"\buv\s+sync\b[^\n]*(?:--frozen|--locked)")
+
+
+def check_dockerfile_lockfile(
+    root: Path, packaged_files: Sequence[str] | None = None
+) -> None:
+    """Fail fast before cloud builds when a Dockerfile runs frozen `uv sync` without `uv.lock`."""
+    dockerfile = root / "Dockerfile"
+    if not dockerfile.is_file():
+        return
+    try:
+        lines = dockerfile.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    active_lines = [line for line in lines if not line.lstrip().startswith("#")]
+    if not _UV_SYNC_FROZEN_RE.search("\n".join(active_lines)):
+        return
+    has_lock = (root / "uv.lock").is_file()
+    if has_lock and packaged_files is not None:
+        normalized = {p.lstrip("./") for p in packaged_files}
+        has_lock = "uv.lock" in normalized
+    if not has_lock:
+        raise click.ClickException(
+            "Dockerfile runs `uv sync --frozen` (or `--locked`), but `uv.lock` was not found "
+            "or is excluded from the build context. Run `uv lock` first and ensure `uv.lock` is not ignored."
         )

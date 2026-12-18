@@ -23,7 +23,12 @@ from locust import HttpUser, between, task
 # Resolve the deployed Agent Runtime from deployment metadata. Agent Runtime has
 # no public service URL; it proxies the container's HTTP routes (e.g. /run_sse)
 # under the reasoningEngines ".../api/<route>" passthrough path.
-with open("deployment_metadata.json", encoding="utf-8") as f:
+_METADATA_PATH = (
+    ".agents-cli/deployment_metadata.json"
+    if os.path.exists(".agents-cli/deployment_metadata.json")
+    else "deployment_metadata.json"
+)
+with open(_METADATA_PATH, encoding="utf-8") as f:
     remote_agent_runtime_id = json.load(f)["remote_agent_runtime_id"]
 
 # Format: projects/{project_number}/locations/{location}/reasoningEngines/{id}

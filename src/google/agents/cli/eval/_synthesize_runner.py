@@ -91,8 +91,8 @@ def _patch_eval_tool_introspection():
     """Make the eval SDK tolerate ADK toolsets / tool-less workflow agents.
 
     The SDK's ``_get_tool_declarations_from_agent`` crashes on ADK toolsets.
-    Missing ``tools`` is fixed upstream (python-aiplatform#6865), but the
-    user's project may run an older SDK. No-op if the SDK layout changes.
+    Missing ``tools`` is fixed in newer SDK versions, but the user's project
+    may run an older SDK. No-op if the SDK layout changes.
     """
     try:
         AgentConfig = types.evals.AgentConfig

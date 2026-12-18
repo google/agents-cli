@@ -21,15 +21,22 @@ emits, so `agents-cli eval grade` consumes the output unchanged.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import json
 import logging
 import os
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from _content import content_to_text
+
+_TELEMETRY_ENV = "AGENTS_CLI_EVAL_TELEMETRY_PATH"
+_TIMEOUT_ENV = "AGENTS_CLI_EVAL_TIMEOUT"
+_RETRIES_ENV = "AGENTS_CLI_EVAL_RETRIES"
 
 
 def _resolve_output_path(output: str) -> Path:
@@ -47,10 +54,13 @@ def _resolve_output_path(output: str) -> Path:
 
 def _agent_name() -> str:
     default_name = "agent"
-    manifest = Path("agents-cli-manifest.yaml")
+    manifest = Path(".agents-cli/manifest.yaml")
+    if not manifest.exists():
+        manifest = Path("agents-cli-manifest.yaml")
     if not manifest.exists():
         logging.warning(
-            "%s not found; using %r as the agent name.", manifest, default_name
+            ".agents-cli/manifest.yaml not found; using %r as the agent name.",
+            default_name,
         )
         return default_name
     try:
@@ -89,8 +99,137 @@ def _prompt_text(prompt: object) -> str | None:
     return None
 
 
+def _msg_attr(msg: object, name: str, default: Any = None) -> Any:
+    val = getattr(msg, name, None)
+    if val is None and isinstance(msg, dict):
+        return msg.get(name, default)
+    return default if val is None else val
+
+
+def _parse_timeout(raw: str | None) -> float | None:
+    if raw is None or not str(raw).strip():
+        return None
+    val = float(raw)
+    return val if val > 0 else None
+
+
+def _parse_retries(raw: str | None) -> int:
+    if raw is None or not str(raw).strip():
+        return 0
+    return max(0, int(raw))
+
+
+def _usage_metadata_from_message(msg: object) -> dict[str, int] | None:
+    raw = _msg_attr(msg, "usage_metadata")
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, int] = {}
+    if raw.get("input_tokens") is not None:
+        out["promptTokenCount"] = int(raw["input_tokens"])
+    out_details = raw.get("output_token_details")
+    reasoning: int | None = None
+    if isinstance(out_details, dict) and out_details.get("reasoning") is not None:
+        reasoning = int(out_details["reasoning"])
+        out["thoughtsTokenCount"] = reasoning
+    if raw.get("output_tokens") is not None:
+        output_tokens = int(raw["output_tokens"])
+        # LangChain's output_tokens already includes reasoning tokens.
+        if reasoning is not None and reasoning <= output_tokens:
+            output_tokens -= reasoning
+        out["candidatesTokenCount"] = output_tokens
+    in_details = raw.get("input_token_details")
+    if isinstance(in_details, dict) and in_details.get("cache_read") is not None:
+        out["cachedContentTokenCount"] = int(in_details["cache_read"])
+    return out or None
+
+
+def _model_name_from_message(msg: object) -> str | None:
+    meta = _msg_attr(msg, "response_metadata")
+    if isinstance(meta, dict):
+        for key in ("model_name", "model"):
+            val = meta.get(key)
+            if isinstance(val, str) and val:
+                return val
+    return None
+
+
+def _messages_to_events(
+    messages: list[object], agent_name: str, prompt: str
+) -> tuple[str, list[dict[str, Any]]]:
+    """Extract final reply text and ADK-shaped telemetry events from LangGraph messages."""
+    events: list[dict[str, Any]] = [
+        {
+            "author": "user",
+            "content": {"role": "user", "parts": [{"text": prompt}]},
+        }
+    ]
+    reply_text = ""
+    for msg in messages:
+        msg_type = str(_msg_attr(msg, "type", "") or _msg_attr(msg, "role", "")).lower()
+        if msg_type in ("human", "user"):
+            continue
+        content = content_to_text(_msg_attr(msg, "content", ""))
+        tool_call_id = _msg_attr(msg, "tool_call_id")
+        if msg_type == "tool" or tool_call_id:
+            events.append(
+                {
+                    "author": agent_name,
+                    "content": {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "function_response": {
+                                    "id": str(tool_call_id) if tool_call_id else None,
+                                    "name": str(_msg_attr(msg, "name") or ""),
+                                    "response": {"result": content},
+                                }
+                            }
+                        ],
+                    },
+                }
+            )
+            continue
+
+        parts: list[dict[str, Any]] = []
+        if content:
+            parts.append({"text": content})
+            reply_text = content
+        raw_tool_calls = _msg_attr(msg, "tool_calls") or []
+        for tc in raw_tool_calls:
+            if isinstance(tc, dict) and tc.get("name"):
+                parts.append(
+                    {
+                        "function_call": {
+                            "id": tc.get("id"),
+                            "name": tc["name"],
+                            "args": dict(tc.get("args") or {}),
+                        }
+                    }
+                )
+        usage = _usage_metadata_from_message(msg)
+        model_version = _model_name_from_message(msg)
+        if parts or usage is not None or model_version is not None:
+            ev: dict[str, Any] = {
+                "author": agent_name,
+                "content": {"role": "model", "parts": parts},
+            }
+            if usage is not None:
+                ev["usageMetadata"] = usage
+            if model_version is not None:
+                ev["modelVersion"] = model_version
+            events.append(ev)
+    return reply_text, events
+
+
 def generate_traces(
-    dataset: dict, agent_name: str, infer: Callable[[str], str]
+    dataset: dict,
+    agent_name: str,
+    infer: Callable[[str], str],
+    *,
+    infer_with_events: Callable[[str], tuple[str, list[dict[str, Any]], float]]
+    | None = None,
+    telemetry_out: list[dict[str, Any]] | None = None,
+    on_case_start: Callable[[], None] | None = None,
 ) -> dict:
     """Fill each eval case with the agent's replies. Returns the same shape.
 
@@ -103,16 +242,44 @@ def generate_traces(
     Handles both input shapes: a case with a top-level `prompt`, and a case
     whose `agent_data.turns` end in a user event.
     """
-    for case in dataset.get("eval_cases") or []:
+
+    def _run_turn(prompt: str) -> tuple[str, list[dict[str, Any]], float]:
+        if infer_with_events is not None:
+            return infer_with_events(prompt)
+        started = time.perf_counter()
+        text = infer(prompt)
+        dur = round(time.perf_counter() - started, 6)
+        return (
+            text,
+            [
+                {
+                    "author": "user",
+                    "content": {"role": "user", "parts": [{"text": prompt}]},
+                },
+                {
+                    "author": agent_name,
+                    "content": {"role": "model", "parts": [{"text": text}]},
+                },
+            ],
+            dur,
+        )
+
+    for case_idx, case in enumerate(dataset.get("eval_cases") or []):
+        if on_case_start is not None:
+            on_case_start()
         agent_data = case.setdefault("agent_data", {})
         turns = agent_data.setdefault("turns", [])
         reply: str | None = None
+        case_telemetry_turns: list[dict[str, Any]] = []
 
-        for turn in turns:
+        for t_idx, turn in enumerate(turns):
             prompt = _user_prompt(turn)
             if prompt is None:
                 continue
-            reply = infer(prompt)
+            reply, tel_events, dur = _run_turn(prompt)
+            case_telemetry_turns.append(
+                {"turn_index": t_idx, "duration_seconds": dur, "events": tel_events}
+            )
             turn.setdefault("events", []).append(
                 {
                     "author": agent_name,
@@ -126,7 +293,10 @@ def generate_traces(
         if not turns:
             prompt = _prompt_text(case.get("prompt"))
             if prompt is not None:
-                reply = infer(prompt)
+                reply, tel_events, dur = _run_turn(prompt)
+                case_telemetry_turns.append(
+                    {"turn_index": 0, "duration_seconds": dur, "events": tel_events}
+                )
                 turns.append(
                     {
                         "events": [
@@ -149,6 +319,19 @@ def generate_traces(
             case.setdefault("responses", []).append(
                 {"response": {"role": "model", "parts": [{"text": reply}]}}
             )
+
+        if telemetry_out is not None:
+            telemetry_out.append(
+                {
+                    "eval_case_id": (
+                        case.get("eval_case_id")
+                        or case.get("eval_id")
+                        or case.get("id")
+                        or f"case_{case_idx}"
+                    ),
+                    "turns": case_telemetry_turns,
+                }
+            )
     return dataset
 
 
@@ -163,6 +346,19 @@ def main() -> int:
     parser.add_argument("--app-name", default=None, help="Ignored; no server here.")
     parser.add_argument(
         "--concurrency", default=None, help="Ignored; cases run in order."
+    )
+    parser.add_argument(
+        "--timeout",
+        default=os.environ.get(_TIMEOUT_ENV),
+        help="Per-turn timeout in seconds (also read from AGENTS_CLI_EVAL_TIMEOUT).",
+    )
+    parser.add_argument(
+        "--retries",
+        default=os.environ.get(_RETRIES_ENV),
+        help="Retries per failed turn (also read from AGENTS_CLI_EVAL_RETRIES).",
+    )
+    parser.add_argument(
+        "--format", default=None, help="Ignored; outputs EvaluationDataset JSON."
     )
     parser.add_argument(
         "--header", action="append", default=[], help="Ignored; no server."
@@ -180,25 +376,85 @@ def main() -> int:
 
     from app.agent import root_agent
 
-    def infer(prompt: str) -> str:
+    agent_name = _agent_name()
+    timeout = _parse_timeout(args.timeout)
+    retries = _parse_retries(args.retries)
+    case_agent: Any = None
+
+    def _prepare_case_agent() -> None:
+        nonlocal case_agent
         agent = root_agent
         if getattr(agent, "store", None) is None and hasattr(agent, "copy"):
             from langgraph.store.memory import InMemoryStore
 
             agent = agent.copy(update={"store": InMemoryStore()})
-        result = agent.invoke({"messages": [{"role": "user", "content": prompt}]})
-        last = result["messages"][-1]
-        # getattr handles LangChain BaseMessage objects; fall back to dict access
-        # for plain dicts. Avoid calling .get() on a BaseMessage (no such method).
-        content = getattr(last, "content", None)
-        if content is None and isinstance(last, dict):
-            content = last.get("content", "")
-        return content_to_text(content)
+        case_agent = agent
+
+    def _invoke_with_policy(agent: Any, prompt: str) -> dict[str, Any]:
+        payload = {"messages": [{"role": "user", "content": prompt}]}
+        last_exc: Exception | None = None
+        for attempt in range(retries + 1):
+            try:
+                if timeout is None:
+                    return agent.invoke(payload)
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                future = pool.submit(agent.invoke, payload)
+                try:
+                    return future.result(timeout=timeout)
+                finally:
+                    pool.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:
+                last_exc = exc
+                if attempt < retries:
+                    logging.warning(
+                        "Turn failed (attempt %d/%d): %s; retrying.",
+                        attempt + 1,
+                        retries + 1,
+                        exc,
+                    )
+        assert last_exc is not None
+        raise last_exc
+
+    def infer_with_events(prompt: str) -> tuple[str, list[dict[str, Any]], float]:
+        if case_agent is None:
+            _prepare_case_agent()
+        started = time.perf_counter()
+        result = _invoke_with_policy(case_agent, prompt)
+        elapsed = round(time.perf_counter() - started, 6)
+        messages = list(result.get("messages") or [])
+        reply_text, events = _messages_to_events(messages, agent_name, prompt)
+        if not reply_text and messages:
+            last = messages[-1]
+            # getattr handles LangChain BaseMessage objects; fall back to dict access
+            # for plain dicts. Avoid calling .get() on a BaseMessage (no such method).
+            content = getattr(last, "content", None)
+            if content is None and isinstance(last, dict):
+                content = last.get("content", "")
+            reply_text = content_to_text(content)
+        return reply_text, events, elapsed
+
+    def infer(prompt: str) -> str:
+        return infer_with_events(prompt)[0]
 
     raw = json.loads(Path(args.dataset).read_text(encoding="utf-8"))
-    out = generate_traces(raw, _agent_name(), infer)
+    telemetry_path = os.environ.get(_TELEMETRY_ENV)
+    telemetry_cases: list[dict[str, Any]] | None = [] if telemetry_path else None
+    out = generate_traces(
+        raw,
+        agent_name,
+        infer,
+        infer_with_events=infer_with_events if telemetry_path else None,
+        telemetry_out=telemetry_cases,
+        on_case_start=_prepare_case_agent,
+    )
     out_path = _resolve_output_path(args.output)
     out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    if telemetry_path and telemetry_cases is not None:
+        tel_dest = Path(telemetry_path)
+        tel_dest.parent.mkdir(parents=True, exist_ok=True)
+        tel_dest.write_text(
+            json.dumps({"cases": telemetry_cases}, indent=2), encoding="utf-8"
+        )
     print(f"[langchain-generate] wrote {out_path}")
     return 0
 

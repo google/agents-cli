@@ -26,8 +26,14 @@ from typing import Any, Literal
 
 import yaml
 
-from google.agents.cli._project import NESTED_CREATE_PARAMS
+from google.agents.cli._project import NESTED_CREATE_PARAMS, resolve_manifest_path
 
+from ._config_layout import (
+    legacy_upgrade_override,
+)
+from ._config_layout import (
+    migrate_legacy_python_config as migrate_legacy_python_config,
+)
 from .eval_migration import NEW_DATASETS_DIR
 from .file_categories import categorize_file, matches_any_pattern
 
@@ -144,6 +150,17 @@ def three_way_compare(
             category=category,
             action="preserve",
             reason="Dependencies (requires merge handling)",
+        )
+
+    override = legacy_upgrade_override(relative_path, project_dir, new_template_dir)
+    if override is not None:
+        action, reason, preserve_type = override
+        return FileCompareResult(
+            path=relative_path,
+            category=category,
+            action=action,
+            reason=reason,
+            preserve_type=preserve_type,
         )
 
     old_template_file = old_template_dir / relative_path
@@ -727,9 +744,12 @@ def update_acli_metadata(
     Returns:
         True if the manifest was written.
     """
-    manifest_path = project_dir / "agents-cli-manifest.yaml"
-    if not manifest_path.exists():
-        logging.warning(f"Manifest not found: {manifest_path}")
+    manifest_path = resolve_manifest_path(project_dir)
+    if manifest_path is None:
+        logging.warning(
+            "Manifest not found in %s (.agents-cli/manifest.yaml or agents-cli-manifest.yaml)",
+            project_dir,
+        )
         return False
 
     try:
@@ -785,79 +805,6 @@ def update_acli_metadata(
         logging.warning(f"Could not update ACLI metadata in {manifest_path}: {e}")
         return False
     return True
-
-
-def migrate_legacy_python_config(
-    project_dir: pathlib.Path, dry_run: bool = False
-) -> None:
-    """Extract legacy [tool.agents-cli] config from pyproject.toml and write to agents-cli-manifest.yaml."""
-    pyproject_path = project_dir / "pyproject.toml"
-    manifest_path = project_dir / "agents-cli-manifest.yaml"
-
-    if not pyproject_path.exists():
-        return
-
-    import tomlkit
-
-    content = pyproject_path.read_text(encoding="utf-8")
-    doc = tomlkit.parse(content)
-
-    tool_section = doc.get("tool", {})
-    acli = tool_section.get("agents-cli")
-    if acli is None:
-        return
-
-    if manifest_path.exists():
-        import click
-
-        click.secho(
-            "  ▸ Legacy [tool.agents-cli] section found in pyproject.toml but agents-cli-manifest.yaml already exists. The legacy config will be ignored and that section can be safely deleted.",
-            fg="yellow",
-            dim=True,
-        )
-        return
-
-    if dry_run:
-        import click
-
-        click.secho(
-            "  ▸ [Dry run] Legacy pyproject.toml configuration would be migrated to agents-cli-manifest.yaml",
-            fg="yellow",
-            dim=True,
-        )
-        return
-
-    # Reconstruct new manifest content
-    manifest_data = {}
-    project_section = doc.get("project", {})
-    name = project_section.get("name") or acli.get("name")
-    if name:
-        manifest_data["name"] = str(name)
-
-    # Copy all config parameters directly, except name
-    acli_unwrapped = acli.unwrap()
-    for k, v in acli_unwrapped.items():
-        if k != "name" and v is not None:
-            manifest_data[k] = v
-
-    import yaml
-
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(manifest_data, f, default_flow_style=False, sort_keys=False)
-
-    # Remove legacy tool config lines from pyproject.toml last, after manifest write succeeds
-    del tool_section["agents-cli"]
-    if not tool_section:
-        del doc["tool"]
-    pyproject_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
-
-    import click
-
-    click.secho(
-        "  ▸ Legacy pyproject.toml configuration successfully migrated to agents-cli-manifest.yaml",
-        fg="cyan",
-        dim=True,
-    )
 
 
 def compare_all_files(

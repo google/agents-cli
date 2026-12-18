@@ -34,16 +34,38 @@ from packaging.utils import canonicalize_name
 from rich.markup import escape
 from rich.prompt import Confirm, IntPrompt
 
-from google.agents.cli._defaults import DEFAULT_MODEL, GCP_PROJECT_PLACEHOLDER
+from google.agents.cli import _internal_loader
+from google.agents.cli._defaults import (
+    DEFAULT_MODEL,
+    DEFAULT_REGION,
+    GCP_PROJECT_PLACEHOLDER,
+)
+from google.agents.cli._experiments import resolve_experiment
 from google.agents.cli._output import Console
 from google.agents.cli._project import (
     AGENT_IDENTITY,
+    PROJECT_CONFIG_DIR,
     SERVICE_ACCOUNT,
     agent_package_name,
 )
 from google.agents.cli._project import root_agent_name as derive_root_agent_name
+from google.agents.cli.deploy._utils import (
+    AGENT_RUNTIME_DEFAULT_CONCURRENCY,
+    AGENT_RUNTIME_DEFAULT_CPU,
+    AGENT_RUNTIME_DEFAULT_MAX_INSTANCES,
+    AGENT_RUNTIME_DEFAULT_MEMORY,
+    DEFAULT_CONCURRENCY,
+    DEFAULT_CPU,
+    DEFAULT_MAX_INSTANCES,
+    DEFAULT_MEMORY,
+)
 
 from . import go_overlay
+from ._config_layout import (
+    merge_project_config_dir,
+    prune_preserved_config_in_staged,
+    relocate_generated_config_for_legacy_layout,
+)
 from .copy_files import (
     DEFAULT_FRONTEND,
     CopyOptions,
@@ -144,6 +166,13 @@ CONDITIONAL_FILES = {
     ),
     "deployment/terraform/cicd/wif.tf": (
         lambda c: c.get("cicd_runner") == "github_actions"
+    ),
+    # The SQL the agent's startup fallback runs; `agents-cli deploy` reads its own copy.
+    # A template shipping its own `app_utils/bq_analytics` package keeps it.
+    "{agent_directory}/app_utils/bq_analytics": (
+        lambda c: (
+            c.get("bq_analytics", False) or c.get("template_owns_bq_analytics", False)
+        )
     ),
 }
 
@@ -497,6 +526,43 @@ def generate_java_package_vars(project_name: str) -> dict[str, str]:
     }
 
 
+def iter_agent_dirs() -> list[tuple[str, pathlib.Path]]:
+    """Return ``(agent_name, agent_dir)`` pairs for core and optional internal templates."""
+    agents_dir = pathlib.Path(__file__).parent.parent / "agents"
+    entries: dict[str, pathlib.Path] = {}
+    for agent_dir in agents_dir.iterdir():
+        if agent_dir.is_dir() and not agent_dir.name.startswith("__"):
+            entries[agent_dir.name] = agent_dir
+    internal = _internal_loader.load_internal()
+    if internal is not None:
+        for name, extra_dir in internal.extra_agent_templates().items():
+            if extra_dir.is_dir():
+                entries[name] = extra_dir
+    return list(entries.items())
+
+
+def resolve_agent_dir(agent_name: str) -> pathlib.Path:
+    """Resolve the directory for ``agent_name`` in core or optional internal templates."""
+    core_dir = pathlib.Path(__file__).parent.parent / "agents" / agent_name
+    if core_dir.is_dir():
+        return core_dir
+    internal = _internal_loader.load_internal()
+    if internal is not None:
+        extra = internal.extra_agent_templates().get(agent_name)
+        if extra is not None and extra.is_dir():
+            return extra
+    return core_dir
+
+
+def bq_analytics_templates() -> frozenset[str]:
+    """Return template names that support BigQuery Agent Analytics by default."""
+    internal = _internal_loader.load_internal()
+    extra = (
+        internal.extra_bq_analytics_templates() if internal is not None else frozenset()
+    )
+    return frozenset({"adk_python", "adk"}) | extra
+
+
 def get_available_agents(
     deployment_target: str | None = None, include_hidden: bool = False
 ) -> dict:
@@ -510,69 +576,74 @@ def get_available_agents(
         include_hidden: If True, include agents marked as hidden in templateconfig.
             Agents of a language whose experiment is off are never included.
     """
+    internal = _internal_loader.load_internal()
     # Define display order for agents within each group
-    PRIORITY_ORDER = {
-        "adk_python": 0,
-    }
+    priority_order: dict[str, int] = {"adk_python": 0}
+    if internal is not None:
+        priority_order.update(internal.template_priorities())
+    non_base = internal.non_base_templates() if internal is not None else frozenset()
 
     agents_list = []
-    agents_dir = pathlib.Path(__file__).parent.parent / "agents"
     # Resolved once, so a malformed AGENTS_CLI_EXPERIMENTS warns once per language.
     disabled_languages = {
         lang for lang in LANGUAGE_CONFIGS if not is_language_enabled(lang)
     }
 
-    for agent_dir in agents_dir.iterdir():
-        if agent_dir.is_dir() and not agent_dir.name.startswith("__"):
-            template_config_path = agent_dir / ".template" / "templateconfig.yaml"
-            if template_config_path.exists():
-                try:
-                    with open(template_config_path, encoding="utf-8") as f:
-                        config = yaml.safe_load(f)
-                    agent_name = agent_dir.name
-                    settings = config.get("settings", {})
+    for agent_name, agent_dir in iter_agent_dirs():
+        template_config_path = agent_dir / ".template" / "templateconfig.yaml"
+        if template_config_path.exists():
+            try:
+                with open(template_config_path, encoding="utf-8") as f:
+                    config = yaml.safe_load(f)
+                settings = config.get("settings", {})
 
-                    # Determine language (default to python)
-                    language = settings.get("language", "python")
+                # Skip experiment-gated agents until their experiment is enabled
+                experiment = config.get("experiment")
+                if experiment and not resolve_experiment(experiment):
+                    continue
 
-                    if language in disabled_languages:
+                # Determine language (default to python)
+                language = settings.get("language", "python")
+
+                if language in disabled_languages:
+                    continue
+                # Skip hidden agents unless explicitly requested
+                if not include_hidden and config.get("hidden", False):
+                    continue
+
+                # Skip if deployment target specified and agent doesn't support it
+                if deployment_target:
+                    targets = settings.get("deployment_targets", [])
+                    if isinstance(targets, str):
+                        targets = [targets]
+                    if deployment_target not in targets:
                         continue
-                    # Skip hidden agents unless explicitly requested
-                    if not include_hidden and config.get("hidden", False):
-                        continue
 
-                    # Skip if deployment target specified and agent doesn't support it
-                    if deployment_target:
-                        targets = settings.get("deployment_targets", [])
-                        if isinstance(targets, str):
-                            targets = [targets]
-                        if deployment_target not in targets:
-                            continue
+                # Determine framework from tags
+                tags = settings.get("tags", [])
+                if "custom_a2a" in tags or "langgraph" in tags:
+                    framework = "custom_a2a"
+                elif "adk" in tags:
+                    framework = "adk"
+                else:
+                    framework = "other"
 
-                    # Determine framework from tags
-                    tags = settings.get("tags", [])
-                    if "custom_a2a" in tags or "langgraph" in tags:
-                        framework = "custom_a2a"
-                    elif "adk" in tags:
-                        framework = "adk"
-                    else:
-                        framework = "other"
+                description = config.get("description", "No description available")
+                display_name = config.get("display_name", agent_name)
+                priority = priority_order.get(agent_name, 100)
 
-                    description = config.get("description", "No description available")
-                    display_name = config.get("display_name", agent_name)
-                    priority = PRIORITY_ORDER.get(agent_name, 100)
-
-                    agent_info = {
-                        "name": agent_name,
-                        "display_name": display_name,
-                        "description": description,
-                        "language": language,
-                        "framework": framework,
-                        "priority": priority,
-                    }
-                    agents_list.append(agent_info)
-                except Exception as e:
-                    logging.warning(f"Could not load agent from {agent_dir}: {e}")
+                agent_info = {
+                    "name": agent_name,
+                    "display_name": display_name,
+                    "description": description,
+                    "language": language,
+                    "framework": framework,
+                    "priority": priority,
+                    "exclude_from_base_templates": agent_name in non_base,
+                }
+                agents_list.append(agent_info)
+            except Exception as e:
+                logging.warning(f"Could not load agent from {agent_dir}: {e}")
 
     # Group by language in LANGUAGE_CONFIGS order; unknown languages sort last.
     group_order_by_language = {lang: i for i, lang in enumerate(LANGUAGE_CONFIGS)}
@@ -598,7 +669,13 @@ def get_available_base_templates() -> list[str]:
         List of base template names.
     """
     agents = get_available_agents()
-    return sorted([agent_info["name"] for agent_info in agents.values()])
+    return sorted(
+        [
+            agent_info["name"]
+            for agent_info in agents.values()
+            if not agent_info.get("exclude_from_base_templates")
+        ]
+    )
 
 
 def validate_base_template(base_template: str) -> bool:
@@ -614,7 +691,9 @@ def validate_base_template(base_template: str) -> bool:
     if not isinstance(base_template, str):
         return False
     agents = get_available_agents(include_hidden=True).values()
-    return resolve_agent_alias(base_template) in {agent["name"] for agent in agents}
+    return resolve_agent_alias(base_template) in {
+        agent["name"] for agent in agents if not agent.get("exclude_from_base_templates")
+    }
 
 
 def _builtin_agent_path(base_template: str) -> pathlib.Path:
@@ -629,7 +708,7 @@ def _builtin_agent_path(base_template: str) -> pathlib.Path:
             f"Available base templates: {', '.join(get_available_base_templates())}"
         )
     resolved = resolve_agent_alias(base_template) or base_template
-    return pathlib.Path(__file__).parent.parent / "agents" / resolved
+    return resolve_agent_dir(resolved)
 
 
 def load_template_config(template_dir: pathlib.Path) -> dict[str, Any]:
@@ -662,9 +741,7 @@ def get_agent_language(
     if remote_config:
         config = remote_config
     else:
-        template_path = (
-            pathlib.Path(__file__).parent.parent / "agents" / agent_name / ".template"
-        )
+        template_path = resolve_agent_dir(agent_name) / ".template"
         config = load_template_config(template_path)
 
     if not config:
@@ -680,9 +757,7 @@ def get_deployment_targets(
     if remote_config:
         config = remote_config
     else:
-        template_path = (
-            pathlib.Path(__file__).parent.parent / "agents" / agent_name / ".template"
-        )
+        template_path = resolve_agent_dir(agent_name) / ".template"
         config = load_template_config(template_path)
 
     if not config:
@@ -819,8 +894,7 @@ def prompt_cicd_runner_selection(default_value: str | None = None) -> str:
 
 def get_template_path(agent_name: str) -> pathlib.Path:
     """Get the absolute path to the agent template directory."""
-    current_dir = pathlib.Path(__file__).parent.parent
-    template_path = current_dir / "agents" / agent_name / ".template"
+    template_path = resolve_agent_dir(agent_name) / ".template"
     logging.debug("Looking for template in: %s", template_path)
     logging.debug("Template exists: %s", template_path.exists())
     if template_path.exists():
@@ -1249,6 +1323,7 @@ def process_template(
     agent_guidance_filename: str = "GEMINI.md",
     root_agent_name: str = "",
     app_name: str = "",
+    region: str = DEFAULT_REGION,
 ) -> list[pathlib.Path] | None:
     """Process the template directory and create a new project.
 
@@ -1381,6 +1456,13 @@ def process_template(
 
     if not template_config:
         raise ValueError("Could not load template config")
+
+    internal = _internal_loader.load_internal()
+    internal_scaffold_ctx = (
+        internal.prepare_scaffold(agent_name, template_config.get("settings", {}))
+        if internal is not None
+        else None
+    )
 
     # Use provided output_dir or current directory
     destination_dir = output_dir if output_dir else pathlib.Path.cwd()
@@ -1631,6 +1713,15 @@ def process_template(
                 "package_version": current_version,
                 "generated_at": datetime.now(tz=UTC).isoformat(),
                 "default_model": DEFAULT_MODEL,
+                "default_region": region,
+                "default_cpu": DEFAULT_CPU,
+                "default_memory": DEFAULT_MEMORY,
+                "default_concurrency": DEFAULT_CONCURRENCY,
+                "default_max_instances": DEFAULT_MAX_INSTANCES,
+                "agent_runtime_default_cpu": AGENT_RUNTIME_DEFAULT_CPU,
+                "agent_runtime_default_memory": AGENT_RUNTIME_DEFAULT_MEMORY,
+                "agent_runtime_default_concurrency": AGENT_RUNTIME_DEFAULT_CONCURRENCY,
+                "agent_runtime_default_max_instances": AGENT_RUNTIME_DEFAULT_MAX_INSTANCES,
                 "agent_description": template_config.get("description", ""),
                 "example_question": template_config.get("example_question", "").ljust(61),
                 "settings": settings,
@@ -1701,6 +1792,7 @@ def process_template(
                     "*.ipynb",  # Don't render notebooks
                     "*.sum",  # Don't render Go sum files
                     "e2e/**/*",  # Don't render Go e2e test files (contain Go {{ }} syntax)
+                    "appinfo/*",  # Don't render Go app-info files (contain Go {{ }} syntax)
                     "frontend/**/*",  # Don't render frontend directory (covers all JS/TS/CSS/JSON files)
                     "sample_data/*",  # Don't render sample data files
                     ".git/*",  # Don't render git directory
@@ -1782,6 +1874,7 @@ def process_template(
                         ),
                         clone_root=template_repo_root,
                         options=CopyOptions(
+                            skip_manifest=not overlay_is_project,
                             guidance_filename=agent_guidance_filename,
                             skip_root_files=scaffold_root_files,
                         ),
@@ -1841,6 +1934,21 @@ def process_template(
 
             # Move the generated project to the final destination
             generated_project_dir = temp_path / project_name
+
+            # Run any optional internal post-render hook before moving to
+            # final_destination so a failure leaves no half-built project.
+            custom_locked = (
+                internal.post_render_scaffold(
+                    agent_name,
+                    settings,
+                    generated_project_dir,
+                    is_remote=is_remote,
+                    context=internal_scaffold_ctx,
+                )
+                if internal is not None
+                else False
+            )
+
             agent_directory = get_agent_directory(
                 template_config, cli_overrides, language
             )
@@ -1849,6 +1957,7 @@ def process_template(
                 "agent_name": agent_name,
                 "deployment_target": deployment_target,
                 "cicd_runner": cicd_runner or "google_cloud_build",
+                "bq_analytics": bq_analytics,
                 "is_a2a": "a2a" in tags,
                 "template_owns_e2e": bool(
                     remote_template_path
@@ -1858,6 +1967,13 @@ def process_template(
                         / "integration"
                         / "test_server_e2e.py"
                     ).is_file()
+                ),
+                "template_owns_bq_analytics": bool(
+                    remote_template_path
+                    and any(
+                        (remote_template_path / d / "app_utils" / "bq_analytics").is_dir()
+                        for d in ("app", agent_directory)
+                    )
                 ),
             }
 
@@ -1879,12 +1995,20 @@ def process_template(
                     final_destination,
                 )
 
+                if generated_project_dir.exists():
+                    relocate_generated_config_for_legacy_layout(
+                        generated_project_dir, final_destination
+                    )
+
                 if generated_project_dir.exists() and keep_existing_files:
                     # The destination is the user's own project: drop what this
                     # render doesn't select in the staged copy, so the cleanup
                     # never reaches the user's .github/, deployment/ or tests/,
                     # and copy file by file rather than replacing directories.
                     cleanup_rendered(generated_project_dir)
+                    prune_preserved_config_in_staged(
+                        generated_project_dir, final_destination
+                    )
                     _move_aside_replaced_files(
                         generated_project_dir, final_destination, console
                     )
@@ -1902,9 +2026,16 @@ def process_template(
                         dest_item = final_destination / item.name
 
                         if item.is_dir():
-                            if dest_item.exists():
-                                shutil.rmtree(dest_item)
-                            shutil.copytree(item, dest_item, dirs_exist_ok=True)
+                            if item.name == PROJECT_CONFIG_DIR and dest_item.is_dir():
+                                merge_project_config_dir(
+                                    item,
+                                    dest_item,
+                                    overlay_is_project=overlay_is_project,
+                                )
+                            else:
+                                if dest_item.exists():
+                                    shutil.rmtree(dest_item)
+                                shutil.copytree(item, dest_item, dirs_exist_ok=True)
                         else:
                             shutil.copy2(item, dest_item)
                     logging.debug(
@@ -1990,6 +2121,7 @@ def process_template(
                     deployment_target
                     and deployment_target != "none"
                     and not is_empty_agent(agent_name)
+                    and not custom_locked
                 ):
                     # For local templates, use the existing logic. The empty
                     # templates ship no lock; a framework template brings its own.
@@ -2058,9 +2190,9 @@ def _record_template_extension(
     from google.agents.cli._runner import run_resolved
     from google.agents.cli.extension._loader import load_extension_spec
     from google.agents.cli.extension._manifest import (
-        EXTENSIONS_FILE,
         ExtensionEntry,
         ExtensionListError,
+        extensions_file_path,
         upsert_extension_entry,
     )
     from google.agents.cli.extension._resolver import LOCAL_SHA
@@ -2068,6 +2200,7 @@ def _record_template_extension(
 
     if not (remote_template_path / EXTENSION_FILE).exists():
         return
+    manifest = extensions_file_path(project_dir, "project")
     try:
         spec = load_extension_spec(project_dir)
     except ExtensionSpecError as e:
@@ -2075,7 +2208,7 @@ def _record_template_extension(
             "%s: %s; skipping recording it in %s.",
             project_dir / EXTENSION_FILE,
             e,
-            EXTENSIONS_FILE,
+            manifest.relative_to(project_dir).as_posix(),
         )
         return
     if spec is None:
@@ -2118,7 +2251,6 @@ def _record_template_extension(
     else:
         return
 
-    manifest = project_dir / EXTENSIONS_FILE
     entry = ExtensionEntry(
         name=spec.name,
         source=source,

@@ -28,6 +28,7 @@ from rich.table import Table
 
 from google.agents.cli import _sdk_compat
 from google.agents.cli._agent_platform import AgentPlatformClient
+from google.agents.cli._click import directory_option, preserve_cwd
 from google.agents.cli._gcp_project import resolve_gcp_project
 from google.agents.cli._output import Console
 from google.agents.cli._project import (
@@ -37,8 +38,6 @@ from google.agents.cli._project import (
 )
 from google.agents.cli.eval import _paths
 
-logger = logging.getLogger(__name__)
-
 _ALLOWED_METRICS = ["multi_turn_task_success", "multi_turn_tool_use_quality"]
 _ALLOWED_METRICS_PATTERN = re.compile(
     rf"^({'|'.join(_ALLOWED_METRICS)})(_v\d+)?$",
@@ -47,6 +46,7 @@ _ALLOWED_METRICS_PATTERN = re.compile(
 
 
 @click.command("analyze")
+@directory_option(help="Agent project directory (defaults to current directory).")
 @click.option(
     "--eval-result",
     "eval_result_path",
@@ -88,6 +88,7 @@ _ALLOWED_METRICS_PATTERN = re.compile(
 )
 def cmd_analyze(
     *,
+    directory: Path | None = None,
     eval_result_path: str,
     top_k: int | None,
     metric: str | None,
@@ -102,15 +103,51 @@ def cmd_analyze(
             f"Unsupported metric: '{metric}'. Allowed metrics are {', '.join(_ALLOWED_METRICS)}."
         )
 
-    chdir_project_root()
+    with preserve_cwd():
+        _run_analyze(
+            directory=directory,
+            eval_result_path=eval_result_path,
+            top_k=top_k,
+            metric=metric,
+            output_path=output_path,
+            output_format=output_format,
+            project=project,
+        )
+
+
+def _run_analyze(
+    *,
+    directory: Path | None,
+    eval_result_path: str,
+    top_k: int | None,
+    metric: str | None,
+    output_path: str | None,
+    output_format: str,
+    project: str | None,
+) -> None:
+    chdir_project_root(directory) if directory is not None else chdir_project_root()
     cfg = read_project_config()
 
     try:
         eval_result_content = Path(eval_result_path).read_text(encoding="utf-8")
         eval_result_data = json.loads(eval_result_content)
+        eval_result_data.pop("labels", None)
+        eval_result_data.pop("grading", None)
         metadata = eval_result_data.get("metadata")
         if isinstance(metadata, dict):
             metadata.pop("dataset", None)
+        for case_res in eval_result_data.get("eval_case_results") or []:
+            if not isinstance(case_res, dict):
+                continue
+            case_res.pop("eval_case_id", None)
+            for cand in case_res.get("response_candidate_results") or []:
+                if not isinstance(cand, dict):
+                    continue
+                m_results = cand.get("metric_results")
+                if isinstance(m_results, dict):
+                    for m_val in m_results.values():
+                        if isinstance(m_val, dict):
+                            m_val.pop("not_applicable", None)
         eval_result = agentplatform.types.EvaluationResult.model_validate(
             eval_result_data
         )

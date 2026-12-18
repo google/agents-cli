@@ -27,12 +27,12 @@ You'll start with the default agent template, an assistant that can look up the 
 ```bash
 agents-cli create my-first-agent --prototype --yes
 cd my-first-agent
-agents-cli install
+uv sync
 ```
 
 - `--prototype` skips Terraform and CI/CD, so you get only agent code, tests, and eval datasets.
 - `--yes` auto-accepts defaults (ADK template, in-memory session storage).
-- `agents-cli install` installs all Python dependencies via `uv sync`.
+- `uv sync` installs all Python dependencies from `pyproject.toml` and `uv.lock`.
 
 ---
 
@@ -83,13 +83,13 @@ For a full breakdown of every file, see [Project structure](project-structure.md
 <a id="3-run-the-agent-locally"></a>
 ## Run the agent locally
 
-Start the ADK web playground:
+Start Agent Command Center on the Playground:
 
 ```bash
-agents-cli playground
+agents-cli ui --playground
 ```
 
-Open the URL the command prints (`http://127.0.0.1:8080/...` by default) in your browser. You'll see a chat interface. Try sending:
+Open the link `ui` prints (`http://localhost:8090` by default; `agents-cli playground` is a deprecated alias), or let it open your browser. You'll see a chat interface. Try sending:
 
 > What's the weather in San Francisco?
 
@@ -206,7 +206,7 @@ agents-cli eval run
 
 The output shows scores for each eval case against the configured metrics.
 
-The [Evaluation guide](evaluation.md) covers the full evaluation workflow: writing test cases, adding metrics, the eval-fix loop, and the other eval commands (`eval dataset synthesize` and `eval optimize` in ADK Python, `eval compare`, `eval analyze`, and `eval metric list`).
+The [Evaluation guide](evaluation.md) covers the full evaluation workflow: writing test cases, adding metrics, the eval-fix loop, and the other eval commands (`eval runs`, `eval dataset list`, `eval compare`, `eval analyze`, `eval metric list`, `eval dataset synthesize` (deprecated, ADK Python), and [`adk optimize`](https://adk.dev/optimize/) for ADK Python prompt tuning; `eval optimize` is deprecated).
 
 ---
 
@@ -272,7 +272,7 @@ See the [Observability guide](observability/index.md) for verification steps, fu
 | Step | What happened |
 |------|--------------|
 | `agents-cli create --prototype --yes` | Created a project with agent code, tests, and eval datasets |
-| `agents-cli playground` | Started the ADK playground to chat with the agent |
+| `agents-cli ui --playground` | Opened Agent Command Center Playground to chat with the agent |
 | `agents-cli run "..."` | Ran a smoke test from the terminal |
 | Edited `agent.py` | Customized the persona and added a tool |
 | `agents-cli eval run` | Validated agent behavior with structured evaluations |

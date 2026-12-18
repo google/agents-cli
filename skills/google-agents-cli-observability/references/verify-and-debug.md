@@ -37,7 +37,14 @@ Trace link for the user: `https://console.cloud.google.com/traces/explorer?proje
 
 ## Read traces back
 
-Console: Trace explorer, or on Agent Runtime the agent's Traces tab, which groups traces by session. From the terminal, the Cloud Trace API:
+Read traces with the CLI first (`agents-cli deployments traces --help` for `--since`, `--until`, `--session`, `--search`, and `--json`):
+
+```bash
+agents-cli deployments traces --agent <name> --environment <env>
+agents-cli deployments trace <trace_id> --agent <name> --environment <env>
+```
+
+From the Agent Runtime console, use the agent's Traces tab or Trace explorer. For Cloud Trace filter queries such as `latency:10s` or `span:<name prefix>`, use the Cloud Trace API:
 
 ```bash
 curl -s -H "Authorization: Bearer $(gcloud auth print-access-token)" \
@@ -64,7 +71,13 @@ gcloud logging read 'labels."event.name"="gen_ai.client.inference.operation.deta
 
 Templates that log text as separate events use other log IDs; the framework's skill names them.
 
-Errors from the running service:
+Errors from the running service (`agents-cli deployments logs --help` for `--since`, `--query`, `--revision`, `--json`):
+
+```bash
+agents-cli deployments logs --agent <name> --environment <env> --severity ERROR
+```
+
+With raw `gcloud` instead:
 
 ```bash
 # Agent Runtime: the numeric ID ends the resource name deploy printed
@@ -72,9 +85,6 @@ gcloud logging read 'resource.type="aiplatform.googleapis.com/ReasoningEngine" A
   --project="$PROJECT_ID" --freshness=1h --limit=20
 # Cloud Run
 gcloud run services logs read SERVICE --region=REGION --freshness=1h --limit=50 --log-filter="severity>=ERROR"
-# GKE: the namespace is the project name
-gcloud logging read 'resource.type="k8s_container" AND resource.labels.namespace_name="PROJECT_NAME" AND severity>=ERROR' \
-  --project="$PROJECT_ID" --freshness=1h --limit=20
 ```
 
 Text files (full-content tier): `gcloud storage ls --long gs://$BUCKET/completions/ | tail -5`.

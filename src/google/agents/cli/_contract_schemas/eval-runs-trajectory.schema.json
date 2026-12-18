@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/google/agents-cli/main/schemas/commands/eval-runs-trajectory.schema.json",
+  "title": "One Case Trajectory of an Eval Run (eval-trajectory/v1)",
+  "description": "Output of `agents-cli eval runs trajectory <run_id> <trajectory_id> --json`. The trajectory of one case result, named by the `trajectory_id` that `eval runs show` prints, read on its own so a run opens without every trajectory. A local run bundle answers from `trajectories/index.jsonl` and the file its `trajectory_path` names; an `eval run` with no bundle answers from `artifacts/grade_results/results_*.json`, folding the case's `agent_data` events into ATIF (`format` `agentdata`, no tokens or cost); an extension's run answers through that extension. `trajectory` is null when the case has none, with a note saying why. A local run bundle also says whether the trial kept its ADK events, and `--events` returns them for the Playground's read-only eval session.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "run_id", "trajectory_id", "format", "trajectory", "notes"],
+  "properties": {
+    "schema": { "const": "eval-trajectory/v1" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "trajectory_id": { "type": "string", "minLength": 1 },
+    "format": {
+      "description": "`atif` for an ATIF document, or the format the producer read before converting it to ATIF (`agent-log`, `agentdata` for a grade result's `agent_data`); null without a trajectory.",
+      "type": ["string", "null"]
+    },
+    "trajectory": {
+      "description": "The ATIF document (v1.x or v2.0), env values stripped.",
+      "type": ["object", "null"]
+    },
+    "source_path": {
+      "description": "Where the trajectory file was read.",
+      "type": ["string", "null"]
+    },
+    "details": {
+      "description": "What the producer knows about the case beyond the run's case result.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rewards": { "type": ["object", "null"], "additionalProperties": { "type": "number" } },
+        "comments": { "type": ["object", "null"], "additionalProperties": { "type": "string" } },
+        "exception": { "type": ["string", "null"] },
+        "exception_message": { "type": ["string", "null"] },
+        "langfuse_trace_id": {
+          "description": "The Langfuse trace of the trial, when its agent exported one.",
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "adk_events_available": {
+      "description": "Whether the trial's run bundle kept its ADK events (`raw_path` in `trajectories/index.jsonl`). Set for a local run bundle only.",
+      "type": "boolean"
+    },
+    "adk_events": {
+      "description": "With `--events`: the session the eval ran, as ADK events in order, env values stripped; null when the bundle kept none or they could not be read, with a note saying why.",
+      "type": ["array", "null"],
+      "items": { "type": "object" }
+    },
+    "notes": { "type": "array", "items": { "type": "string" } }
+  }
+}

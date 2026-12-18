@@ -23,6 +23,7 @@ from typing import Any
 
 import click
 
+from google.agents.cli._click import directory_option, preserve_cwd
 from google.agents.cli._project import (
     ProjectConfig,
     chdir_project_root,
@@ -31,6 +32,7 @@ from google.agents.cli._project import (
 )
 from google.agents.cli._runner import run
 from google.agents.cli._uv_index import sync_failure_message, uv_index_env
+from google.agents.cli.eval.eval_utils import require_adk_project
 from google.agents.cli.eval.optimize_utils import _prepare_adk_evalsets
 from google.agents.cli.scaffold.utils.language import dispatch_language
 
@@ -258,7 +260,8 @@ def _execute_optimization_run(
                 pass
 
 
-@click.command("optimize")
+@click.command("optimize", deprecated=True)
+@directory_option(help="Agent project directory (defaults to current directory).")
 @click.option(
     "--dataset",
     "dataset_file",
@@ -279,8 +282,10 @@ def _execute_optimization_run(
     type=click.Path(exists=True, dir_okay=False, resolve_path=True),
     help="Path to a combined JSON config file for advanced settings.",
 )
-def cmd_optimize(dataset_file, target_metric, config_path):
-    """[Experimental] Optimize agent prompts using the GEPA framework.
+def cmd_optimize(
+    dataset_file, target_metric, config_path, *, directory: Path | None = None
+):
+    """Optimize agent prompts using the GEPA framework (use `adk optimize` in adk-python).
 
     This command runs 'adk optimize' under the hood to automatically improve
     your agent's instructions by iteratively refining the prompt. Supported
@@ -303,16 +308,17 @@ def cmd_optimize(dataset_file, target_metric, config_path):
     - Default Paths: By default, it looks for a JSON config file in
       tests/eval/optimization_config.json.
     """
-    logging.warning("`eval optimize` is experimental and may change.")
-    chdir_project_root()
-    cfg = read_project_config()
-    handler = dispatch_language("eval optimize", LANGUAGE_HANDLERS, cfg.language)
-    handler(
-        cfg=cfg,
-        dataset_file=dataset_file,
-        target_metric=target_metric,
-        config_path=config_path,
-    )
+    with preserve_cwd():
+        chdir_project_root(directory) if directory is not None else chdir_project_root()
+        cfg = read_project_config()
+        require_adk_project("eval optimize", cfg=cfg)
+        handler = dispatch_language("eval optimize", LANGUAGE_HANDLERS, cfg.language)
+        handler(
+            cfg=cfg,
+            dataset_file=dataset_file,
+            target_metric=target_metric,
+            config_path=config_path,
+        )
 
 
 def _optimize_python(

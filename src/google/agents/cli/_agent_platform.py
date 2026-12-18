@@ -48,13 +48,20 @@ class AgentPlatformClient:
         project: str | None = None,
         location: str | None = None,
         api_version: str | None = None,
+        timeout_seconds: float | None = None,
+        retry_options: dict[str, Any] | None = None,
     ) -> None:
         # Lazy: agentplatform is expensive to import, this module is not.
         import agentplatform
 
-        http_options: dict[str, Any] = {"retry_options": RETRY_OPTIONS}
+        http_options: dict[str, Any] = {
+            "retry_options": RETRY_OPTIONS if retry_options is None else retry_options
+        }
         if api_version:
             http_options["api_version"] = api_version
+        if timeout_seconds is not None:
+            # google-genai HttpOptions.timeout is in milliseconds.
+            http_options["timeout"] = max(1, round(timeout_seconds * 1000))
 
         self._client: agentplatform.Client = agentplatform.Client(  # noqa: TID251
             project=project,

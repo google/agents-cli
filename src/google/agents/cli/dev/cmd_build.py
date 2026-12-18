@@ -19,7 +19,12 @@ from pathlib import Path
 
 import click
 
-from google.agents.cli._click import is_set_on_command_line
+from google.agents.cli._click import (
+    directory_option,
+    is_set_on_command_line,
+    preserve_cwd,
+    resolve_caller_path,
+)
 from google.agents.cli._local_build import gradle_install_dist, npm_build
 from google.agents.cli._project import chdir_project_root, read_project_config
 from google.agents.cli._runner import run
@@ -29,6 +34,7 @@ DEFAULT_OUTPUT = "bin/agent"
 
 
 @click.command("build")
+@directory_option()
 @click.option(
     "--output",
     "-o",
@@ -36,13 +42,17 @@ DEFAULT_OUTPUT = "bin/agent"
     show_default=True,
     help="Path for the compiled binary.",
 )
-def cmd_build(output: str):
+def cmd_build(output: str, *, directory: Path | None = None):
     """Build the agent binary."""
-    chdir_project_root()
-    handler = dispatch_language(
-        "build", LANGUAGE_HANDLERS, read_project_config().language
-    )
-    handler(output=output)
+    with preserve_cwd() as caller_cwd:
+        effective_output = output
+        if directory is not None and is_set_on_command_line("output"):
+            effective_output = str(resolve_caller_path(output, caller_cwd))
+        chdir_project_root(directory) if directory is not None else chdir_project_root()
+        handler = dispatch_language(
+            "build", LANGUAGE_HANDLERS, read_project_config().language
+        )
+        handler(output=effective_output)
 
 
 def _build_python(*, output: str) -> None:

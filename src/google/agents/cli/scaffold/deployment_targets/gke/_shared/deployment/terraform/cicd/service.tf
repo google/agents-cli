@@ -91,7 +91,7 @@ resource "google_secret_manager_secret" "db_password" {
   for_each = local.deploy_project_ids
 
   project   = local.deploy_project_ids[each.key]
-  secret_id = "${var.project_name}-db-password"
+  secret_id = "${var.project_name}-db-password${local.env_suffix[each.key]}"
 
   replication {
     auto {}
@@ -114,7 +114,7 @@ resource "google_secret_manager_secret_version" "db_password" {
 resource "google_compute_network" "gke_network" {
   for_each = local.deploy_project_ids
 
-  name                    = "${var.project_name}-network"
+  name                    = "${var.project_name}-network${local.env_suffix[each.key]}"
   project                 = each.value
   auto_create_subnetworks = false
 
@@ -125,7 +125,7 @@ resource "google_compute_network" "gke_network" {
 resource "google_compute_subnetwork" "gke_subnet" {
   for_each = local.deploy_project_ids
 
-  name          = "${var.project_name}-subnet"
+  name          = "${var.project_name}-subnet${local.env_suffix[each.key]}"
   project       = each.value
   region        = var.region
   network       = google_compute_network.gke_network[each.key].id
@@ -136,7 +136,7 @@ resource "google_compute_subnetwork" "gke_subnet" {
 resource "google_compute_firewall" "allow_internal" {
   for_each = local.deploy_project_ids
 
-  name    = "${var.project_name}-allow-internal"
+  name    = "${var.project_name}-allow-internal${local.env_suffix[each.key]}"
   network = google_compute_network.gke_network[each.key].name
   project = each.value
 
@@ -189,7 +189,7 @@ resource "google_container_cluster" "app" {
 resource "google_compute_router" "router" {
   for_each = local.deploy_project_ids
 
-  name    = "${var.project_name}-router"
+  name    = "${var.project_name}-router${local.env_suffix[each.key]}"
   project = each.value
   region  = var.region
   network = google_compute_network.gke_network[each.key].id
@@ -199,7 +199,7 @@ resource "google_compute_router" "router" {
 resource "google_compute_router_nat" "nat" {
   for_each = local.deploy_project_ids
 
-  name                               = "${var.project_name}-nat"
+  name                               = "${var.project_name}-nat${local.env_suffix[each.key]}"
   project                            = each.value
   router                             = google_compute_router.router[each.key].name
   region                             = var.region
@@ -212,7 +212,7 @@ resource "google_artifact_registry_repository" "docker_repo" {
   for_each = local.deploy_project_ids
 
   location      = var.region
-  repository_id = var.project_name
+  repository_id = local.env_service_names[each.key]
   format        = "DOCKER"
   project       = each.value
 
@@ -380,7 +380,7 @@ resource "kubernetes_deployment_v1" "app_staging" {
 
           env {
             name  = "OTEL_SERVICE_NAME"
-            value = "{{cookiecutter.project_name}}"
+            value = local.env_service_names["staging"]
           }
 
           # Prompt/response content capture, off by default. Go: set "true" to log
@@ -454,8 +454,12 @@ resource "kubernetes_deployment_v1" "app_staging" {
 {%- endif %}
 {%- if cookiecutter.supports_bq_analytics and cookiecutter.bq_analytics %}
           env {
+            name  = "BQ_ANALYTICS"
+            value = "on"
+          }
+          env {
             name  = "BQ_ANALYTICS_DATASET_ID"
-            value = google_bigquery_dataset.telemetry_dataset["staging"].dataset_id
+            value = local.telemetry_dataset_ids["staging"]
           }
           env {
             name  = "BQ_ANALYTICS_GCS_BUCKET"
@@ -563,7 +567,7 @@ resource "kubernetes_deployment_v1" "app_staging" {
     ]
   }
 
-  depends_on = [kubernetes_namespace_v1.app_staging]
+  depends_on = [kubernetes_namespace_v1.app_staging{%- if cookiecutter.supports_bq_analytics and cookiecutter.bq_analytics %}, google_bigquery_dataset_iam_member.agent_telemetry_writer, terraform_data.telemetry_ready{%- endif %}]
 }
 
 # Production Kubernetes Resources
@@ -724,7 +728,7 @@ resource "kubernetes_deployment_v1" "app_prod" {
 
           env {
             name  = "OTEL_SERVICE_NAME"
-            value = "{{cookiecutter.project_name}}"
+            value = local.env_service_names["prod"]
           }
 
           # Prompt/response content capture, off by default. Go: set "true" to log
@@ -798,8 +802,12 @@ resource "kubernetes_deployment_v1" "app_prod" {
 {%- endif %}
 {%- if cookiecutter.supports_bq_analytics and cookiecutter.bq_analytics %}
           env {
+            name  = "BQ_ANALYTICS"
+            value = "on"
+          }
+          env {
             name  = "BQ_ANALYTICS_DATASET_ID"
-            value = google_bigquery_dataset.telemetry_dataset["prod"].dataset_id
+            value = local.telemetry_dataset_ids["prod"]
           }
           env {
             name  = "BQ_ANALYTICS_GCS_BUCKET"
@@ -907,5 +915,5 @@ resource "kubernetes_deployment_v1" "app_prod" {
     ]
   }
 
-  depends_on = [kubernetes_namespace_v1.app_prod]
+  depends_on = [kubernetes_namespace_v1.app_prod{%- if cookiecutter.supports_bq_analytics and cookiecutter.bq_analytics %}, google_bigquery_dataset_iam_member.agent_telemetry_writer, terraform_data.telemetry_ready{%- endif %}]
 }

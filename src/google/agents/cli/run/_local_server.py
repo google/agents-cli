@@ -19,9 +19,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import socket
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -33,6 +34,7 @@ from google.agents.cli._local_build import (
     GRADLE_LANGUAGES,
     gradle_install_dist,
     gradle_start_script,
+    normalize_java_vertex_env,
     npm_build,
 )
 from google.agents.cli._project import (
@@ -54,12 +56,17 @@ from google.agents.cli.scaffold.utils.language import (
     get_language_config,
 )
 
+# Holds the one file the agent's child process puts on its path (see its docstring).
+_AGENT_EVENTS_CHILD_DIR = (
+    Path(__file__).parents[1] / "hub" / "runtime" / "local" / "child"
+)
 _PID_FILENAME = "run_server.json"
 _LOG_FILENAME = "run_server.log"
 # Project-relative path to the server log, for pointing users at a traceback.
 SERVER_LOG_PATH = f"{SERVER_STATE_DIR}/{_LOG_FILENAME}"
 _BASE_PORT = 18080
 _MAX_PORT_ATTEMPTS = 10
+_MAX_BIND_RETRIES = 3
 _DEFAULT_IDLE_TIMEOUT = 1800  # 30 minutes
 
 
@@ -165,16 +172,37 @@ def ensure_server(
     build = _BUILD_STEPS.get(language)
     if build is not None:
         build(project_root)
-    port = _find_free_port()
-    pid = _start_server(
-        project_root=project_root,
-        agent_dir=agent_dir,
-        port=port,
-        language=language,
-        otel_to_cloud=otel_to_cloud,
-        use_in_memory_session=use_in_memory_session,
-    )
-    _wait_for_port(project_root, port, pid=pid)
+    tried_ports: set[int] = set()
+    port = 0
+    pid = 0
+    for attempt in range(_MAX_BIND_RETRIES):
+        port = _find_free_port(exclude=tried_ports, randomize=True)
+        log_path = _server_log_path(project_root)
+        log_offset = log_path.stat().st_size if log_path.exists() else 0
+        pid = _start_server(
+            project_root=project_root,
+            agent_dir=agent_dir,
+            port=port,
+            language=language,
+            otel_to_cloud=otel_to_cloud,
+            use_in_memory_session=use_in_memory_session,
+        )
+        try:
+            _wait_for_port(project_root, port, pid=pid, log_offset=log_offset)
+            break
+        except click.ClickException as exc:
+            terminate_tree(pid)
+            if (
+                attempt + 1 < _MAX_BIND_RETRIES
+                and "did not start within" not in exc.message
+                and _is_bind_conflict_error(exc.message)
+            ):
+                tried_ports.add(port)
+                continue
+            raise
+        except BaseException:
+            terminate_tree(pid)
+            raise
     _write_pid_file(
         project_root,
         pid=pid,
@@ -224,12 +252,33 @@ def get_server_port(project_root: Path) -> int | None:
 # ---------------------------------------------------------------------------
 
 
+def _is_bind_conflict_error(message: str) -> bool:
+    lowered = message.lower()
+    return (
+        "already in use" in lowered
+        or "eaddrinuse" in lowered
+        or "error while attempting to bind" in lowered
+        or "winerror 10048" in lowered
+    )
+
+
 def _find_free_port(
-    base: int = _BASE_PORT, max_attempts: int = _MAX_PORT_ATTEMPTS
+    base: int = _BASE_PORT,
+    max_attempts: int = _MAX_PORT_ATTEMPTS,
+    *,
+    exclude: Collection[int] = (),
+    randomize: bool = False,
 ) -> int:
     """Find a free local port starting from *base*."""
-    for offset in range(max_attempts):
+    excluded = set(exclude)
+    offsets = list(range(max_attempts))
+    if randomize and max_attempts > 1:
+        start = random.randrange(max_attempts)
+        offsets = offsets[start:] + offsets[:start]
+    for offset in offsets:
         port = base + offset
+        if port in excluded:
+            continue
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.bind(("127.0.0.1", port))
@@ -290,9 +339,14 @@ def _python_serve_command(
                 "the flag applied.",
                 agent_dir,
             )
+        uv_project = os.environ.get("ACC_UV_PROJECT", "").strip()
+        prefix = (
+            ["uv", "run", "--project", uv_project, "--no-sync"]
+            if uv_project
+            else ["uv", "run"]
+        )
         cmd = [
-            "uv",
-            "run",
+            *prefix,
             "uvicorn",
             f"{agent_package_name(agent_dir)}.fast_api_app:app",
             "--host",
@@ -317,6 +371,8 @@ def _python_serve_command(
     ]
     if otel_to_cloud:
         cmd.append("--otel_to_cloud")
+    if os.environ.get("ACC_AGENT_EVENTS_DIR") != "":
+        cmd.extend(["--extra_plugins", "_acc_agent_events.plugin"])
     cmd.append(root)
     return cmd
 
@@ -490,6 +546,11 @@ def _start_server(
     )
 
     env = os.environ.copy()
+    # A harness runtime that sees this token rejects every request without it,
+    # and run/eval send none.
+    env.pop("ACC_RUNTIME_TOKEN", None)
+    for key in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_ACTIVE"):
+        env.pop(key, None)
     env["USE_IN_MEMORY_SESSION"] = "true" if use_in_memory_session else "false"
     # The A2A agent card advertises APP_URL, so it must name this server, not an
     # inherited value or the template's port-8000 fallback.
@@ -498,6 +559,8 @@ def _start_server(
     if language in GRADLE_LANGUAGES:
         # JVMs don't read .env; the shell wins, as with ADK's load_dotenv_for_agent.
         env = {**read_nearest_dotenv(project_root), **env}
+        if language == "java":
+            normalize_java_vertex_env(env, inherited_env=env)
         # Kotlin's Main.kt binds HOST:PORT; Java's application.properties reads PORT.
         env["HOST"] = "127.0.0.1"
         env["PORT"] = str(port)
@@ -509,6 +572,15 @@ def _start_server(
     if language == "python":
         # Keep `uv run` from re-locking against a machine-wide mirror.
         env.update(uv_index_env(project_root) or {})
+        # The adk path loads the plugin by name from PYTHONPATH; a fast_api_app.py's template
+        # agent.py reads the dir instead (both would register the plugin twice).
+        if _has_fast_api_app(project_root, agent_dir):
+            env.setdefault(
+                "ACC_AGENT_EVENTS_DIR", str(project_root / "artifacts" / "agent_events")
+            )
+        env["PYTHONPATH"] = os.pathsep.join(
+            filter(None, [str(_AGENT_EVENTS_CHILD_DIR), env.get("PYTHONPATH")])
+        )
 
     log_file = open(log_path, "a", encoding="utf-8")
     stderr_file = None
@@ -549,17 +621,21 @@ def _start_server(
     return proc.pid
 
 
+def _server_log_path(project_root: Path) -> Path:
+    if sys.platform == "win32":
+        return project_root / SERVER_STATE_DIR / "run_server.stderr.log"
+    return project_root / SERVER_STATE_DIR / _LOG_FILENAME
+
+
 def _wait_for_port(
     project_root: Path,
     port: int,
     timeout: int = DEFAULT_STARTUP_TIMEOUT,
     pid: int | None = None,
+    log_offset: int = 0,
 ) -> None:
     """Wait until the local server on ``port`` is ready to handle HTTP requests."""
-    if sys.platform == "win32":
-        log_path = project_root / SERVER_STATE_DIR / "run_server.stderr.log"
-    else:
-        log_path = project_root / SERVER_STATE_DIR / _LOG_FILENAME
+    log_path = _server_log_path(project_root)
     wait_until_serving(
         port,
         pid=pid,
@@ -567,6 +643,7 @@ def _wait_for_port(
         log_path=log_path,
         log_hint=SERVER_LOG_PATH,
         timeout=timeout,
+        log_offset=log_offset,
     )
 
 

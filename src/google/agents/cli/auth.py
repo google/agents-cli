@@ -139,6 +139,26 @@ def default_credentials(**kwargs: Any) -> tuple[Any, str | None]:
     return google.auth.default(**kwargs)
 
 
+def user_credentials_from_file(path: str) -> Any | None:
+    """gcloud's user ADC file as user credentials, or None if it holds anything else.
+
+    Read as ``google.auth.default()`` reads an ``authorized_user`` file, with no
+    scopes, so the token keeps the scopes it was granted.
+    """
+    import json
+
+    from google.oauth2.credentials import Credentials
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            info = json.load(f)
+        if not isinstance(info, dict) or info.get("type") != "authorized_user":
+            return None
+        return Credentials.from_authorized_user_info(info)
+    except (OSError, ValueError):
+        return None
+
+
 def _setup_google_cloud_adc():
     """Guide the user through Google Cloud ADC setup.
 

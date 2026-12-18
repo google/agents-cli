@@ -19,7 +19,7 @@ import functools
 import click
 
 
-def require_confirmation(message: str):
+def require_confirmation(message):
     """Decorator that adds --yes/-y and --interactive/-i options to destructive commands.
 
     In interactive mode (-i), the user is prompted to confirm the action.
@@ -27,7 +27,8 @@ def require_confirmation(message: str):
     The decorated function receives an 'auto_approve' parameter.
 
     Args:
-        message: Confirmation prompt shown to the user.
+        message: Confirmation prompt shown to the user, or a function of the
+            command's keyword arguments that returns it.
     """
 
     def decorator(f):
@@ -51,7 +52,8 @@ def require_confirmation(message: str):
         def wrapper(*args, interactive=False, auto_approve=False, **kwargs):
             if interactive and not auto_approve:
                 click.echo()
-                if not click.confirm(f"  {message}", default=False):
+                text = message(kwargs) if callable(message) else message
+                if not click.confirm(f"  {text}", default=False):
                     click.echo()
                     click.secho("  Aborted.", fg="yellow")
                     return

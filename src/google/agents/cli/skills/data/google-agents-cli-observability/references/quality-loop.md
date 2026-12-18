@@ -163,7 +163,6 @@ Ask the user before installing: it is third-party code that runs with your crede
 ```bash
 agents-cli extension add google/adk-recipes#core/python/ambient-quality-agent \
   --ref ambient-quality-agent/v0.1.0
-agents-cli install
 ```
 
 The extension adds an `aqua` command group, AQuA options on `infra single-project` and `deploy`, and an `agents-cli-aqua` skill: call the Skill tool with `agents-cli-aqua` before running it. Before installing:

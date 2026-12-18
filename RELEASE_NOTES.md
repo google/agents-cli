@@ -3,6 +3,39 @@
 All notable changes to this project will be documented in this file.
 
 
+## [2.0.0a1] - 2026-12-18
+
+First pre-release alpha of Agents CLI 2.0. Install the CLI and bundled skills with `uvx 'google-agents-cli>=2.0.0a0' setup`, or try Agent Command Center without modifying an existing 1.x install via `uvx 'google-agents-cli>=2.0.0a0' ui` (return to 1.x anytime with `uv tool install --force google-agents-cli`). See [What's new in 2.0 alpha](https://google.github.io/agents-cli/reference/whats-new-2.0/) and the [Command Center guide](https://google.github.io/agents-cli/guide/command-center/) for walkthroughs.
+
+- **Agent Command Center (`agents-cli ui`): bundled local web UI and hub.**
+  - One visual workspace across your agent fleet and lifecycle, backed by an automatic local hub (`agents-cli hub`) using your local ADC. Launch from a project, a workspace folder (`agents-cli ui <dir>`), or anywhere to view deployed agents.
+  - **Fleet and workspace views:** See local workspaces and deployed Google Cloud agents side by side.
+  - **Build and debug:** Chat in Playground (`--playground` opens it directly; ADK Python and ADK Go are supported end to end, and experimental Java, Kotlin, and TypeScript templates support local Playground and Cloud Run deploy), inspect tool calls and session state, view ATIF 2.0 traces with per-step token/cost breakdowns, and turn failing traces into eval cases.
+  - **Evaluate:** Author datasets, run eval sets, compare candidate runs across prompt, model, or config changes, and inspect verdicts and annotations.
+  - **Deploy and operate:** Deploy to Agent Runtime and Cloud Run, inspect revisions, Cloud Trace waterfalls, logs, spend and metrics, security and governance signals, data source readiness (`agents-cli sources`), and custom panels or actions from extensions.
+  - `agents-cli playground` is now deprecated in favor of `agents-cli ui --playground`.
+- **Inspect deployed agents (`agents-cli deployments`) and native ATIF 2.0 traces.**
+  - Added `agents-cli deployments` (`list`, `revisions`, `traces`, `trace`, `trace-series`, `logs`, `metrics`, `alerts`) for Agent Runtime and Cloud Run deployments, including request, error, latency, spend, and token series with billed cost support.
+  - CLI and hub trace reads and evaluation Run Bundles now default to native ATIF v2.0 NDJSON (`.atif.jsonl`), while remaining compatible with ATIF v1.x trajectories.
+- **Evaluation Run Bundles, local scorer, and dataset workflows (`agents-cli eval`).**
+  - Bundled the framework-free `google-agent-eval` scorer with immutable local and GCS Run Bundles and new commands: `eval runs`, `experiment`, `export`, `annotate`, and `labels`, plus reasoning-token and cost breakdowns in bundles and `eval compare`.
+  - Added multi-agent dataset discovery and optional per-case `session_id` and `initial_state`.
+  - `eval submit`, `eval results`, `eval optimize`, and `eval dataset synthesize` are now deprecated.
+- **Manifest-driven BigQuery Agent Analytics (`agents-cli observability`).**
+  - Added `agents-cli observability enable`, `disable`, and `status` to configure BigQuery Agent Analytics per environment in the project manifest, provision datasets and IAM, and update live deployments (`--provision-only` for admin setup).
+  - New `adk_python` scaffolds keep the BigQuery analytics hook off by default until `BQ_ANALYTICS=on`.
+  - Breaking: removed `--bq-analytics` / `--no-bq-analytics` from `scaffold create` and `scaffold enhance`; use `agents-cli observability enable --environment <env>` instead.
+- **Standardized 2.0 CLI flags and `.agents-cli/` project config layout.**
+  - Breaking: renamed `create --agent` to `--template`, `setup --agent` to `--coding-agent`, and removed `-n` from `deploy --dry-run` (old spellings fail fast with migration hints).
+  - Added `-C` / `--directory` across project-scoped commands, made `_` and `-` interchangeable in commands, flags, and choices, and standardized `publish gemini` flags (`-C`, `--json`, `--events jsonl`, `-y`, `-d`).
+  - New projects store CLI files under `.agents-cli/` (`manifest.yaml`, `extensions.yaml`, `deployment_metadata.json`); existing 1.x root files continue to work in place.
+- **Persistent CLI usage telemetry consent (`agents-cli telemetry`).**
+  - Added `agents-cli telemetry enable`, `disable`, and `status` (stored in `~/.config/agents-cli/config.json`, respecting `~/.adk/config.json` opt-outs and `DO_NOT_TRACK` / `AGENTS_CLI_TELEMETRY` overrides).
+- **Extensions, skills, and multi-language tooling.**
+  - Added `agents-cli extension sync`, scoped relative `local@` paths and `-C` strictly to the target project, and resolved `v<major>` branches and PyPI pre-releases for extensions on pre-release CLI builds.
+  - `agents-cli setup` / `update` upgraded to `skills@1.11.0` using `--copy` instead of symlinks, with a direct copy fallback when Node/npx is unavailable.
+  - Project hints, docs, and bundled skills now recommend native toolchain commands (`uv`, `go`, `npm`, `./gradlew`) across Python, Go, TypeScript, Java, and Kotlin.
+
 ## [1.18.0] - 2026-12-09
 
 - **New projects and bundled eval judges now default to `gemini-4-hydrogen`.**

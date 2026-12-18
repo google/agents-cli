@@ -21,6 +21,7 @@ from google.agents.cli.data._recipe import RAG_RECIPE_MESSAGE
 
 @click.command(
     "data-ingestion",
+    deprecated=True,
     context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
 )
 @click.argument("args", nargs=-1, type=click.UNPROCESSED)

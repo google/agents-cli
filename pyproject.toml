@@ -1,10 +1,10 @@
 [project]
 name = "google-agents-cli"
-version = "1.15.0"
+version = "2.0.0a1"
 description = "Agents CLI — Agent Development Lifecycle toolchain for ADK"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Google LLC", email = "agents-cli-dev-pypi@google.com" }]
 requires-python = ">=3.11"
 classifiers = [
@@ -27,10 +27,14 @@ dependencies = [
   # pyOpenSSL 26.2 forbids mutating a used SSL Context; urllib3 does it per
   # connection under google-auth's mTLS shim (urllib3#5107). Lift when fixed.
   "pyopenssl<26.2",
+  "cryptography>=42",
   "rich>=13.7.0,<16",
   "backoff>=2.2.1,<3",
   "requests>=2.31.0,<3",
-  "websockets>=13.0,<17",
+  # 15.0: `proxy=None` on the sync client, which the hub's live relay passes.
+  # <18: the relay hands connect() its own socket; check its redirect and
+  # return behaviour before allowing the next major.
+  "websockets>=15.0,<18",
   "a2a-sdk>=1.0,<2",
   # Pin the a2a-sdk (>=5.29.5) .. aiplatform (<7) window so pip won't chase
   # protobuf 7 and backtrack into old google-api-core (protobuf<5).
@@ -43,17 +47,15 @@ dependencies = [
   "packaging>=24,<27",
   # 2.10+: earlier versions emit `enum` beside `const`, which the schema sync test sees.
   "pydantic>=2.10,<3",
-  # Agent Command Center server (`agents-cli command-center`).
-  "starlette>=1.0,<2",
-  "uvicorn>=0.34,<1",
   "httpx>=0.28,<1",
+  "rouge-score>=0.1.2",
 ]
 
 [project.urls]
 homepage = "https://github.com/google/agents-cli"
 issues = "https://github.com/google/agents-cli/issues"
 documentation = "https://google.github.io/agents-cli/"
-releasenotes = "https://github.com/google/agents-cli/blob/main/RELEASE_NOTES.md"
+releasenotes = "https://github.com/google/agents-cli/blob/v2/RELEASE_NOTES.md"
 
 [project.scripts]
 agents-cli = "google.agents.cli.main:main"
@@ -61,18 +63,19 @@ google-agents-cli = "google.agents.cli.main:main"
 
 [build-system]
 requires = ["flit_core>=3.8,<4"]
-build-backend = "flit_core.buildapi"
+build-backend = "backend"
+backend-path = ["tools/packaging"]
 
 [tool.flit.module]
 name = "google.agents.cli"
 
 [tool.flit.sdist]
 include = [
+  "tools/packaging/",
   "src/google/agents/cli/scaffold/agents/",
   "src/google/agents/cli/scaffold/base_templates/",
   "src/google/agents/cli/scaffold/deployment_targets/",
   "src/google/agents/cli/scaffold/resources/",
-  "src/google/agents/cli/scaffold/sample_data/",
 ]
 
 [project.optional-dependencies]
@@ -85,7 +88,13 @@ lint = [
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-addopts = "-s -v --ignore=tests/integration --ignore=tests/cicd"
+addopts = "-s -v -m 'not live' --ignore=tests/integration --ignore=tests/cicd"
+markers = ["live: live tests hitting external Google Cloud APIs"]
+filterwarnings = [
+    # Third-party vertexai/agentplatform SDKs use Pydantic V2.12-deprecated classmethod model_validator.
+    "ignore::DeprecationWarning:vertexai\\._genai\\..*",
+    "ignore::DeprecationWarning:agentplatform\\._genai\\..*",
+]
 log_cli = true
 log_cli_level = "INFO"
 log_cli_format = "%(asctime)s - %(levelname)s - %(message)s"
@@ -93,6 +102,7 @@ log_cli_date_format = "%Y-%m-%d %H:%M:%S"
 
 [dependency-groups]
 dev = [
+    "google-agent-eval",
     "pytest>=9.0.2,<10",
     "pytest-mock>=3.15.1,<4",
     "pytest-rerunfailures>=15.0,<17",
@@ -103,6 +113,9 @@ dev = [
     "aiohttp>=3.14,<4",
 ]
 
+[tool.uv.sources]
+google-agent-eval = { path = "packages/google-agent-eval", editable = true }
+
 [tool.ruff]
 line-length = 90
 target-version = "py311"
@@ -110,24 +123,37 @@ include = [
   "src/google/agents/cli/**/*.py",
   "tests/**/*.py",
   "tools/**/*.py",
+  # Standalone shared packages living in packages/.
+  "packages/**/*.py",
   # First-party extensions ship real code; lint them like the rest.
   "extensions/**/*.py",
+  # Runnable example extensions stay linted with the CLI.
+  "examples/**/*.py",
   # The lift report builder and the eval tools.
   "evals/report/**/*.py",
   "evals/tools/**/*.py",
+  "evals/sync.py",
   "evals/harbor/**/*.py",
   "evals/tests/**/*.py",
   "evals/tasks/**/*.py",
+  "evals/manual/**/*.py",
 ]
 exclude = [
     "src/google/agents/cli/scaffold/agents",
     "src/google/agents/cli/scaffold/base_templates",
     "src/google/agents/cli/scaffold/deployment_targets",
+    "src/google/agents/cli/_internal/*/template",
+    "src/google/agents/cli/_internal/*/template_go",
+    "src/google/agents/cli/_internal/*/runtime",
+    "src/google/agents/cli/_internal/*/tests/agents",
     # Generated-project sources, linted by the project's own config (a
     # different line length, and no `google` namespace on disk), not this one.
     "extensions/*/template",
     "src/google/agents/cli/skills/data",
     "tests/cicd/scripts",
+    # The project the production cases hand the coding agent, kept as a user's project would be.
+    "evals/harbor/production/start_project",
+    "evals/tasks/production_*/environment/files",
 ]
 
 [tool.ruff.lint]
@@ -150,6 +176,8 @@ ignore = ["E501", "C901", "RUF001", "UP036", "RUF067", "RUF069"]
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["PLR0917"]
 "evals/tests/**/*.py" = ["PLR0917"]
+"packages/*/tests/**/*.py" = ["PLR0917"]
+"src/google/agents/cli/_internal/**/tests/**/*.py" = ["PLR0917"]
 # The only module allowed to import private Agent Platform SDK modules; keep in
 # sync with ALLOWED_PRIVATE_IMPORT_FILES in tools/ci/check_private_imports.py.
 "src/google/agents/cli/_sdk_compat.py" = ["TID251"]
@@ -164,7 +192,7 @@ max-positional-args = 5
 
 
 [tool.ruff.lint.isort]
-known-first-party = ["app", "frontend"]
+known-first-party = ["app", "frontend", "google.agent_eval"]
 
 [tool.ty]
 # ty is Astral's Rust-based type checker (same team as ruff/uv)
@@ -174,13 +202,22 @@ known-first-party = ["app", "frontend"]
 python-version = "3.11"
 
 [tool.ty.src]
-# Exclude agent templates and cicd scripts from type checking
+# Exclude agent templates, internal runtimes, and cicd scripts from type checking
 exclude = [
     "src/google/agents/cli/scaffold/agents/**",
     "src/google/agents/cli/scaffold/base_templates/**",
     "src/google/agents/cli/scaffold/deployment_targets/**",
+    "src/google/agents/cli/_internal/*/template/**",
+    "src/google/agents/cli/_internal/*/template_go/**",
+    "src/google/agents/cli/_internal/*/runtime/**",
+    "src/google/agents/cli/_internal/*/tests/agents/**",
     "src/google/agents/cli/skills/data/**",
     "tests/cicd/scripts/**",
+    # ACC unit test suite uses lightweight stub objects.
+    "tests/unit/**",
+    "tests/fixtures/**",
+    "tests/utils/atif_check.py",
+    "tests/utils/catalog.py",
 ]
 
 [tool.ty.rules]

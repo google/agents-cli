@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/google/agents-cli/main/schemas/extension-status-v1.schema.json",
+  "title": "Extension Status (extension-status/v1)",
+  "description": "Output of `GET /api/v1/extensions/{extension}/status` (wrapping the extension's `hub.<ext>.status` hook, cached 60 s per person): fleet-grouped or single-item health headlines and badges for the Chrome-style extension popup. Never run on `GET /api/v1/session` or top-bar paint.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "extension", "items", "notes"],
+  "properties": {
+    "schema": {
+      "const": "extension-status/v1"
+    },
+    "extension": {
+      "type": "string",
+      "minLength": 1
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/statusItem"
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Skipped hooks, invalid items, and hook notes as sentences to show in the popup."
+    },
+    "unread": {
+      "description": "Fleets or hooks this read could not read: each failed, timed out, or printed no answer, and its note is in `notes`. Absent when every hook answered.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/unreadEntry"
+      }
+    }
+  },
+  "$defs": {
+    "statusItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "level", "headline"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Stable identifier for this status item within the extension (for example a fleet or gateway id)."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display label for the item or fleet."
+        },
+        "fleet": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional fleet address (`P/Z/C/N` or extension fleet key) for multi-fleet grouping."
+        },
+        "level": {
+          "type": "string",
+          "enum": ["ok", "warn", "error", "off"],
+          "description": "Health or activity level driving toolbar and popup indicators."
+        },
+        "headline": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Concise one-line status headline shown in the toolbar popup."
+        },
+        "badge": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Optional short badge text or count for this item."
+        },
+        "panel": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+          "maxLength": 40,
+          "description": "Optional panel id in the extension's Builder or Manager entry to open from this item."
+        }
+      }
+    },
+    "unreadEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "reason"],
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fleet": {
+          "type": ["string", "null"]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

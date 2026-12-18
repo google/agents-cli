@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/google/agents-cli/main/schemas/trace-list-v1.schema.json",
+  "title": "ACC Trace List (trace-list/v1)",
+  "description": "Response of `GET /api/v1/agents/{agent}/traces?env=`: one entry per stored trajectory, newest first. Route 7 in api-v1-routes.md. Each `id` opens with route 8, `GET /api/v1/agents/{agent}/traces/{id}`, which returns the ATIF document. The list reads the record's explicit `trajectories` field (`gs://` prefix, `bq://[project.]dataset`, or, for a local record on a local hub, a `file:///DIR` folder of ATIF files: `source` `file`, newest first by file modification time, each `id` the file name without `.json`), or Cloud Trace directly when no `trajectories` source is set. An explicit source that fails returns an error rather than falling back to Cloud Trace. A BigQuery `id` is the session id, and route 8 folds that session's `agent_events` rows into ATIF. When the catalog knows the agent but has no deployment for the environment, the list is empty and `notes` says so. With `?env=local` the list reads `<repo>/artifacts/agent_events/*.jsonl` instead: `source` is `local`, each `id` is the session id read from the file's rows (the file name is only a sanitized form of it), rows are newest first by file modification time, and `next_page_token` is `<mtime_ns>:<file name>`. Route 8 folds that one file. `--search` is ignored there, `since` and `until` filter on file modification time, `location.uri` is repo-relative, `local` is a reserved environment name, and the team instance refuses it (`400 bad_param`). Local files hold ADK rows: a LangChain file lists with zero turns, steps and tokens.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "agent", "traces"],
+  "properties": {
+    "schema": { "const": "trace-list/v1" },
+    "agent": { "type": "string", "minLength": 1, "description": "`project_name` from the manifest." },
+    "env": { "type": "string", "description": "Absent for a bare local run; `local` when the list was asked for `?env=local`." },
+    "source": {
+      "type": "string",
+      "anyOf": [
+        { "enum": ["cloud_trace", "bigquery", "gcs", "file", "local"] },
+        { "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", "description": "The name of the extension whose `hub <name> traces` hook listed the runs." }
+      ],
+      "description": "Where the list was read."
+    },
+    "content_captured": { "type": "boolean" },
+    "bigquery_provisioned": { "type": "boolean" },
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "uri"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["cloud_trace", "gcs", "bigquery", "local"] },
+        "uri": { "type": "string", "minLength": 1, "description": "A `gs://` prefix, a `bq://project.dataset`, the Cloud Trace console URL, or a local folder (`<repo>/artifacts/agent_events`, or a record's `file:///DIR`)." }
+      },
+      "description": "Where the hub read the list from."
+    },
+    "traces": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/trace" }
+    },
+    "next_page_token": { "type": "string", "description": "Pass as `?page_token=` for older traces (BigQuery: `<ended_us>:<session_id>` of the last row). Absent on the last page." },
+    "telemetry": { "$ref": "#/$defs/telemetry" },
+    "observability": { "$ref": "#/$defs/observability" },
+    "notes": { "type": "array", "items": { "type": "string" } }
+  },
+  "$defs": {
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state"],
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["enabled", "off", "unknown"]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "none",
+            "api_disabled",
+            "agent_telemetry_disabled",
+            "otel_sdk_disabled",
+            "unknown"
+          ]
+        },
+        "api": { "type": "string", "minLength": 1 },
+        "project": { "type": "string", "minLength": 1 },
+        "enable_command": { "type": "string", "minLength": 1 }
+      }
+    },
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state"],
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["off", "waiting", "on"]
+        },
+        "backend": { "type": "string", "minLength": 1 },
+        "dataset": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 },
+        "action_command": { "type": "string", "minLength": 1 }
+      }
+    },
+    "trace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "start", "status", "source"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "description": "Opaque to the UI; used as `{id}` in route 8." },
+        "start": { "type": "string", "format": "date-time" },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "status": { "type": "string", "enum": ["ok", "error", "unknown"] },
+        "source": {
+          "type": "string",
+          "enum": ["deployed", "eval", "local"],
+          "description": "What produced the run: the deployed agent, an eval run, or a local run (playground or `agents-cli run`)."
+        },
+        "title": { "type": "string", "description": "First user message or eval case id, for the list row." },
+        "session_id": { "type": "string" },
+        "steps": { "type": "integer", "minimum": 0 },
+        "turns": { "type": "integer", "minimum": 0, "description": "User messages in the session. BigQuery and local." },
+        "errors": { "type": "integer", "minimum": 0, "description": "LLM, tool and invocation error events. BigQuery and local." },
+        "input_tokens": { "type": "integer", "minimum": 0, "description": "Prompt tokens. BigQuery and local, GCS ATIF 2.0 documents (their `final_metrics`, else the sum of their steps), and extension trace hooks." },
+        "output_tokens": { "type": "integer", "minimum": 0, "description": "Completion tokens, thoughts included. BigQuery and local, and a GCS ATIF 2.0 document." },
+        "cost_usd": { "type": "number", "minimum": 0, "description": "A 2.0 document's `final_metrics.total_cost_usd` (GCS). Absent when the document has none." },
+        "model": { "type": "string", "description": "Model of the session's first LLM request. BigQuery and local." },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^ATIF-v(1\\.\\d+|2\\.\\d+)$",
+          "description": "The ATIF version route 8 returns for this row with the same `atif` query. Default ATIF-v2.0 for BigQuery, local, GCS, and file rows (or ATIF-v1.8 when a 1.x document fails the 2.0 model or cannot be upgraded and is served as 1.8); with `atif=1` foldable local `agent_events` and 1.x GCS/file rows say ATIF-v1.8; an ATIF 2.x document says its own version either way (nothing converts it down); a hook row and a Cloud Trace row keep the label written (a hook's opened document says what it is). Readers accept ATIF-v1.0 to v1.8 and read a newer v1 minor best effort; ATIF-v2.0 is Harbor RFC 0004 at d618a64."
+        }
+      }
+    }
+  }
+}

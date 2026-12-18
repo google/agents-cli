@@ -10,7 +10,7 @@ import { rootAgent } from './agent.js';
 
 /**
  * The {app_name} in /apps/{app_name}/... and /list-apps. It must match
- * create_params.app_name in agents-cli-manifest.yaml.
+ * create_params.app_name in .agents-cli/manifest.yaml.
  */
 const APP_NAME = '{{cookiecutter.app_name}}';
 

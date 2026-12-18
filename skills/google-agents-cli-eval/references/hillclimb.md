@@ -7,13 +7,14 @@ Use this to raise a score, or to cut cost or latency, over several rounds of cha
 - [Measure the noise](#measure-the-noise)
 - [Run a round](#run-a-round)
 - [Keep or revert](#keep-or-revert)
+- [Save and inspect experiments](#save-and-inspect-experiments)
 - [On a stall](#on-a-stall)
 - [No leakage](#no-leakage)
 - [Sanity checks](#sanity-checks)
 - [Finish](#finish)
 - [Cost or latency goal](#cost-or-latency-goal)
 - [Measure tokens and latency](#measure-tokens-and-latency)
-- [Relation to eval optimize](#relation-to-eval-optimize)
+- [Relation to prompt optimization](#relation-to-prompt-optimization)
 
 ## Set the goal and scope
 
@@ -25,19 +26,19 @@ Agree these with the user before round 1:
 
 ## Split the cases
 
-Keep the cases you iterate on (train) and the held-back cases (test) in two dataset files with the same format, for example `tests/eval/datasets/basic-dataset.json` and `tests/eval/datasets/holdout-dataset.json` (Go: under `eval/datasets/`). Run train with `eval run --dataset <train file>`. Hold back about a fifth of the cases, at least 3, covering the same kinds of task as train. The scaffold creates only the train file; write the test file yourself. <!-- remove when the template scaffolds a holdout dataset -->
+Keep the cases you iterate on (train) and the held-back cases (test) in two dataset files with the same format, for example `tests/eval/datasets/basic-dataset.json` and `tests/eval/datasets/holdout-dataset.json` (Go: under `eval/datasets/`). Run train with `eval run --dataset <train file> --tag split=train`. Hold back about a fifth of the cases, at least 3, covering the same kinds of task as train. The scaffold creates only the train file; write the test file yourself. <!-- remove when the template scaffolds a holdout dataset -->
 
-Grade test in two steps, so its traces land apart from train's (`eval run --output` moves only the results): `agents-cli eval generate --dataset <test file> --output artifacts/traces/test/`, then `agents-cli eval grade --traces <traces file it printed> --output artifacts/grade_results/test`, with the same `--config`. From test results read only `summary_metrics[].mean_score`: per-case explanations and transcripts you fix against become train cases.
+Keep test runs in the default `artifacts/runs/` folder and tag them so `eval runs list`, `eval runs show <run_id>` and `eval grade <run_id>` find them: `agents-cli eval run --dataset <test file> --tag split=test --config <config>` (a custom `--output` folder hides runs from ID lookup; `eval runs list` has no tag filter, so check `labels.split` in `run.json` or `eval runs show <run_id>`). From test results read only aggregate metric means in `run.json` (or `agents-cli eval runs show <run_id>`): per-case rationales and trajectories you fix against become train cases.
 
 ## Measure the noise
 
-Before round 1, run the train file twice on the unchanged agent, and a third time if any metric's `mean_score` differs between the two by more than the smallest gain worth acting on. From each results JSON read each metric's `mean_score` and each case's `score` (`eval compare` doesn't diff them). The spread of `mean_score` across runs, and the cases whose score flips, is the noise. <!-- remove when eval run --repeats lands --> <!-- remove when eval compare reports per-metric deltas with noise -->
+Before round 1, run the train file with `--trials 3` (or run twice on the unchanged agent, and a third time if any metric mean differs by more than the smallest gain worth acting on). Diff runs with `agents-cli eval compare <runA> <runB>` (accepts run IDs or `artifacts/runs/<run_id>` paths) to read each metric's delta, permutation `p`-value (`better`/`worse` at `p < 0.05`, `no clear change` within noise), and per-case changes. The spread across runs or trials, and the cases whose score flips, is the noise.
 
 If the noise exceeds the smallest gain worth acting on, shrink it before round 1: add cases, or raise `judge_model_sampling_count` on `prompt_template` judge metrics (`metrics-guide.md`; built-ins and the scaffolded `custom_response_quality` ignore it). Measure the noise again after either. Record train's mean scores as its baseline, and run the test file once for its baseline.
 
 ## Run a round
 
-1. In the latest `results_<timestamp>.json` directly under `artifacts/grade_results/` (train, not `test/`), pick one failure pattern. Name its root cause from the judge `explanation`s and the turns and tool calls in `evaluation_dataset[0].eval_cases[].agent_data` (`SKILL.md`, *What to fix*).
+1. In the latest train Run Bundle under `artifacts/runs/<run_id>/` (tagged `split=train`, not `split=test`), pick one failure pattern. Name its root cause from judge rationales (`comment` in `scores.jsonl`) and the turns and tool calls in `trajectories/` (`SKILL.md`, *What to fix*).
 2. Make one change aimed at that cause: rewrite the instruction section that produces it, add the missing rule, fix the tool description. A rewording aimed at no cause is not a round.
 3. Run the train file once. Run the test file once only when train beats the baseline by more than the noise (on a cost or latency goal: when train holds within it).
 4. Keep or revert (below), and log the round: the change, the cause, and both files' scores.
@@ -50,6 +51,31 @@ Compare against the last kept version:
 - Revert if only train rises, or test drops by more than the noise: the change fits the iterated cases, not the task.
 
 Save each kept version (a commit or a copy of the files) so a revert restores it exactly.
+
+## Save and inspect experiments
+
+Pin a set of runs on the same `dataset_id` and `dataset_version` (they may differ in agent version, config, or metrics) into a named experiment stored under `artifacts/experiments/<id>.json` and viewable in Command Center Compare:
+
+```bash
+agents-cli eval experiment save \
+  --name "Prompt hillclimb" \
+  --description "Baseline vs instruction and tool updates" \
+  --run <runA> --run <runB> \
+  --baseline <runA>
+```
+
+- Only `--name` and one or more `--run <run_id>` flags are required (use bare run IDs from `eval runs list`, not file paths). `--baseline <run_id>` is optional and, when set, must also appear in `--run`. Run Bundles are never modified.
+- `--id <slug>` is optional (1 to 64 lowercase ASCII letters, digits, or single hyphens between them); when omitted, it is derived from `--name`. Pass `--force` to overwrite an existing ID.
+- Prints the saved experiment summary and Command Center Compare link (`--json` emits the JSON document). Run `eval experiment save` directly, then inspect or maintain saved experiments:
+
+```bash
+agents-cli eval experiment list
+agents-cli eval experiment show <experiment_id>
+agents-cli eval experiment add-run <experiment_id> <runC>
+agents-cli eval experiment set-baseline <experiment_id> <runB>
+```
+
+Other subcommands: `remove-run`, `update`, and `delete`. Run `agents-cli eval experiment <subcommand> --help` for full options.
 
 ## On a stall
 
@@ -70,10 +96,10 @@ Fix the eval before climbing further, then measure the baseline and the noise ag
 
 Run these when a score surprises you, and before you report:
 - A stronger model or a higher thinking budget should score higher on the same cases. If it doesn't, suspect the grader or ambiguous cases. Revert it after.
-- A case failing every run, or plumbing errors: sort them as in *On a stall*. When any case fails inference, `eval run` prints `Inference summary: N/M succeeded` and drops the case from the traces; a run that dropped cases doesn't compare with one that didn't.
+- A case failing every run, or plumbing errors: sort them as in *On a stall*. When any case fails inference, `eval run` marks it `AGENT_ERROR` in `trajectories/index.jsonl` and exits 1 (`FAIL`); a run with crashed trials doesn't compare with a clean run.
 - Leftover state can hand the agent the answer: session state, memory, files a run wrote. `eval generate` runs every case under one user ID (`dataset_schema.md`, *Two kinds of dataset*).
 - Nearly every case at the top score means little headroom: add harder cases (`build-eval.md`) or move to a cost or latency goal. <!-- remove when eval grade warns on saturation -->
-- To see the judge's share of the noise, regrade the same traces twice with `agents-cli eval grade --traces <traces file>` and count the cases whose score changes. <!-- remove when eval grade checks judge consistency -->
+- To see the judge's share of the noise, regrade the same Run Bundle twice with `agents-cli eval grade <run_id> -o <new_run_id>` and count the cases whose score changes. <!-- remove when eval grade checks judge consistency -->
 
 ## Finish
 
@@ -96,14 +122,15 @@ Before you pick a lever, read the framework's skill for this stage: the skill th
 
 ## Measure tokens and latency
 
-No eval command reports tokens or latency per case. Measure on a fixed set of train inputs, 3 runs each, before and after the change: <!-- remove when eval reports tokens and latency per case -->
-- The framework's skill gives the exact steps (ADK: the adk-code skill's `references/adk-eval.md`, *Measure tokens and latency*).
-- Tokens: sum the prompt, output and thinking tokens the framework reports per model call, and note the cached tokens. Caching and compaction only show on multi-turn sessions, so measure follow-up turns in the same session too.
-- Latency: time calls to an agent that is already running, so start-up isn't counted. Where the framework's local run includes start-up, measure on a dev deploy (next bullet) or subtract a start-up baseline.
+Run Bundles record per-case tokens (`usage` in `trajectories/index.jsonl` and `metric/token_usage` in `scores.jsonl`) and latency (`duration_seconds` in `trajectories/index.jsonl` and `metric/invocation_duration` in `scores.jsonl`) on every `eval run`. The scaffolded `eval_config.yaml` includes `token_usage` and `invocation_duration` by default; `agents-cli eval runs show <run_id>` prints both.
+
+- Run `--trials 3` on a fixed set of train inputs before and after a change to separate real gains from noise.
+- Tokens: inspect prompt, completion and cached tokens per case. Caching and compaction only show on multi-turn sessions, so include follow-up turns in the same conversation.
+- Latency: Run Bundles time each turn over HTTP or in-process calls after server start-up.
 - Deployed to a dev environment: call the Skill tool with `google-agents-cli-observability` and read `references/verify-and-debug.md`, *Tokens and cost*.
 
 A dollar figure is tokens times the model's list price: label it an estimate.
 
-## Relation to eval optimize
+## Relation to prompt optimization
 
-`agents-cli eval optimize` (GEPA) is opt-in: run it only when the user asks (`SKILL.md`, *Opt-in commands*). Give its config the train file as `train_dataset` and a split of train, in its own file, as `validation_dataset`; keep the test file for the final grade.
+`adk optimize` (GEPA, replacing deprecated `agents-cli eval optimize`) is opt-in: run it only when the user asks (`SKILL.md`, *Opt-in commands*). Give its config the train file as `train_dataset` and a split of train, in its own file, as `validation_dataset`; keep the test file for the final grade.

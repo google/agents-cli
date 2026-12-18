@@ -31,7 +31,7 @@ Create a new project from a template:
 agents-cli create my-agent -i
 ```
 
-Choose a template and a deployment target during creation. The default template is `adk_python` (`adk` still works as an alias). For a Go project, pass `--agent adk_go`; for the experimental templates, pass `adk_java`, `adk_kotlin`, or `adk_ts`. For another framework, pass a template path ([First-party frameworks](extensions/first-party.md)) or your own ([Authoring](extensions/authoring.md)). For fast prototyping without infrastructure decisions:
+Choose a template and a deployment target during creation. The default template is `adk_python` (`adk` still works as an alias). For a Go project, pass `--template adk_go`; for the experimental templates, pass `adk_java`, `adk_kotlin`, or `adk_ts`. For another framework, pass a template path ([First-party frameworks](extensions/first-party.md)) or your own ([Authoring](extensions/authoring.md)). For fast prototyping without infrastructure decisions:
 
 ```bash
 agents-cli create my-agent --prototype --yes
@@ -80,7 +80,7 @@ Describe what you want to build. Your coding agent uses the installed skills to 
 
 Edit your agent logic in `app/agent.py` (Python), `app/agent.go` (Go), `Agent.java` / `Agent.kt` (Java/Kotlin), or `app/agent.ts` (TypeScript), then try it:
 
-- Run `agents-cli playground` to open the ADK web playground at `localhost:8080` (ADK templates). In a Python project, it reloads when your agent code changes. The Go playground (`go run . web`) doesn't reload, so restart it after you edit. The LangChain template starts `langgraph dev`. The Claude template has no playground, so use `agents-cli run`.
+- Run `agents-cli ui` to open Agent Command Center on your agent's Overview through the shared local hub at `localhost:8090`, starting the hub if none runs (`agents-cli ui --playground` lands directly on the chat Playground). A pipe, or a machine with no display, gets the URL printed instead of a browser tab (`--open` forces it; `agents-cli playground` is a deprecated alias). In a Go project, the Go playground (`go run . web`) doesn't reload, so restart it after you edit. The LangChain template starts `langgraph dev`. The Claude template has no playground, so use `agents-cli run`.
 - Run `agents-cli run "your prompt"` for a quick smoke test from the terminal.
 - When the agent gives a wrong answer, follow [Debug a failing agent](debugging.md).
 
@@ -88,23 +88,33 @@ Edit your agent logic in `app/agent.py` (Python), `app/agent.go` (Go), `Agent.ja
 
 ### Check code quality
 
-```bash
-agents-cli lint                                # Ruff checks and formatting
-uv run pytest tests/unit tests/integration     # Run unit and integration tests
-```
+Run your language's native linter, type checker, and test suite before deploying:
 
-In a Python project, `agents-cli lint` runs Ruff, ty, and codespell. In a Go project, it runs `golangci-lint`, and you run tests with `go test ./...`. For the experimental templates, `agents-cli lint` runs Spotless (Java), ktlint (Kotlin), or ESLint, Prettier, and `tsc` (TypeScript), and tests run with `./gradlew test` or `npm test`. Tests check code correctness. Check agent behavior with evaluations instead, because LLM output isn't deterministic.
+| Language | Lint and type check | Tests |
+| --- | --- | --- |
+| Python | `uv run --extra lint ruff check . && uv run --extra lint ruff format --check . && uv run --extra lint ty check . && uv run --extra lint codespell` | `uv run pytest tests/unit tests/integration` |
+| Go | `golangci-lint run` (or `go vet ./...`) | `go test ./...` |
+| TypeScript *(experimental)* | `npm run lint && npm run format:check && npm run typecheck` | `npm test` |
+| Java *(experimental)* | `./gradlew spotlessCheck` | `./gradlew test` |
+| Kotlin *(experimental)* | `./gradlew ktlintCheck` | `./gradlew test` |
+
+Tests check code correctness. Check agent behavior with evaluations instead, because LLM output isn't deterministic.
 
 <a id="package-management"></a>
 
 ### Manage dependencies
 
-In a Python project, add and remove dependencies with [uv](https://docs.astral.sh/uv/):
+Manage project dependencies with your language's native package manager:
 
-- `uv add <package>`
-- `uv remove <package>`
+| Language | Manifest | Sync / install |
+| --- | --- | --- |
+| Python | `pyproject.toml`, `uv.lock` ([uv](https://docs.astral.sh/uv/): `uv add` / `uv remove`) | `uv sync` |
+| Go | `go.mod`, `go.sum` | `go mod tidy` |
+| TypeScript *(experimental)* | `package.json`, `package-lock.json` | `npm install` |
+| Java *(experimental)* | `build.gradle.kts` | `./gradlew testClasses` |
+| Kotlin *(experimental)* | `build.gradle.kts` | `./gradlew testClasses` |
 
-In a Go project, dependencies live in `go.mod`, and `agents-cli install` runs `go mod tidy`. In Java and Kotlin projects, dependencies live in `build.gradle.kts` (`agents-cli install` runs `./gradlew testClasses`); in TypeScript projects, they live in `package.json` (`agents-cli install` runs `npm install`).
+On machines with a global package mirror, `uv sync` can write mirror URLs into `uv.lock`, which `agents-cli deploy` preflight blocks for remote builds; re-lock against PyPI with `uv lock --default-index https://pypi.org/simple` before deploying.
 
 ---
 
@@ -182,7 +192,7 @@ Monitor your agent in production. Cloud Trace is always on in scaffolded agents,
 
 - **Cloud Trace** gives you distributed tracing, latency analysis, and error visibility.
 - **Prompt-response logging** (ADK Python and Claude templates) exports full prompts and responses to Cloud Storage and BigQuery. It needs the infrastructure that `agents-cli infra single-project --apply` provisions, and is off locally.
-- **BigQuery Agent Analytics** is opt-in (`--bq-analytics` at scaffold time, ADK Python and Claude Agent SDK templates) and adds analytics for token usage, conversation patterns, and LLM-as-judge scoring.
+- **BigQuery Agent Analytics** adds analytics for token usage, conversation patterns, and LLM-as-judge scoring. It is opt-in per environment via `agents-cli observability enable --environment <env>` for ADK Python scaffolds.
 
 See the [Observability guide](observability/index.md) for setup and usage.
 

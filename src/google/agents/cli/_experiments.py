@@ -17,6 +17,8 @@ import logging
 import os
 from typing import Any, NamedTuple
 
+from google.agents.cli import _internal_loader
+
 
 class Experiment(NamedTuple):
     label: str
@@ -32,8 +34,9 @@ _REGISTRY: dict[str, Experiment] = {
     "adk_java": Experiment("adk_java", bool, True),
     "adk_kotlin": Experiment("adk_kotlin", bool, True),
     "adk_typescript": Experiment("adk_typescript", bool, True),
-    # Hides Agent Command Center (`command-center`, `acc`, `cc`) while in progress.
-    "command_center": Experiment("command_center", bool, False),
+    # The hub reads the old `agents/<agent>/<env>.json` records and lists engines
+    # per region, instead of Agent Registry, until every catalog is migrated.
+    "legacy_catalog_records": Experiment("legacy_catalog_records", bool, False),
 }
 
 
@@ -57,10 +60,15 @@ def _cast(exp: Experiment, val: Any) -> Any:
 
 def resolve_experiment(label: str) -> Any:
     """Returns the value for the given experiment label."""
-    if label not in _REGISTRY:
+    exp = _REGISTRY.get(label)
+    if exp is None:
+        internal = _internal_loader.load_internal()
+        if internal is not None:
+            extra = internal.extra_experiments().get(label)
+            if extra is not None:
+                exp = Experiment(label, extra[0], extra[1])
+    if exp is None:
         raise ValueError(f"Unknown experiment: {label}")
-
-    exp = _REGISTRY[label]
 
     # Check for environment variable override
     env_val = os.environ.get("AGENTS_CLI_EXPERIMENTS")

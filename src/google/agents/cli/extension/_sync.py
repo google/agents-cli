@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypeAlias
 
@@ -29,13 +30,14 @@ from google.agents.cli.extension._deprecation import (
     warn_if_installed_from_agents_cli_repo,
 )
 from google.agents.cli.extension._loader import (
+    clear_cache,
     incompatible_spec,
     inline_extension_name,
     load_extension_spec,
 )
 from google.agents.cli.extension._manifest import (
-    EXTENSIONS_FILE,
     ExtensionEntry,
+    extensions_file_path,
     read_extension_list,
 )
 from google.agents.cli.extension._paths import user_config_root, vendored_extensions_dir
@@ -49,6 +51,7 @@ from google.agents.cli.extension._resolver import (
     fingerprint,
     materialize,
     read_stamp,
+    resolve_local_ref,
     validate_extension_name,
 )
 from google.agents.cli.extension._skills import (
@@ -59,7 +62,6 @@ from google.agents.cli.extension._skills import (
     check_skills,
     install_skills,
     installed_skill_names,
-    link_skills_for_antigravity_if_global,
     other_scope_list,
     remove_skills_or_warn,
     report_skill_changes,
@@ -69,7 +71,33 @@ from google.agents.cli.extension._skills import (
 from google.agents.cli.extension._spec import ExtensionSpecError
 from google.agents.cli.scaffold.utils.fs import source_ignore_patterns
 
-_CopyState: TypeAlias = Literal["restored", "usable", "missing"]
+_CopyState: TypeAlias = Literal["restored", "usable", "stale", "missing"]
+_SkillSyncState: TypeAlias = Literal["unchanged", "changed", "failed"]
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    """Outcome of syncing vendored extensions and their skills across scopes.
+
+    ``failed`` lists extensions whose vendored copy could not be restored or
+    whose skills failed to sync; an extension whose copy was restored while its
+    skills failed appears in both ``restored`` and ``failed``. ``stale`` lists
+    extensions whose local source was unreachable so sync fell back to an
+    existing stamped copy. ``errors`` records scope-level errors (such as an
+    unreadable extension list or failed unrecorded-skill cleanup).
+    """
+
+    restored: list[str]
+    failed: list[str]
+    stale: list[str]
+    errors: list[str]
+    skills_changed: bool
+
+
+@dataclass(frozen=True)
+class _SkillCleanupResult:
+    removed_any: bool
+    failed: bool
 
 
 def sync_extensions(project_root: Path | None) -> list[str]:
@@ -77,6 +105,11 @@ def sync_extensions(project_root: Path | None) -> list[str]:
 
     Reports what it re-materialized and returns those names.
     """
+    return sync_extensions_detailed(project_root).restored
+
+
+def sync_extensions_detailed(project_root: Path | None) -> SyncResult:
+    """Sync extensions across project and user scopes and return a detailed summary."""
     remove_unrecorded = project_root is None or not _project_shares_skills_dir(
         project_root
     )
@@ -84,17 +117,30 @@ def sync_extensions(project_root: Path | None) -> list[str]:
     project_is_home = (
         project_root is not None and project_root.resolve() == Path.home().resolve()
     )
-    rematerialized: list[str] = []
-    for scope, scope_root in _scope_roots(project_root):
-        rematerialized += _sync_scope(
+    scope_results = [
+        _sync_scope(
             scope,
             scope_root,
             remove_unrecorded=remove_unrecorded,
             warn_other=scope == "user" and not project_is_home,
         )
+        for scope, scope_root in _scope_roots(project_root)
+    ]
+    rematerialized = list(dict.fromkeys(n for r in scope_results for n in r.restored))
+    failed = list(dict.fromkeys(n for r in scope_results for n in r.failed))
+    stale = list(dict.fromkeys(n for r in scope_results for n in r.stale))
+    errors = [err for r in scope_results for err in r.errors]
+    skills_changed = any(r.skills_changed for r in scope_results)
     if rematerialized:
+        clear_cache()
         click.echo(f"Restored extensions: {', '.join(rematerialized)}")
-    return rematerialized
+    return SyncResult(
+        restored=rematerialized,
+        failed=failed,
+        stale=stale,
+        errors=errors,
+        skills_changed=skills_changed,
+    )
 
 
 def _project_shares_skills_dir(project_root: Path) -> bool:
@@ -129,9 +175,11 @@ def _scope_roots(project_root: Path | None) -> list[tuple[str, Path]]:
 
 def _sync_scope(
     scope: str, scope_root: Path, *, remove_unrecorded: bool, warn_other: bool
-) -> list[str]:
-    """Restore one scope's copies, then its skills; returns the re-materialized names."""
-    extension_list = read_extension_list(scope_root / EXTENSIONS_FILE, warn=True)
+) -> SyncResult:
+    """Restore one scope's copies, then its skills; returns the scope sync outcome."""
+    manifest_path = extensions_file_path(scope_root, scope)
+    manifest_label = manifest_path.relative_to(scope_root).as_posix()
+    extension_list = read_extension_list(manifest_path, warn=True)
     vendored_dir = vendored_extensions_dir(scope_root)
     inline_name = inline_extension_name(scope_root)
     for entry in extension_list.entries:
@@ -142,8 +190,21 @@ def _sync_scope(
         if entry.name == inline_name and not os.path.lexists(vendored_dir / entry.name):
             continue
         warn_if_installed_from_agents_cli_repo(entry.name, entry.source)
-    states = _restore_copies(extension_list.entries, vendored_dir, inline_name)
+    base_dir = scope_root if scope == "project" else None
+    states = _restore_copies(
+        extension_list.entries,
+        vendored_dir,
+        inline_name,
+        manifest_label,
+        base_dir=base_dir,
+    )
     vendored_names = [name for name, state in states.items() if state != "missing"]
+    failed = [name for name, state in states.items() if state == "missing"]
+    stale = [name for name, state in states.items() if state == "stale"]
+    errors: list[str] = []
+    if not extension_list.complete:
+        errors.append(f"Could not read {manifest_path.as_posix()}.")
+    skills_changed = False
     skills_dir = skills_dir_for_scope(scope, scope_root)
     other_list = other_scope_list(scope, scope_root, warn=warn_other)
     other_names = other_list.names
@@ -157,7 +218,12 @@ def _sync_scope(
         and extension_list.complete
         and other_list.complete
     ):
-        _remove_unrecorded_skills(skills_dir, installed_extensions)
+        cleanup = _remove_unrecorded_skills(skills_dir, installed_extensions)
+        skills_changed = cleanup.removed_any
+        if cleanup.failed:
+            errors.append(
+                f"Could not remove unrecorded skills from {skills_dir.as_posix()}."
+            )
     deferred: list[tuple[str, Path]] = []
     for name in vendored_names:
         if name in other_names:
@@ -172,7 +238,7 @@ def _sync_scope(
             continue
         extension_dir = vendored_dir / name
         try:
-            _sync_skills(
+            skill_state = _sync_skills(
                 name,
                 extension_dir,
                 skills_dir,
@@ -181,24 +247,43 @@ def _sync_scope(
             )
         except SkillOwnedError:
             deferred.append((name, extension_dir))
+        else:
+            if skill_state == "changed":
+                skills_changed = True
+            elif skill_state == "failed":
+                if name not in failed:
+                    failed.append(name)
     # Retried after the whole list: the owner may drop the skill later in it.
     for name, extension_dir in deferred:
-        _sync_skills(
+        skill_state = _sync_skills(
             name,
             extension_dir,
             skills_dir,
             installed_extensions,
             raise_if_owned=False,
         )
-    # Also when nothing changed: a skill folder deleted by hand leaves a dead
-    # link. Only the user pass, so a home project links once.
-    if scope == "user" and os.path.isdir(skills_dir):
-        link_skills_for_antigravity_if_global(skills_dir)
-    return [name for name, state in states.items() if state == "restored"]
+        if skill_state == "changed":
+            skills_changed = True
+        elif skill_state == "failed":
+            if name not in failed:
+                failed.append(name)
+    restored = [name for name, state in states.items() if state == "restored"]
+    return SyncResult(
+        restored=restored,
+        failed=failed,
+        stale=stale,
+        errors=errors,
+        skills_changed=skills_changed,
+    )
 
 
 def _restore_copies(
-    entries: list[ExtensionEntry], vendored_dir: Path, inline_name: str | None
+    entries: list[ExtensionEntry],
+    vendored_dir: Path,
+    inline_name: str | None,
+    manifest_label: str,
+    *,
+    base_dir: Path | None,
 ) -> dict[str, _CopyState]:
     """Restore each entry's vendored copy; returns the state of each copy by name."""
     states: dict[str, _CopyState] = {}
@@ -209,24 +294,33 @@ def _restore_copies(
             validate_extension_name(entry.name)
         except ResolverError as e:
             logging.warning("Skipping extension %r: %s", entry.name, e)
+            states[entry.name] = "missing"
             continue
         extension_dir = vendored_dir / entry.name
         if entry.name == inline_name and not os.path.lexists(extension_dir):
             continue
-        states[entry.name] = _restore_copy(entry, extension_dir)
+        states[entry.name] = _restore_copy(
+            entry, extension_dir, manifest_label, base_dir=base_dir
+        )
     return states
 
 
-def _restore_copy(entry: ExtensionEntry, extension_dir: Path) -> _CopyState:
+def _restore_copy(
+    entry: ExtensionEntry,
+    extension_dir: Path,
+    manifest_label: str,
+    *,
+    base_dir: Path | None,
+) -> _CopyState:
     """Materialize the vendored copy when it is missing or empty, or for `local@`, stale.
 
     Returns "restored" when it restored the copy, "usable" when the copy on
-    disk matches its source or could not be restored but is used as it is, and
-    "missing" when there is no copy to use, the copy may be incomplete, or
-    install left the copy as it is.
+    disk matches its source, "stale" when a `local@` source could not be read
+    and an existing stamped copy is used as it is, and "missing" when there is
+    no copy to use, the copy may be incomplete, or sync left the copy as it is.
     """
     try:
-        ref = parse_ref(entry.source, ref_override=entry.sha)
+        ref = resolve_local_ref(parse_ref(entry.source, ref_override=entry.sha), base_dir)
         if os.path.lexists(extension_dir) and not is_real_dir(extension_dir):
             _warn_not_a_folder(entry, extension_dir)
             return "missing"
@@ -239,7 +333,7 @@ def _restore_copy(entry: ExtensionEntry, extension_dir: Path) -> _CopyState:
             # out of date. A pinned copy is reviewed code: replacing it would
             # trust a pin that changed without it.
             if ref.kind != "local":
-                _warn_copy_differs_from_pin(entry, extension_dir, stamp)
+                _warn_copy_differs_from_pin(entry, extension_dir, stamp, manifest_label)
                 return "missing"
         # name=entry.name pins the vendored dir to the stable id (see
         # materialize) so a restore survives an upstream rename.
@@ -267,7 +361,7 @@ def _restore_copy(entry: ExtensionEntry, extension_dir: Path) -> _CopyState:
                 "Could not restore extension %r from %s: %s. The copy in %s may be "
                 "incomplete, so its skills were not installed from it. Check that "
                 "its source exists and can be read and that there is free disk "
-                "space, then run `agents-cli install` again.",
+                "space, then run `agents-cli extension sync` again.",
                 entry.name,
                 entry.source,
                 str(e).rstrip("."),
@@ -280,7 +374,7 @@ def _restore_copy(entry: ExtensionEntry, extension_dir: Path) -> _CopyState:
             entry.source,
             e,
         )
-        return "usable" if local_copy else "missing"
+        return "stale" if local_copy else "missing"
     _warn_if_incompatible(entry.name, extension_dir)
     return "restored"
 
@@ -288,8 +382,9 @@ def _restore_copy(entry: ExtensionEntry, extension_dir: Path) -> _CopyState:
 def _warn_not_a_folder(entry: ExtensionEntry, extension_dir: Path) -> None:
     what = "a symlink" if os.path.islink(extension_dir) else "not a folder"
     logging.warning(
-        "Left extension %r as it is: %s is %s, so `agents-cli install` did not "
-        "restore it or its skills. Delete it, then run `agents-cli install` again.",
+        "Left extension %r as it is: %s is %s, so `agents-cli extension sync` did "
+        "not restore it or its skills. Delete it, then run "
+        "`agents-cli extension sync` again.",
         entry.name,
         extension_dir,
         what,
@@ -297,19 +392,22 @@ def _warn_not_a_folder(entry: ExtensionEntry, extension_dir: Path) -> None:
 
 
 def _warn_copy_differs_from_pin(
-    entry: ExtensionEntry, extension_dir: Path, stamp: str | None
+    entry: ExtensionEntry,
+    extension_dir: Path,
+    stamp: str | None,
+    manifest_label: str,
 ) -> None:
     made_from = f"was made from {stamp}" if stamp else "has no record of its version"
     logging.warning(
         "Left extension %r as it is: its copy in %s %s, but %s pins %s. `agents-cli "
-        "install` never replaces a pinned copy, so any commands in that copy still "
-        "load and its skills were left as they are. To use the pin, "
-        "delete that folder and run `agents-cli install` again. To move the pin, "
-        "run `agents-cli extension update %s --to <ref>`.",
+        "extension sync` never replaces a pinned copy, so any commands in that copy "
+        "still load and its skills were left as they are. To use the pin, "
+        "delete that folder and run `agents-cli extension sync` again. To move the "
+        "pin, run `agents-cli extension update %s --to <ref>`.",
         entry.name,
         extension_dir,
         made_from,
-        EXTENSIONS_FILE,
+        manifest_label,
         entry.sha,
         entry.name,
     )
@@ -320,23 +418,23 @@ def _failed_copy_advice(entry: ExtensionEntry, extension_dir: Path) -> str:
         return (
             "The copy is missing, so its skills were left as they are. Check the "
             "folder's permissions and free disk space, then run `agents-cli "
-            "install` again."
+            "extension sync` again."
         )
     if entry.source.startswith("local@"):
         return (
             "The copy may be incomplete, so its skills were left as they are. Check "
             "the folder's permissions and free disk space, then run `agents-cli "
-            "install` again."
+            "extension sync` again."
         )
-    # Install keeps a pinned copy without a matching stamp, so only deleting it helps.
+    # Sync keeps a pinned copy without a matching stamp, so only deleting it helps.
     return (
         f"The copy may be incomplete, so its skills were left as they are. Delete "
-        f"{extension_dir}, then run `agents-cli install` again."
+        f"{extension_dir}, then run `agents-cli extension sync` again."
     )
 
 
 def _warn_if_incompatible(extension_name: str, extension_dir: Path) -> None:
-    """Warn, never fail, if the restored pin is out of range: `install` is how a bad pin gets fixed."""
+    """Warn, never fail, if the restored pin is out of range: `extension sync` is how a bad pin gets fixed."""
     try:
         incompatible = incompatible_spec(extension_dir)
     except ExtensionSpecError as e:
@@ -365,7 +463,9 @@ def _user_skills_dir_is_linked(skills_dir: Path) -> bool:
         return True
 
 
-def _remove_unrecorded_skills(skills_dir: Path, installed_extensions: set[str]) -> None:
+def _remove_unrecorded_skills(
+    skills_dir: Path, installed_extensions: set[str]
+) -> _SkillCleanupResult:
     """Delete skills whose extension is no longer recorded, as `remove` did for its author.
 
     Never fatal, like the rest of the sync.
@@ -375,16 +475,19 @@ def _remove_unrecorded_skills(skills_dir: Path, installed_extensions: set[str]) 
     except SkillError as e:
         logging.warning(
             "Could not delete the skills of extensions that are no longer recorded: "
-            "%s Check the folder's permissions, then run `agents-cli install` again.",
+            "%s Check the folder's permissions, then run `agents-cli extension sync` again.",
             e,
         )
-        return
+        return _SkillCleanupResult(removed_any=False, failed=True)
     removed = remove_skills_or_warn(skills_dir, unrecorded)
     if removed:
         click.echo(
             f"Removed from {skills_dir} the skills of extensions that are no longer "
             f"recorded: {', '.join(removed)}"
         )
+    return _SkillCleanupResult(
+        removed_any=bool(removed), failed=len(removed) < len(unrecorded)
+    )
 
 
 def _sync_skills(
@@ -394,7 +497,7 @@ def _sync_skills(
     installed_extensions: set[str],
     *,
     raise_if_owned: bool,
-) -> None:
+) -> _SkillSyncState:
     """Make the installed skills match the copy's; like the restore itself, never fatal.
 
     With `raise_if_owned`, a skill another extension owns raises
@@ -408,18 +511,18 @@ def _sync_skills(
         skills = check_skills(spec, skills_dir, extension_name, installed_extensions)
         differing = _differing_skills(skills, skills_dir, previously_installed)
         if not differing and {skill.name for skill in skills} == previously_installed:
-            return
+            return "unchanged"
         removed_skills = install_skills(
             skills_dir, skills, extension_name, previously_installed
         )
     except SkillOwnedError as e:
         if raise_if_owned:
             raise
-        # Updating the owner would move its pin, which install never does.
+        # Updating the owner would move its pin, which sync never does.
         reason = e.with_hint(
             f"If {e.owner!r} no longer declares it, delete {skills_dir / e.skill_name}, "
-            "then run `agents-cli install` again. If it does, remove one of the two "
-            "extensions."
+            "then run `agents-cli extension sync` again. If it does, remove one of "
+            "the two extensions."
         )
     except (ExtensionSpecError, SkillError, OSError) as e:
         reason = str(e)
@@ -430,10 +533,11 @@ def _sync_skills(
                 f"Overwrote skill {name!r} with the version from extension "
                 f"{extension_name!r}. Any local edits to it were replaced."
             )
-        return
+        return "changed"
     logging.warning(
         "Could not install the skills of extension %r: %s", extension_name, reason
     )
+    return "failed"
 
 
 def _differing_skills(

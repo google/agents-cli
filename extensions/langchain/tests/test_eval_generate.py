@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import importlib.util
+import json
 import os
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -256,6 +258,256 @@ class TestOutputPath:
         assert code == 0
         written = list(target.iterdir())
         assert len(written) == 1 and written[0].name.startswith("eval_dataset_")
+
+
+class TestTelemetrySidecarAndEnv:
+    def test_telemetry_sidecar_records_tool_calls_usage_model_and_duration(
+        self, mod, tmp_path, monkeypatch
+    ):
+        def invoke(state):
+            prompt = state["messages"][-1]["content"]
+            return {
+                "messages": [
+                    types.SimpleNamespace(
+                        type="ai",
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "call_1",
+                                "name": "get_weather",
+                                "args": {"query": prompt},
+                            }
+                        ],
+                        usage_metadata={"input_tokens": 95, "output_tokens": 14},
+                        response_metadata={"model_name": "gemini-4-hydrogen"},
+                    ),
+                    types.SimpleNamespace(
+                        type="tool",
+                        tool_call_id="call_1",
+                        name="get_weather",
+                        content="60F",
+                    ),
+                    types.SimpleNamespace(
+                        type="ai",
+                        content=f"reply to {prompt}",
+                        tool_calls=[],
+                        usage_metadata={
+                            "input_tokens": 130,
+                            "output_tokens": 22,
+                            "input_token_details": {"cache_read": 20},
+                            "output_token_details": {"reasoning": 5},
+                        },
+                        response_metadata={"model": "gemini-4-hydrogen"},
+                    ),
+                ]
+            }
+
+        app = types.ModuleType("app")
+        agent = types.ModuleType("app.agent")
+        agent.root_agent = types.SimpleNamespace(invoke=invoke)
+        monkeypatch.setitem(sys.modules, "app", app)
+        monkeypatch.setitem(sys.modules, "app.agent", agent)
+        monkeypatch.setattr(mod, "_agent_name", lambda: "demo_lc")
+
+        dataset = tmp_path / "cases.json"
+        dataset.write_text(
+            json.dumps(
+                {
+                    "eval_cases": [
+                        {
+                            "eval_case_id": "weather_case",
+                            "prompt": {"role": "user", "parts": [{"text": "SF?"}]},
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_path = tmp_path / "traces.json"
+        tel_path = tmp_path / "tel" / "telemetry.json"
+        monkeypatch.setenv("AGENTS_CLI_EVAL_TELEMETRY_PATH", str(tel_path))
+
+        code = _run_main(mod, ["--dataset", str(dataset), "--output", str(out_path)])
+
+        assert code == 0
+        tel = json.loads(tel_path.read_text(encoding="utf-8"))
+        assert len(tel["cases"]) == 1
+        case_tel = tel["cases"][0]
+        assert case_tel["eval_case_id"] == "weather_case"
+        turn_tel = case_tel["turns"][0]
+        assert turn_tel["duration_seconds"] >= 0.0
+        events = turn_tel["events"]
+        assert events[0]["author"] == "user"
+        assert events[1]["content"]["parts"][0]["function_call"]["name"] == "get_weather"
+        assert events[1]["modelVersion"] == "gemini-4-hydrogen"
+        assert events[2]["content"]["parts"][0]["function_response"]["response"] == {
+            "result": "60F"
+        }
+        assert events[3]["usageMetadata"] == {
+            "promptTokenCount": 130,
+            "candidatesTokenCount": 17,
+            "cachedContentTokenCount": 20,
+            "thoughtsTokenCount": 5,
+        }
+
+    def test_missing_tool_call_id_none_name_and_model_version_only_message(
+        self, mod, tmp_path, monkeypatch
+    ):
+        reply, events = mod._messages_to_events(
+            [
+                {
+                    "type": "ai",
+                    "content": "",
+                    "tool_calls": [{"name": "lookup", "args": {"q": "x"}}],
+                },
+                {
+                    "type": "tool",
+                    "name": None,
+                    "content": "found",
+                },
+                {
+                    "type": "ai",
+                    "content": "",
+                    "response_metadata": {"model_name": "gemini-4-hydrogen"},
+                },
+                {
+                    "type": "ai",
+                    "content": "done",
+                },
+            ],
+            "demo_lc",
+            "find x",
+        )
+        assert reply == "done"
+        tool_resp = events[2]["content"]["parts"][0]["function_response"]
+        assert tool_resp["id"] is None
+        assert tool_resp["name"] == ""
+        assert tool_resp["response"] == {"result": "found"}
+        assert events[3]["modelVersion"] == "gemini-4-hydrogen"
+        assert events[3]["content"]["parts"] == []
+
+    def test_retries_transient_failure_and_enforces_timeout(
+        self, mod, tmp_path, monkeypatch
+    ):
+        import time
+
+        attempts = 0
+
+        def flaky_invoke(state):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient")
+            return {"messages": [types.SimpleNamespace(content="recovered")]}
+
+        app = types.ModuleType("app")
+        agent = types.ModuleType("app.agent")
+        agent.root_agent = types.SimpleNamespace(invoke=flaky_invoke)
+        monkeypatch.setitem(sys.modules, "app", app)
+        monkeypatch.setitem(sys.modules, "app.agent", agent)
+        monkeypatch.setattr(mod, "_agent_name", lambda: "bot")
+
+        dataset = tmp_path / "cases.json"
+        dataset.write_text(
+            json.dumps(
+                {"eval_cases": [{"prompt": {"role": "user", "parts": [{"text": "hi"}]}}]}
+            ),
+            encoding="utf-8",
+        )
+        out_path = tmp_path / "t.json"
+        monkeypatch.setenv("AGENTS_CLI_EVAL_RETRIES", "1")
+        monkeypatch.delenv("AGENTS_CLI_EVAL_TIMEOUT", raising=False)
+
+        assert _run_main(mod, ["--dataset", str(dataset), "--output", str(out_path)]) == 0
+        assert attempts == 2
+
+        def slow_invoke(state):
+            time.sleep(0.5)
+            return {"messages": [types.SimpleNamespace(content="late")]}
+
+        agent.root_agent = types.SimpleNamespace(invoke=slow_invoke)
+        monkeypatch.setenv("AGENTS_CLI_EVAL_RETRIES", "0")
+        monkeypatch.setenv("AGENTS_CLI_EVAL_TIMEOUT", "0.05")
+        with pytest.raises(TimeoutError):
+            _run_main(mod, ["--dataset", str(dataset), "--output", str(out_path)])
+
+    def test_in_memory_store_is_scoped_per_case_across_multi_turn(
+        self, mod, tmp_path, monkeypatch
+    ):
+        copied_updates = []
+
+        class _Store:
+            pass
+
+        langgraph_mod = types.ModuleType("langgraph")
+        store_mod = types.ModuleType("langgraph.store")
+        memory_mod = types.ModuleType("langgraph.store.memory")
+        memory_mod.InMemoryStore = _Store
+        monkeypatch.setitem(sys.modules, "langgraph", langgraph_mod)
+        monkeypatch.setitem(sys.modules, "langgraph.store", store_mod)
+        monkeypatch.setitem(sys.modules, "langgraph.store.memory", memory_mod)
+
+        def copy(*, update):
+            copied_updates.append(update)
+            return types.SimpleNamespace(
+                invoke=lambda state: {"messages": [types.SimpleNamespace(content="ok")]}
+            )
+
+        app = types.ModuleType("app")
+        agent = types.ModuleType("app.agent")
+        agent.root_agent = types.SimpleNamespace(store=None, copy=copy)
+        monkeypatch.setitem(sys.modules, "app", app)
+        monkeypatch.setitem(sys.modules, "app.agent", agent)
+        monkeypatch.setattr(mod, "_agent_name", lambda: "bot")
+
+        dataset = tmp_path / "cases.json"
+        dataset.write_text(
+            json.dumps(
+                {
+                    "eval_cases": [
+                        {
+                            "eval_case_id": "multi_turn",
+                            "agent_data": {
+                                "turns": [
+                                    {
+                                        "events": [
+                                            {
+                                                "author": "user",
+                                                "content": {
+                                                    "role": "user",
+                                                    "parts": [{"text": "turn 1"}],
+                                                },
+                                            }
+                                        ]
+                                    },
+                                    {
+                                        "events": [
+                                            {
+                                                "author": "user",
+                                                "content": {
+                                                    "role": "user",
+                                                    "parts": [{"text": "turn 2"}],
+                                                },
+                                            }
+                                        ]
+                                    },
+                                ]
+                            },
+                        },
+                        {"prompt": {"role": "user", "parts": [{"text": "case 2"}]}},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        code = _run_main(
+            mod, ["--dataset", str(dataset), "--output", str(tmp_path / "t.json")]
+        )
+        assert code == 0
+        # One fresh store per eval case (not per turn): 2 cases -> 2 stores.
+        assert len(copied_updates) == 2
+        assert all(isinstance(u["store"], _Store) for u in copied_updates)
+        assert copied_updates[0]["store"] is not copied_updates[1]["store"]
 
 
 def _stub_app_agent(monkeypatch) -> None:

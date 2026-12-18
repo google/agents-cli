@@ -174,7 +174,7 @@ run_config = RunConfig(
 
 `get_fast_api_app` serves a WebSocket at `/run_live` on every target, and the scaffold's `fast_api_app.py` already wires it. Stop at the first step that does the job:
 
-1. `agents-cli playground` (mic and camera on `/run_live`) for instruction, voice, tools and barge-in; `agents-cli run "<prompt>" --mode adk_live` for one transcribed turn. Both send text frames and can't target a custom route.
+1. `uv run adk web .` (classic ADK UI, mic and camera on `/run_live`) for instruction, voice, tools and barge-in; `agents-cli run "<prompt>" --mode adk_live` for one transcribed turn. Both send text frames and can't target a custom route.
 2. Write a client, not a server. Create the session over HTTP, then connect to `ws://host/run_live?app_name=<app>&user_id=<uid>&session_id=<sid>&modalities=AUDIO`. Upstream frames are snake_case `LiveRequest` JSON: `{"content": {...}}`, `{"blob": {...}}` for mic audio, `{"close": true}`; with VAD off, `{"activity_start": {}}` and `{"activity_end": {}}` around the blobs. A `realtime_input` key is dropped silently. Downstream frames are serialized `Event`s, binary on some targets: decode as JSON before treating bytes as audio.
 3. Only then add a handler to `fast_api_app.py`: for a `RunConfig` field with no query param (`context_window_compression`, disabling transcription, `tool_thread_pool_config`), custom handshake auth or your own wire protocol. See https://adk.dev/live/custom-server/index.md. Voice is not a reason: set it on the agent.
 
@@ -194,6 +194,6 @@ Scheduling: `tool = FunctionTool(fn)`, then `tool.response_scheduling = types.Fu
 
 ## 11. Eval
 
-`agents-cli eval generate --mode adk_live` (and `eval run --mode adk_live`) runs each case over `/run_live` instead of `/run_sse`; the dataset and `eval grade` are unchanged. Each user turn goes as text over one socket, and the transcript is graded without the audio. Author user-only turns. On Agent Runtime, pass the full engine URL to `--url`.
+`agents-cli eval generate --mode adk_live` (and `eval run --mode adk_live --format legacy`) runs each case over `/run_live` instead of `/run_sse`; the dataset and `eval grade` are unchanged. Each user turn goes as text over one socket, and the transcript is graded without the audio. Author user-only turns. On Agent Runtime, pass the full engine URL to `--url`.
 
 A socket that connects, then closes with 1011, is a configuration fault: the agent isn't on a Live model, or on Gemini platform its region isn't pinned (section 3).

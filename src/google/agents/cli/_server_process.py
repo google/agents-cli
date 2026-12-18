@@ -33,9 +33,8 @@ import psutil
 
 # Project-relative folder for local server state: PID files and logs.
 SERVER_STATE_DIR = ".google-agents-cli"
-# `uv run` / `go run` may sync or compile before the server listens, and both
-# are slower on Windows.
-DEFAULT_STARTUP_TIMEOUT = 90 if os.name == "nt" else 30
+# `uv run` / `go run` may sync or compile before the server listens.
+DEFAULT_STARTUP_TIMEOUT = 90
 # Passed to `adk-go web --write-timeout`. Its 15s default cuts off slow /run and
 # /run_sse replies and A2A calls; newer scaffolds set it in main.go too.
 GO_WRITE_TIMEOUT = "10m"
@@ -59,6 +58,7 @@ def wait_until_serving(
     log_path: Path,
     log_hint: str,
     timeout: float = DEFAULT_STARTUP_TIMEOUT,
+    log_offset: int = 0,
 ) -> None:
     """Wait until a server on 127.0.0.1:``port`` answers HTTP requests.
 
@@ -76,30 +76,44 @@ def wait_until_serving(
             raise click.ClickException(
                 f"{name} process exited during startup.\n"
                 f"  Check logs: {log_hint}\n"
-                f"  Log content:\n{_log_tail(log_path)}"
+                f"  Log content:\n{_log_tail(log_path, offset=log_offset)}"
             )
+        responded = False
         try:
             with opener.open(f"http://127.0.0.1:{port}/", timeout=1):
-                return
+                responded = True
         except urllib.error.HTTPError as err:
             # Any HTTP response (even 404/405) means the server is ready. The
             # error carries the response; close it rather than wait for GC.
             err.close()
-            return
+            responded = True
         except (urllib.error.URLError, OSError):
             time.sleep(_POLL_INTERVAL)
+            continue
+        if responded:
+            if pid is not None:
+                if _has_exited(pid):
+                    raise click.ClickException(
+                        f"{name} process exited during startup.\n"
+                        f"  Check logs: {log_hint}\n"
+                        f"  Log content:\n{_log_tail(log_path, offset=log_offset)}"
+                    )
+                if _pid_owns_port(pid, port) is False:
+                    time.sleep(_POLL_INTERVAL)
+                    continue
+            return
 
     raise click.ClickException(
         f"{name} did not start within {timeout}s.\n"
         f"  Check logs: {log_hint}\n"
-        f"  Log content:\n{_log_tail(log_path)}"
+        f"  Log content:\n{_log_tail(log_path, offset=log_offset)}"
     )
 
 
 @contextlib.contextmanager
-def signals_ignored(signals: Iterable[int]) -> Iterator[None]:
-    """Ignore ``signals`` while the block runs, then restore their handlers."""
-    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in signals}
+def signals_restored(signals: Iterable[int]) -> Iterator[None]:
+    """Put back the handlers ``signals`` had before the block, whatever it set."""
+    previous = {sig: signal.getsignal(sig) for sig in signals}
     try:
         yield
     finally:
@@ -148,6 +162,37 @@ def terminate_process_group(pgid: int, *, timeout: float = 3) -> None:
     _signal_group(pgid, signal.SIGKILL)
 
 
+def _pid_owns_port(pid: int, port: int) -> bool | None:
+    """Return True if ``pid`` (or a descendant) listens on ``port``, False if not, None if unreadable."""
+    try:
+        root = psutil.Process(pid)
+        procs = [root, *root.children(recursive=True)]
+    except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError, OSError):
+        return None
+    inspected = False
+    for proc in procs:
+        try:
+            getter = getattr(proc, "net_connections", None) or getattr(
+                proc, "connections", None
+            )
+            if getter is None:
+                return None
+            conns = getter(kind="inet")
+            inspected = True
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+        except (psutil.AccessDenied, PermissionError, AttributeError, OSError):
+            return None
+        for conn in conns:
+            if (
+                getattr(conn, "status", None) == psutil.CONN_LISTEN
+                and getattr(conn, "laddr", None) is not None
+                and getattr(conn.laddr, "port", None) == port
+            ):
+                return True
+    return False if inspected else None
+
+
 def _has_exited(pid: int) -> bool:
     # A child that exited but hasn't been reaped is a zombie on POSIX, and
     # psutil.pid_exists() (like os.kill(pid, 0)) still reports it as running.
@@ -157,13 +202,16 @@ def _has_exited(pid: int) -> bool:
         return True
 
 
-def _log_tail(log_path: Path) -> str:
+def _log_tail(log_path: Path, *, offset: int = 0) -> str:
     if not log_path.exists():
         return "<Log file does not exist>"
     try:
         # The log is appended to on every start, so stream it rather than
         # reading it all; one extra line tells whether anything was cut.
+        file_size = log_path.stat().st_size
         with open(log_path, encoding="utf-8", errors="replace") as f:
+            if 0 < offset <= file_size:
+                f.seek(offset)
             lines = collections.deque(f, maxlen=_LOG_TAIL_LINES + 1)
     except OSError as e:
         return f"<Failed to read log file: {e}>"

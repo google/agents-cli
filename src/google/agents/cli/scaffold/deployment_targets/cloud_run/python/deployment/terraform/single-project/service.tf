@@ -144,8 +144,8 @@ resource "google_cloud_run_v2_service" "app" {
 
       resources {
         limits = {
-          cpu    = "1"
-          memory = "4Gi"
+          cpu    = "{{cookiecutter.default_cpu}}"
+          memory = "{{cookiecutter.default_memory}}"
         }
       }
 
@@ -224,8 +224,12 @@ resource "google_cloud_run_v2_service" "app" {
       }
 {%- if cookiecutter.bq_analytics %}
       env {
+        name  = "BQ_ANALYTICS"
+        value = "on"
+      }
+      env {
         name  = "BQ_ANALYTICS_DATASET_ID"
-        value = google_bigquery_dataset.telemetry_dataset.dataset_id
+        value = local.telemetry_dataset_id
       }
       env {
         name  = "BQ_ANALYTICS_GCS_BUCKET"
@@ -246,11 +250,11 @@ resource "google_cloud_run_v2_service" "app" {
 {%- endif %}
 
     service_account = google_service_account.app_sa.email
-    max_instance_request_concurrency = 8
+    max_instance_request_concurrency = {{cookiecutter.default_concurrency}}
 
     scaling {
       min_instance_count = 1
-      max_instance_count = 10
+      max_instance_count = {{cookiecutter.default_max_instances}}
     }
 
     session_affinity = true

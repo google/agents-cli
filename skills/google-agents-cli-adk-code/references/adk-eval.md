@@ -10,6 +10,27 @@ The `App` name must equal the agent directory's basename: `name="app"` for `app/
 
 `agents-cli eval generate` serves the agent over HTTP and drives ADK's `/apps/...` and `/run_sse` routes: Python boots `app/fast_api_app.py` when it exists, else `adk api_server`; Go runs `go run .`; Java and Kotlin run through the shipped Gradle wrapper (`./gradlew`); TypeScript runs its compiled `dist/app/server.js`. `--url` and `--app-name` expect the same route shape on a deployed agent. Eval files are in `tests/eval/` (Python) or `eval/` (Go, Java, Kotlin and TypeScript). Multi-turn eval cases with seeded history are not supported on Java and TypeScript yet (the ADK servers drop seeded events on session create, so `eval generate` fails those cases). Live agents: `adk-python-live.md`, section 11.
 
+### Multi-agent repositories
+
+Local auto-boot (`agents-cli eval run -C .`) boots the manifest's configured `agent_directory` (typically `app/`) or a bare directory holding one Python ADK agent. A repository root with multiple `root_agent` folders (such as `agents/<name>/agent.py` or `acc/<name>/agent.py`) has no unique agent to boot, so `-C .` cannot auto-boot it.
+
+Start `adk api_server` for the parent directory and pass `--url` and `--app-name` (works with both `agents-cli eval run` and `agents-cli eval generate`):
+
+```bash
+adk api_server <agents_dir> --port <port>
+agents-cli eval run --url http://127.0.0.1:<port> --app-name <name> -d <dataset>
+```
+
+When `adk api_server` serves multiple apps, `GET /list-apps` returns more than one name. If `--app-name` is omitted, `--url` matches `GET /list-apps` against local hints (`session_input.app_name` from the dataset, then the project's configured `agent_directory` or bare ADK folder name) and falls back to `app` if hosted. Pass `--app-name <name>` (the agent subfolder's basename) to target the right agent explicitly.
+
+In a bare (unmanifested) repository with no parent `.agents-cli/manifest.yaml` or `[tool.agents-cli]` config in `pyproject.toml`, you can instead auto-boot one agent subfolder directly:
+
+```bash
+agents-cli eval run -C agents/<name> -d <dataset>
+```
+
+Do not use `-C agents/<name>` inside a manifested repository: project discovery walks up parent folders and boots the parent manifest's configured `agent_directory` instead of `<name>`.
+
 ## Failures with an ADK cause
 
 | Symptom | Fix |
@@ -25,20 +46,20 @@ The `App` name must equal the agent directory's basename: `name="app"` for `app/
 
 Local `eval run` and `eval generate` set `USE_IN_MEMORY_SESSION=false`, so the agent uses its configured session store. With `agent_platform_sessions` that store lists or creates an Agent Runtime instance: a 403 on `aiplatform.reasoningEngines` comes from here. To evaluate on in-memory sessions, run `agents-cli run --start-server "hi"`, then `agents-cli eval run --url http://127.0.0.1:<port it printed> --app-name <agent directory>`, then `agents-cli run --stop-server`. <!-- remove when eval generate honors USE_IN_MEMORY_SESSION -->
 
-## Port an ADK evalset
+## ADK evalsets and `test_config.json`
 
-`agents-cli eval` doesn't read ADK's `*.evalset.json` or `test_config.json`. Write a new dataset file in the eval skill's format (its `references/dataset_schema.md`) and keep the original as it is. For each entry in the evalset's `eval_cases`:
+`agents-cli eval run` reads ADK `*.evalset.json` datasets and a sibling `test_config.json` (`criteria`, `multi_run_config`, `parallelism`) directly in HTTP replay mode (`dataset_schema.md`, *Dataset identity and native evalsets*).
 
-- `eval_id` becomes `eval_case_id`.
-- One invocation in `conversation`: its `user_content` becomes `prompt`, and its `final_response` becomes `reference.response` (keep it only for a metric that reads `reference`).
-- Several invocations: write `agent_data` with one turn per invocation, holding the `user_content` as a `user` event and the `final_response` as an event whose `author` is the agent's name. The last turn holds only the last `user_content`; the last `final_response` becomes `reference.response`.
-- `intermediate_data.tool_uses` has no inference-input field: grade tool use with `multi_turn_tool_use_quality` instead of a fixed call list.
-- `session_input.state` becomes `state_delta` on the first event in `agent_data.turns` (`dataset_schema.md`, *Types*); see *Failures* above for ADK 2.11 servers. A single-turn case with state becomes a one-turn `agent_data` whose user event carries it.
-- Rebuild `test_config.json` thresholds as the pass bar for the new metrics, agreed with the user.
+Deferred fields that fail fast in HTTP replay mode:
+- `user_simulator_config` (`type: llm_audio`, or `conversation_scenario` under `--replay history`): use default HTTP text simulation, static `conversation` entries, or ADK's in-process evaluator.
+- `live_model_config`: use `--mode adk_live --format legacy`.
+- Python dotted-path `custom_metrics` in `test_config.json`: define custom metrics in `eval_config.yaml` (`metrics-guide.md`) or run ADK's in-process evaluator.
 
 ## Measure tokens and latency
 
-For the cost loop in the eval skill's `references/hillclimb.md`, *Measure tokens and latency*: a fixed set of train inputs, 3 runs each, before and after the change.
+`agents-cli eval run` writes a Run Bundle under `artifacts/runs/<run_id>/` that already records per-case tokens (`usage` in `trajectories/index.jsonl` and `token_usage` in `scores.jsonl`) and per-turn latency (`duration_seconds` and `invocation_duration`) with `--trials 3` for noise checks (`hillclimb.md`, *Measure tokens and latency*).
+
+For ad-hoc single-prompt checks outside `eval run`:
 
 - Tokens: start a server with `agents-cli run --start-server "hi"`, then send each input with `agents-cli run -v "<input>"`. Sum `promptTokenCount`, `candidatesTokenCount` and `thoughtsTokenCount` from each model event's `usageMetadata`, and note `cachedContentTokenCount`. Caching and compaction only show on multi-turn sessions: follow up with `agents-cli run -v --session-id <id it printed> "<next turn>"`.
 - The server keeps sessions in memory and doesn't reload code: restart it after each code edit (`agents-cli run --stop-server`, then `--start-server`). Stop it before a plain `eval run`, which refuses a server with in-memory sessions; `eval run --url http://127.0.0.1:<port> --app-name <agent directory>` grades against it instead.

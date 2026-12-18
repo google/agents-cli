@@ -39,12 +39,13 @@ evaluation, deployment, and observability.
     a change to `app/agent.go` ([details](project-structure.md#env)). The
     Claude template needs a Google Cloud project.
 
-1.  **Opens the playground**
+1.  **Opens Agent Command Center**
 
-    The `agents-cli playground` command starts the local playground and
-    prints its URL (`http://127.0.0.1:8080/...` by default) so you can talk to
-    your agent. ADK templates serve the ADK web UI and the LangChain template
-    runs the LangGraph dev server. The Claude template has no playground
+    The `agents-cli ui` command opens Agent Command Center at
+    `http://localhost:8090` (the shared local hub, started if none runs;
+    `agents-cli ui --playground` opens the chat Playground tab directly, and
+    `agents-cli playground` is a deprecated alias). The LangChain template
+    runs the LangGraph dev server, and the Claude template has no playground
     ([First-party frameworks](extensions/first-party.md)).
 
 </div>
@@ -140,13 +141,13 @@ You can drive the entire workflow from your terminal, with no coding agent.
 # Create a minimal agent project
 agents-cli create my-agent --prototype --yes
 
-# Install dependencies and start the dev playground
+# Install dependencies and open Agent Command Center
 cd my-agent
-agents-cli install
-agents-cli playground
+uv sync
+agents-cli ui
 ```
 
-In ADK templates, the playground command starts the ADK web playground, with hot reload in Python projects. Other templates differ; see [First-party frameworks](extensions/first-party.md). Open the URL the command prints (`http://127.0.0.1:8080/...` by default).
+This opens Agent Command Center at `http://localhost:8090` (the shared local hub, started if none runs; pass `--playground` to open the chat Playground directly, and `agents-cli playground` is a deprecated alias). Other templates differ; see [First-party frameworks](extensions/first-party.md).
 
 For a full walkthrough, see the [manual workflow tutorial](hands-on-tutorial.md).
 
@@ -164,9 +165,9 @@ Status as of December 2026.
 | Kotlin | `adk_kotlin` | Experimental | ADK Kotlin; Cloud Run with in-memory sessions |
 | TypeScript | `adk_ts` | Experimental | ADK TypeScript; Cloud Run with in-memory sessions |
 | Python | First-party template path | See [First-party frameworks](extensions/first-party.md) | LangGraph, Claude Agent SDK |
-| Your choice | Your own template | Supported | `--agent github.com/org/repo/path@tag`; see [Authoring](extensions/authoring.md) |
+| Your choice | Your own template | Supported | `--template github.com/org/repo/path@tag`; see [Authoring](extensions/authoring.md) |
 
-Pass the template with `--agent`. Without it, `agents-cli create` uses `adk_python`.
+Pass the template with `--template`. Without it, `agents-cli create` uses `adk_python`.
 
 ## Demo
 

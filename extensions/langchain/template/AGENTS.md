@@ -16,4 +16,4 @@ This is a LangChain project scaffolded by agents-cli: `app/agent.py` compiles a 
 - API keys and secrets go in Secret Manager. Infrastructure goes in Terraform.
 - A Terraform 409 or "already exists" means `terraform import`, not a new resource.
 - `agents-cli <command> --help` is authoritative, and its last line names the source file that implements the command.
-- Run Python with `uv run`, after `agents-cli install`. Run `uv run pytest tests/unit tests/integration` before deploying.
+- Run Python with `uv run`, after `uv sync`. Run `uv run pytest tests/unit tests/integration` before deploying.

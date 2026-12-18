@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 import click
 
+from google.agents.cli._defaults import GCP_PROJECT_PLACEHOLDER
 from google.agents.cli._runner import run
 
 
@@ -44,19 +45,25 @@ def resolve_gcp_project(
             ``gcloud config get-value project``.
         c.  GAE / GCE / Cloud Run metadata service.
 
+    The scaffold placeholder ``your-gcp-project-id`` (``GCP_PROJECT_PLACEHOLDER``)
+    is treated as unset so ADC/gcloud resolution still wins when a repo ``.env``
+    keeps the placeholder.
+
     Returns:
         The resolved GCP project ID, or an empty string if no project is found.
     """
-    if override_project:
+    if override_project and override_project.strip() != GCP_PROJECT_PLACEHOLDER:
         return override_project
-    env_project = os.environ.get("GOOGLE_CLOUD_PROJECT")
-    if env_project:
+    env_project = (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+    if env_project and env_project != GCP_PROJECT_PLACEHOLDER:
         return env_project
     # Local import: avoids a circular import at module load time
     # (auth.py imports from _gcp_project transitively in some paths).
     from google.agents.cli.auth import _get_adc_project
 
-    project = _get_adc_project() or ""
+    project = (_get_adc_project() or "").strip()
+    if project == GCP_PROJECT_PLACEHOLDER:
+        project = ""
     if required and not project:
         raise click.ClickException(
             "Could not determine GCP project. Set one with:\n"

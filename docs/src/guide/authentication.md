@@ -47,7 +47,7 @@ No Google Cloud project required.
 3. The Agents CLI dev commands load the `.env` automatically.
 
 !!! note
-    With the ADK and LangChain templates, the API key covers the local development commands: `playground`, `run` and `eval`. The Claude template can't use it, because it calls Claude through Gemini platform; use [Google Cloud auth](#use-google-cloud-gemini-platform) instead. Deployment to Google Cloud requires [deployment auth](#level-3-deployment-auth). The `agents-cli deploy` command copies the `.env` into the deployed service, so remove the key first; see [Deploy safely](security.md#deploying).
+    With the ADK and LangChain templates, the API key covers the local development commands: `ui`, `run` and `eval` (and the deprecated `playground` alias). The Claude template can't use it, because it calls Claude through Gemini platform; use [Google Cloud auth](#use-google-cloud-gemini-platform) instead. Deployment to Google Cloud requires [deployment auth](#level-3-deployment-auth). The `agents-cli deploy` command copies the `.env` into the deployed service, so remove the key first; see [Deploy safely](security.md#deploying).
 
 <a id="option-b-google-cloud-vertex-ai"></a>
 <a id="option-b-google-cloud-agent-platform"></a>

@@ -2,6 +2,495 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/google/agents-cli/main/schemas/agents-cli-extension-v1alpha1.schema.json",
   "$defs": {
+    "Acc": {
+      "additionalProperties": false,
+      "description": "How the Agent Command Center shows the extension. Only the extension that serves an agent may replace one of its tabs.",
+      "properties": {
+        "display_name": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Display Name"
+        },
+        "serves": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccServes"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entries": {
+          "title": "Entries",
+          "anyOf": [
+            {
+              "description": "The extension's entries in the Builder and Manager nav, at most one per mode. ACC draws them as soon as it loads, with no hook read; an extension's pages come from its panels hook (`hub.<name>.panels`) when one is opened.",
+              "items": {
+                "$ref": "#/$defs/AccEntry"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cache_max_age": {
+          "title": "Cache Max Age",
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "maximum": 300,
+                "minimum": 5,
+                "type": "integer"
+              },
+              "description": "Per-hook fresh cache duration in seconds (clamped to 5-300s) for panels, tabs, bindings, actions, or status hooks.",
+              "propertyNames": {
+                "enum": [
+                  "actions",
+                  "bindings",
+                  "panels",
+                  "status",
+                  "tabs"
+                ]
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "panels": {
+          "title": "Panels",
+          "anyOf": [
+            {
+              "description": "Static panel metadata (id, title, placement, overview, icon) served immediately on list requests without invoking `hub.<name>.panels`.",
+              "items": {
+                "$ref": "#/$defs/AccStaticPanel"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metrics": {
+          "title": "Metrics",
+          "anyOf": [
+            {
+              "description": "Static measure definitions advertised on `GET /api/v1/sources` without invoking `hub.<name>.metrics`.",
+              "items": {
+                "$ref": "#/$defs/AccStaticMetric"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dynamic_catalog": {
+          "default": false,
+          "title": "Dynamic Catalog",
+          "anyOf": [
+            {
+              "description": "Whether this extension discovers workspace-configured measures lazily via `GET /api/v1/sources/{source}/catalog` instead of a fixed static list.",
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signals": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccSignals",
+              "description": "Signal kinds, security classes, and recommended TTL override advertised for `hub.<name>.signals`."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "title": "Acc",
+      "type": "object"
+    },
+    "AccEntry": {
+      "additionalProperties": false,
+      "description": "The extension's entry in the Builder or Manager nav.",
+      "properties": {
+        "mode": {
+          "enum": [
+            "builder",
+            "manager"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "placement": {
+          "$ref": "#/$defs/AccEntryPlacement"
+        }
+      },
+      "required": [
+        "mode",
+        "placement"
+      ],
+      "title": "AccEntry",
+      "type": "object"
+    },
+    "AccEntryPlacement": {
+      "additionalProperties": false,
+      "description": "Where an entry sits in its mode's nav: a group of the mode, after one of the group's core entries.",
+      "properties": {
+        "group": {
+          "maxLength": 40,
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+          "title": "Group",
+          "type": "string"
+        },
+        "after": {
+          "anyOf": [
+            {
+              "maxLength": 40,
+              "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "After"
+        }
+      },
+      "required": [
+        "group"
+      ],
+      "title": "AccEntryPlacement",
+      "type": "object"
+    },
+    "AccServes": {
+      "additionalProperties": false,
+      "description": "Which agents the extension serves in the Agent Command Center: by catalog target or by driver.",
+      "properties": {
+        "targets": {
+          "title": "Targets",
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "drivers": {
+          "title": "Drivers",
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "title": "AccServes",
+      "type": "object"
+    },
+    "AccSignals": {
+      "additionalProperties": false,
+      "description": "Signal metadata declared in `acc.signals` for signal routing and TTL.",
+      "properties": {
+        "kinds": {
+          "title": "Kinds",
+          "anyOf": [
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "classes": {
+          "title": "Classes",
+          "anyOf": [
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ttl_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ttl Seconds"
+        }
+      },
+      "title": "AccSignals",
+      "type": "object"
+    },
+    "AccStaticMetric": {
+      "additionalProperties": false,
+      "description": "A static measure declared in `acc.metrics` so ACC sees source metrics without running a hook.",
+      "properties": {
+        "id": {
+          "maxLength": 40,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "maxLength": 60,
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "unit": {
+          "enum": [
+            "count",
+            "ratio",
+            "ms",
+            "seconds",
+            "tokens",
+            "usd",
+            "agents",
+            "bytes",
+            "custom"
+          ],
+          "title": "Unit",
+          "type": "string"
+        },
+        "kind": {
+          "default": "count",
+          "title": "Kind",
+          "anyOf": [
+            {
+              "enum": [
+                "count",
+                "ratio",
+                "percentile",
+                "flow",
+                "stock"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unit_label": {
+          "anyOf": [
+            {
+              "maxLength": 24,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unit Label"
+        },
+        "dimensions": {
+          "title": "Dimensions",
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "caveats": {
+          "title": "Caveats",
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "unit"
+      ],
+      "title": "AccStaticMetric",
+      "type": "object"
+    },
+    "AccStaticPanel": {
+      "additionalProperties": false,
+      "description": "A static panel declared in `acc.panels` so ACC can list tabs without spawning a hook.",
+      "properties": {
+        "id": {
+          "maxLength": 40,
+          "minLength": 1,
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "title": {
+          "maxLength": 80,
+          "minLength": 1,
+          "title": "Title",
+          "type": "string"
+        },
+        "placement": {
+          "$ref": "#/$defs/AccStaticPanelPlacement"
+        },
+        "overview": {
+          "default": false,
+          "title": "Overview",
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "icon": {
+          "anyOf": [
+            {
+              "maxLength": 40,
+              "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Icon"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "placement"
+      ],
+      "title": "AccStaticPanel",
+      "type": "object"
+    },
+    "AccStaticPanelPlacement": {
+      "additionalProperties": false,
+      "description": "Where a static panel sits in ACC: builder, manager, or agent group.",
+      "properties": {
+        "mode": {
+          "enum": [
+            "builder",
+            "manager",
+            "agent"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "group": {
+          "anyOf": [
+            {
+              "maxLength": 40,
+              "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Group"
+        },
+        "after": {
+          "anyOf": [
+            {
+              "maxLength": 40,
+              "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "After"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "title": "AccStaticPanelPlacement",
+      "type": "object"
+    },
     "CommandEntry": {
       "additionalProperties": false,
       "properties": {
@@ -150,6 +639,20 @@
       "default": null,
       "title": "Name"
     },
+    "version": {
+      "anyOf": [
+        {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Version"
+    },
     "description": {
       "default": "",
       "title": "Description",
@@ -182,6 +685,17 @@
           "type": "null"
         }
       ]
+    },
+    "acc": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Acc"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "skills": {
       "title": "Skills",

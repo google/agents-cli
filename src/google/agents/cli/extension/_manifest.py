@@ -14,10 +14,12 @@
 
 """Read/write the installed-extension list.
 
-Its own file rather than a block in agents-cli-manifest.yaml: this is
+Its own file rather than a block in the project manifest: this is
 read-modify-written on every add/remove/update, and a bug here should not be
-able to reach a project's scaffold state. Same filename at both scopes, under
-the project root or the user config dir, so there is nothing to branch on.
+able to reach a project's scaffold state. Project scope prefers
+``.agents-cli/extensions.yaml`` (with transparent 1.x fallback to root
+``agents-cli-extensions.yaml``); user scope stays at
+``<user_config_root>/agents-cli-extensions.yaml``.
 """
 
 from __future__ import annotations
@@ -29,9 +31,38 @@ from typing import Any
 
 import yaml
 
+from google.agents.cli._project import (
+    EXTENSIONS_RELPATH,
+    LEGACY_EXTENSIONS_FILENAME,
+    uses_legacy_config_layout,
+)
+from google.agents.cli._repo_read import RepoFileRefused, load_repo_yaml
 from google.agents.cli.extension._refs import UNPINNED_REF, ExtensionRef
 
-EXTENSIONS_FILE = "agents-cli-extensions.yaml"
+EXTENSIONS_FILE = LEGACY_EXTENSIONS_FILENAME
+
+
+def extensions_file_path(scope_root: Path, scope: str = "project") -> Path:
+    """Resolve the extensions lockfile path for ``scope`` under ``scope_root``.
+
+    User scope always uses ``<user_config_root>/agents-cli-extensions.yaml``.
+    Project scope prefers ``.agents-cli/extensions.yaml``, transparently falls
+    back to legacy root ``agents-cli-extensions.yaml`` when present (including
+    broken symlinks so readers report them), and writes in place at root on
+    unmigrated 1.x repos instead of splitting config across root and
+    ``.agents-cli/``.
+    """
+    if scope != "project":
+        return scope_root / EXTENSIONS_FILE
+    dotdir = scope_root / EXTENSIONS_RELPATH
+    legacy = scope_root / LEGACY_EXTENSIONS_FILENAME
+    if dotdir.exists() or dotdir.is_symlink():
+        return dotdir
+    if legacy.exists() or legacy.is_symlink():
+        return legacy
+    if uses_legacy_config_layout(scope_root):
+        return legacy
+    return dotdir
 
 
 class ExtensionListError(Exception):
@@ -91,12 +122,11 @@ def _read_manifest(path: Path) -> dict[str, Any]:
     """The file's top-level mapping; empty when the file is missing or empty.
 
     Raises OSError or ExtensionListError when the file as a whole cannot be
-    read. Writing it back would then drop every entry it holds, and `install`
-    would delete their skills next.
+    read. Writing it back would then drop every entry it holds, and
+    `extension sync` would delete their skills next.
     """
     try:
-        with open(path, encoding="utf-8") as f:
-            raw = yaml.safe_load(f)
+        raw = load_repo_yaml(path)
     except (FileNotFoundError, NotADirectoryError) as e:
         if path.is_symlink():
             raise ExtensionListError(
@@ -107,6 +137,18 @@ def _read_manifest(path: Path) -> dict[str, Any]:
         raise ExtensionListError(
             f"cannot read it ({e}). Check that it is readable UTF-8"
         ) from e
+    except RepoFileRefused as e:
+        # A refusal with a cause is a parse failure; one without is the file itself
+        # (not a regular file, too big, too many values).
+        if isinstance(e.__cause__, UnicodeDecodeError):
+            raise ExtensionListError(
+                f"cannot read it ({e.__cause__}). Check that it is readable UTF-8"
+            ) from e
+        if e.__cause__ is None:
+            raise ExtensionListError(
+                f"the hub will not read it ({e}) Fix the file"
+            ) from e
+        raise ExtensionListError(f"it is not valid YAML ({e}). Fix the file") from e
     except (RecursionError, yaml.YAMLError) as e:
         raise ExtensionListError(f"it is not valid YAML ({e}). Fix the file") from e
     if raw is None:

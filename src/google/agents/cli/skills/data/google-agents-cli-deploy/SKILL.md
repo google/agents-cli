@@ -1,15 +1,16 @@
 ---
 name: google-agents-cli-deploy
 description: >
-  Deploys agents with agents-cli to Agent Runtime, Cloud Run or GKE. Use
-  when the user wants to deploy or go to production, add a deployment target
-  or CI/CD, set up Terraform, secrets or IAM, test or roll back a deployed
-  agent, put it behind Agent Gateway, use CMEK, or run batch inference from
-  BigQuery.
+  Deploys AI agents with agents-cli to Agent Runtime or Cloud Run. Use
+  when the user wants to deploy the agent or get it production ready; add a
+  deployment target, deployment files or CI/CD to an existing agent; set up
+  Terraform, Secret Manager secrets, service accounts or IAM; test the
+  deployed agent; or roll back a deploy. Also Agent Gateway, CMEK and batch
+  inference from BigQuery.
 metadata:
   author: Google
   license: Apache-2.0
-  version: 1.18.0
+  version: 2.0.0a1
   requires:
     bins:
       - agents-cli
@@ -30,9 +31,8 @@ Use `agents-cli` commands over raw `gcloud`, Terraform or Docker: they wrap the 
 |---|---|
 | `references/agent-runtime.md` | Agent Runtime sizing, queries, debugging or rollback |
 | `references/cloud-run.md` | Cloud Run sizing, sessions, ingress, IAP, auth or rollback |
-| `references/gke.md` | GKE cluster, manifests, Workload Identity, port-forward or rollback |
 | `references/terraform.md` | Custom infrastructure, service accounts and 403s, Terraform state, `terraform import` |
-| `references/cicd.md` | Running `infra cicd`: runners, pipeline stages, production approval |
+| `references/cicd.md` | `infra cicd`: runners, stages, eval gating, prod approval |
 | `references/cmek.md` | Customer-managed encryption keys |
 | `references/batch-inference.md` | Calling the agent from BigQuery over table rows |
 | `references/gateway.md` | Binding the agent to an Agent Gateway |
@@ -45,20 +45,21 @@ For production, ask in that round only what changes the setup and isn't known ye
 
 Follow company rules the user or repo states over scaffold defaults, without asking for them: residency (`references/terraform.md`), Terraform modules, base images, keys, model gateway.
 
-| | Agent Runtime | Cloud Run | GKE |
-|---|---|---|---|
-| Operations | Managed, built for agents | Medium: Dockerfile, Terraform, networking | High: Kubernetes skills |
-| Networking | VPC-SC, PSC interface | Full VPC, direct egress, IAP, ingress rules | Full Kubernetes networking |
-| Sessions | Managed | In-memory, Cloud SQL or managed | In-memory, Cloud SQL or managed |
-| Events | Container routes through the `/api` passthrough | Pub/Sub push and Eventarc to public routes | Kubernetes Jobs, Pub/Sub |
-| Cost | vCPU and memory hours, nothing when idle | Instance-seconds plus min instances | Node pools |
+| | Agent Runtime | Cloud Run |
+|---|---|---|
+| Operations | Managed, built for agents | Medium: Dockerfile, Terraform, networking |
+| Networking | VPC-SC, PSC interface | Full VPC, direct egress, IAP, ingress rules |
+| Sessions | Managed | In-memory, Cloud SQL or managed |
+| Events | Container routes through the `/api` passthrough | Pub/Sub push and Eventarc to public routes |
+| Cost | vCPU and memory hours, nothing when idle | Instance-seconds plus min instances |
 
 - Agent Runtime builds the project's `Dockerfile`. Some frameworks lose Agent Runtime features; the framework's skill says which. ADK Java, Kotlin and TypeScript deploy to Cloud Run only.
 - Agents that need OAuth user consent (Drive, Calendar) go on Agent Runtime, registered with Gemini Enterprise; Cloud Run has no managed OAuth flow.
 - "Agent Engine" means Agent Runtime: `agent_runtime`.
+- Kubernetes fleets run via the Substrate extension (`agents-cli-ax`), and single ADK 2.x agents can use `adk deploy gke`; new core `agents-cli deploy` projects target Agent Runtime and Cloud Run (existing `deployment_target: gke` projects still deploy).
 
 The manifest's `deployment_target` records the choice; `deploy -d <target>` overrides it once. To add a target to an existing project, run `agents-cli scaffold enhance --deployment-target <target>` first. Python: check `uv run python -c "import app.fast_api_app"` (your agent directory for `app`); on a `ModuleNotFoundError`, `uv add` the missing dependencies from a `/tmp` scaffold of the same target. <!-- remove when scaffold enhance merges the deployment target's dependencies -->
-- Ask which session storage when the framework's template offers a choice for that target; the framework's skill lists the options (ADK: `--session-type` on `cloud_run` and `gke`, in `adk-deploy.md`).
+- On `cloud_run`, ask which session storage if the template offers one; the framework's skill lists the options (ADK: `--session-type`, in `adk-deploy.md`).
 
 ## 2. Get approval before every deploy
 
@@ -97,8 +98,6 @@ Done when the agent runs as that identity; on Agent Runtime, `deploy` prints it:
 
 If `deploy` already ran before Terraform, leave Terraform unapplied: it owns the whole Agent Runtime resource, so a later apply leaves a second agent beside the first. Either delete the deployment with the user's ok and redo the steps above, or keep it and call the Skill tool with `google-agents-cli-observability` to set up telemetry by hand. <!-- remove when the CLI deploy/Terraform order check (wave 1) lands -->
 
-GKE is the exception: `deploy` runs its own targeted Terraform.
-
 Custom infrastructure (Pub/Sub, BigQuery, Eventarc) goes in Terraform under `deployment/terraform/`. Done when every resource the agent uses shows in `terraform state list`. A 409 or "already exists" means `terraform import`, not a new resource.
 
 Keep Terraform state remote, in GCS: `infra cicd` sets up the bucket and `backend.tf`; pass `--local-state` only for a one-person throwaway. With `infra single-project` alone, add a `gcs` backend before the first `--apply` (`references/terraform.md`); if CI/CD will follow, use the bucket and prefix `infra cicd` will write there. Done when `deployment/terraform/*/backend.tf` declares `backend "gcs"`.
@@ -111,7 +110,7 @@ Keep Terraform state remote, in GCS: `infra cicd` sets up the bucket and `backen
 - Confirm the repository name and visibility before `--create` makes one, and before any push.
 - A prototype runs `agents-cli scaffold enhance --cicd-runner <runner>` first, plus `--deployment-target <target>` if `agents-cli info` shows `none`: on `none` the runner alone adds no CI files.
 
-Ask before running `infra cicd`: even without `--apply` it creates the state bucket and the Cloud Build `github-pat` secret, and rewrites both `backend.tf` files. Pass the PAT as `$GH_TOKEN`, never a literal. Run `--apply` only after the user approves the plan. It deploys nothing: push to `main` to start the pipeline. Details, path filters and production approval: `references/cicd.md`.
+Without `--apply`, `infra cicd` runs a read-only plan with no cloud or file writes. Pass a Cloud Build PAT as `$GH_TOKEN`, never a literal. Run `--apply` only after the user approves the plan. It deploys nothing: push to `main` to start the pipeline. Details, path filters, eval gating and production approval: `references/cicd.md`.
 
 ## 5. Store secrets in Secret Manager
 
@@ -123,7 +122,7 @@ gcloud secrets add-iam-policy-binding MY_API_KEY --project="$PROJECT_ID" \
   --member="principal://..." --role="roles/secretmanager.secretAccessor"
 ```
 
-Grant on that one secret to the runtime identity, `principal://...` or `serviceAccount:<email>`; in Terraform, `google_secret_manager_secret_iam_member` (`references/terraform.md`). Not through `agent_identity_roles` or `app_sa_roles`: those grant project-wide, opening every secret. Deploy to Agent Runtime or Cloud Run with `--secrets "API_KEY=MY_API_KEY"` (Agent Runtime replaces the agent's secrets with the ones you pass; Cloud Run adds to them); GKE pods read secrets through Kubernetes Secrets or the Secret Manager API with Workload Identity. Grant once the identity exists (`references/terraform.md`, *Granting roles*).
+Grant on that one secret to the runtime identity, `principal://...` or `serviceAccount:<email>`; in Terraform, `google_secret_manager_secret_iam_member` (`references/terraform.md`). Not through `agent_identity_roles` or `app_sa_roles`: those grant project-wide, opening every secret. Deploy to Agent Runtime or Cloud Run with `--secrets "API_KEY=MY_API_KEY"` (Agent Runtime replaces the agent's secrets with the ones you pass; Cloud Run adds to them). Grant once the identity exists (`references/terraform.md`, *Granting roles*).
 
 For CI/CD: `references/cicd.md`, *Secrets*.
 
@@ -139,6 +138,6 @@ A 403 right after a grant is IAM propagation: retry in a few minutes. Others: `r
 agents-cli run --url <base-url> --mode a2a "What can you do?"
 ```
 
-`run --url` handles auth, sessions and streaming; pass the base URL, not the card path. If an extension overrides `run`, prefix `AGENTS_CLI_DISABLE_OVERRIDES=1`. GKE services are internal: `kubectl port-forward` first, then use `http://127.0.0.1:8080`. Done when the deployed agent answers a prompt.
+`run --url` handles auth, sessions and streaming; pass the base URL, not the card path. On a `run` override, prefix `AGENTS_CLI_DISABLE_OVERRIDES=1`. Done when the agent answers and you share `deploy`'s Command Center link.
 
-To register the agent with Gemini Enterprise or Agent Registry, call the Skill tool with `google-agents-cli-publish`. When the user names a Gemini Enterprise app, publish right after the dev deploy and in the prod pipeline (*In CI/CD* there).
+To register in Gemini Enterprise or Agent Registry, call the Skill tool with `google-agents-cli-publish`. If a Gemini Enterprise app is named, publish after dev deploy and in prod CI/CD (*In CI/CD* there).

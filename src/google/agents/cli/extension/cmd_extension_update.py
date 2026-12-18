@@ -31,19 +31,25 @@ from typing import Literal, TypeAlias
 import click
 
 from google.agents.cli.__init__ import __version__
+from google.agents.cli._click import directory_option
 from google.agents.cli._fs import delete_folder, first_copy_error, make_folders_writable
 from google.agents.cli._releases import LATEST
 from google.agents.cli._trust import require_confirmation
 from google.agents.cli.extension._deprecation import move_if_deprecated
+from google.agents.cli.extension._hub_hooks import (
+    foreign_hub_commands,
+    foreign_hub_refusal,
+)
 from google.agents.cli.extension._loader import (
+    clear_cache,
     is_inline_extension,
     is_out_of_range,
     load_extension_spec,
 )
 from google.agents.cli.extension._manifest import (
-    EXTENSIONS_FILE,
     ExtensionEntry,
     ExtensionListError,
+    extensions_file_path,
     read_extension_entries,
     upsert_extension_entry,
 )
@@ -61,13 +67,16 @@ from google.agents.cli.extension._refs import (
     strip_pin,
     with_version_range,
 )
+from google.agents.cli.extension._reserved import filter_reserved_commands
 from google.agents.cli.extension._resolver import (
+    BUNDLED_SHA,
     LOCAL_SHA,
     CopyChangedError,
     ResolverError,
     discard_copy,
     materialize,
     pin_ref,
+    resolve_local_ref,
     resolve_sha,
     restore_hint,
     validate_extension_name,
@@ -77,7 +86,6 @@ from google.agents.cli.extension._skills import (
     SkillOwnedError,
     SkillUndoError,
     installed_skill_names,
-    link_skills_for_antigravity_if_global,
     other_scope_extensions,
     replace_skills,
     report_skill_changes,
@@ -85,6 +93,9 @@ from google.agents.cli.extension._skills import (
 )
 from google.agents.cli.extension._spec import ExtensionSpec, ExtensionSpecError
 from google.agents.cli.extension._trust import confirm_trust
+from google.agents.cli.extension.cmd_extension_group import (
+    require_project_root_for_directory,
+)
 
 # "unchanged": updated to the pin it already had.
 _Outcome: TypeAlias = Literal["updated", "unchanged", "skipped", "retry"]
@@ -94,9 +105,7 @@ _BOTH_SCOPES_REASON = (
     "it is installed at both scopes, which share ~/.agents/skills/ because "
     "your home folder is a project"
 )
-_NO_OLD_COPY_HINT = (
-    "Point the source at a version this agents-cli supports, then run agents-cli install"
-)
+_NO_OLD_COPY_HINT = "Point the source at a version this agents-cli supports, then run agents-cli extension sync"
 
 
 @dataclass
@@ -132,6 +141,7 @@ class _Updated:
 
 @click.command("update")
 @click.argument("name", required=False)
+@directory_option(help="Project directory (defaults to the current directory).")
 @click.option(
     "--to",
     default=None,
@@ -147,6 +157,7 @@ def cmd_update(
     name: str | None,
     to: str | None,
     auto_approve: bool,
+    directory: Path | None = None,
 ) -> None:
     """Advance extension pins and replace their skills.
 
@@ -161,9 +172,13 @@ def cmd_update(
             f"--to {to} needs an extension NAME; only --to {LATEST} "
             "applies to every extension."
         )
+    if directory is not None:
+        require_project_root_for_directory(
+            directory, action="update user-scope extensions"
+        )
     updated: list[_Updated] = []
     skipped: list[str] = []
-    scope_roots = list(installed_scope_roots())
+    scope_roots = list(installed_scope_roots(cwd=directory))
     at_both_scopes = _names_at_both_scopes(scope_roots)
     with _backups_root() as backups:
         for scope, root in scope_roots:
@@ -197,8 +212,11 @@ def cmd_update(
 
 def _names_at_both_scopes(scope_roots: list[tuple[str, Path]]) -> frozenset[str]:
     listed = [
-        {entry.name for entry in read_extension_entries(root / EXTENSIONS_FILE)}
-        for _, root in scope_roots
+        {
+            entry.name
+            for entry in read_extension_entries(extensions_file_path(root, scope))
+        }
+        for scope, root in scope_roots
     ]
     return frozenset(set.intersection(*listed)) if len(listed) == 2 else frozenset()
 
@@ -227,7 +245,7 @@ def _update_scope(
     updated_earlier: tuple[str, ...],
 ) -> tuple[list[_Updated], list[str]]:
     """Update the scope's matching entries, retrying one whose skill owner runs later."""
-    entries = read_extension_entries(root / EXTENSIONS_FILE)
+    entries = read_extension_entries(extensions_file_path(root, scope))
     other_scope = frozenset(other_scope_extensions(scope, root))
     run = _ScopeRun(
         scope=scope,
@@ -295,7 +313,7 @@ def _update_entry(run: _ScopeRun, entry: ExtensionEntry) -> _Outcome:
         )
         return "skipped"
     try:
-        backup = _back_up_copy(ref, extension_dir, run.backup_dir)
+        backup = _back_up_copy(entry, ref, extension_dir, run.backup_dir)
     except OSError as e:
         _report_skipped(
             run,
@@ -379,21 +397,18 @@ def _has_installed_skills(run: _ScopeRun, name: str) -> bool:
 
 
 def _back_up_copy(
-    ref: ExtensionRef, extension_dir: Path, backup_dir: Path
+    entry: ExtensionEntry, ref: ExtensionRef, extension_dir: Path, backup_dir: Path
 ) -> Path | None:
-    """Copy a `local@` or `pypi@` extension's vendored copy aside before it is replaced.
+    """Copy a `local@`, `pypi@`, or bundled extension's vendored copy aside before it is replaced.
 
-    A git pin can be materialized again from its SHA. A local source has no
-    history, so copying it again would bring back the refused version. An index
-    can stop serving a pinned wheel.
+    A git pin can be materialized again from its SHA. A local or bundled source
+    has no git history to check out again, so copying it again would bring back
+    the refused version. An index can stop serving a pinned wheel.
     A symlinked folder is skipped: update cannot replace it, so it never needs
     restoring.
     """
-    if (
-        ref.kind not in ("local", "pypi")
-        or extension_dir.is_symlink()
-        or not extension_dir.is_dir()
-    ):
+    is_unpinned = ref.kind in ("local", "pypi") or entry.sha == BUNDLED_SHA
+    if not is_unpinned or extension_dir.is_symlink() or not extension_dir.is_dir():
         return None
     backup = backup_dir / extension_dir.name
     if backup.exists():
@@ -441,8 +456,12 @@ def _old_copy_status(
     no_old_copy_hint: str,
 ) -> str:
     if old_copy == "kept":
-        # A local@ entry's sha is the word "local", not a pin.
-        return "kept the old copy" if ref.kind == "local" else f"kept {entry.sha[:7]}"
+        # A local@ or bundled entry's sha is a sentinel word, not a commit pin.
+        return (
+            "kept the old copy"
+            if (ref.kind == "local" or entry.sha == BUNDLED_SHA)
+            else f"kept {entry.sha[:7]}"
+        )
     if old_copy == "none":
         return f"deleted the refused copy (there was no old copy). {no_old_copy_hint}"
     return f"could not restore the old copy; {restore_hint(ref, extension_dir)}"
@@ -456,8 +475,11 @@ def _advance(
     backup: Path | None,
 ) -> _Outcome:
     """Fetch the new version, check it, install its skills and record the new pin."""
+    base_dir = run.root if run.scope == "project" else None
     try:
-        new_sha = _fetch_and_materialize_new_version(ref, extension_dir)
+        new_sha = _fetch_and_materialize_new_version(
+            ref, extension_dir, base_dir=base_dir
+        )
     except (ResolverError, OSError) as e:
         # One unreachable source must not abandon the others, or the
         # command reports failure after already advancing a pin.
@@ -494,12 +516,15 @@ def _advance(
     )
 
 
-def _fetch_and_materialize_new_version(ref: ExtensionRef, extension_dir: Path) -> str:
+def _fetch_and_materialize_new_version(
+    ref: ExtensionRef, extension_dir: Path, *, base_dir: Path | None
+) -> str:
     """Resolve the tracked ref and vendor that commit; returns its SHA."""
-    new_sha = resolve_sha(ref)
+    resolved_ref = resolve_local_ref(ref, base_dir)
+    new_sha = resolve_sha(resolved_ref)
     # name=extension_dir.name pins the vendored dir to the stable id (see
     # materialize) so an update survives an upstream rename.
-    materialize(ref, new_sha, extension_dir.parent, name=extension_dir.name)
+    materialize(resolved_ref, new_sha, extension_dir.parent, name=extension_dir.name)
     return new_sha
 
 
@@ -509,7 +534,7 @@ def _restore_changed_copy(
     """Undo a failed update that already changed the copy."""
     if backup is not None:
         restored = _restore_backup(entry, extension_dir, backup)
-    elif ref.kind == "local":
+    elif ref.kind == "local" or entry.sha == BUNDLED_SHA:
         # There was no old copy, and a half-made one must not look installed.
         delete_folder(extension_dir)
         restored = not (extension_dir.exists() or extension_dir.is_symlink())
@@ -517,7 +542,7 @@ def _restore_changed_copy(
         restored = _materialize_old_pin(entry, extension_dir)
     if restored:
         return
-    if ref.kind != "local":
+    if ref.kind != "local" and entry.sha != BUNDLED_SHA:
         discard_copy(extension_dir)
     what_is_left = (
         "may be incomplete"
@@ -575,7 +600,7 @@ def _swap_in_backup(extension_dir: Path, backup: Path) -> None:
 
 def _materialize_old_pin(entry: ExtensionEntry, extension_dir: Path) -> bool:
     try:
-        # From the recorded source, as `install` does: a move to the extensions
+        # From the recorded source, as `extension sync` does: a move to the extensions
         # repo changes `ref`, but the old pin is a commit of the source it came from.
         # _parse_entry_ref already parsed this source, so it parses again here.
         old_ref = parse_ref(entry.source, ref_override=entry.sha)
@@ -609,7 +634,7 @@ def _restore_refused_copy(
     """
     if backup is not None:
         restored = _restore_backup(entry, extension_dir, backup)
-    elif ref.kind == "local":
+    elif ref.kind == "local" or entry.sha == BUNDLED_SHA:
         delete_folder(extension_dir)
         return "none"
     else:
@@ -631,6 +656,16 @@ def _new_version_refusal(
         return (
             f"new version requires agents-cli "
             f"{new_spec.requires_agents_cli}, running {__version__}"
+        )
+    foreign = foreign_hub_commands(entry.name, [c.name for c in new_spec.commands])
+    if foreign:
+        return foreign_hub_refusal(entry.name, foreign)
+    reserved = filter_reserved_commands(c.name for c in new_spec.commands)
+    if reserved:
+        names = ", ".join(repr(r) for r in reserved)
+        return (
+            f"new version claims {names}, which cannot be overridden "
+            "(reserved for agents-cli itself)"
         )
     if entry.name in run.other_scope and new_spec.skills:
         return (
@@ -719,13 +754,11 @@ def _record_update(
     new_spec: ExtensionSpec | None,
     removed_skills: tuple[str, ...],
 ) -> _Outcome:
-    """Relink the skills, record the new pin, and report the result."""
-    # Even when no skill changed, a skill folder deleted by hand leaves a dead link.
-    if run.skills_dir.is_dir():
-        link_skills_for_antigravity_if_global(run.skills_dir)
+    """Record the new pin and report the result."""
     new_entry = ExtensionEntry.for_ref(ref, name=entry.name, sha=new_sha, scope=run.scope)
     try:
-        upsert_extension_entry(run.root / EXTENSIONS_FILE, new_entry)
+        upsert_extension_entry(extensions_file_path(run.root, run.scope), new_entry)
+        clear_cache()
     except (OSError, ExtensionListError) as e:
         report_skill_changes(new_spec, entry.name, run.skills_dir, removed_skills)
         logging.warning(
@@ -754,7 +787,7 @@ def _report_new_pin(
 ) -> bool:
     """Log how the pin moved, and return whether it changed."""
     label = _scope_label(run, entry.name)
-    if new_entry.sha == LOCAL_SHA:
+    if new_entry.sha in (LOCAL_SHA, BUNDLED_SHA):
         logging.info("Updated %r%s: copied %s again.", entry.name, label, entry.source)
         return True
     old_pin, new_pin = _pin_label(entry), _pin_label(new_entry)

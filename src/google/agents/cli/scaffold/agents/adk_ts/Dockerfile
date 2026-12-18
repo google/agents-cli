@@ -37,6 +37,7 @@ RUN useradd --create-home --uid 10001 appuser
 
 # Copy package files and production deps installed in the build stage
 COPY package.json package-lock.json ./
+RUN chmod a+r,go-w package.json package-lock.json
 COPY --from=builder /workspace/node_modules ./node_modules
 
 # Copy built application

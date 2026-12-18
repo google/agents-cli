@@ -268,3 +268,199 @@ class TestMain:
 
         assert mod.main() == 2
         assert "--url is not supported" in capsys.readouterr().err
+
+    def test_telemetry_sidecar_records_duration_usage_model_and_tool_calls(
+        self, mod, project, monkeypatch, tmp_path
+    ):
+        async def run_turn(prompt, options, conversation_id):  # noqa: RUF029
+            del options, conversation_id
+            return SimpleNamespace(
+                text=f"reply to {prompt}",
+                tool_calls=[
+                    {
+                        "id": "t1",
+                        "name": "mcp__weather__get_weather",
+                        "args": {"city": "SF"},
+                        "result": "60F",
+                    }
+                ],
+                subagent_calls=[],
+                result=SimpleNamespace(
+                    usage={
+                        "input_tokens": 100,
+                        "output_tokens": 15,
+                        "cache_read_input_tokens": 20,
+                        "cache_creation_input_tokens": 5,
+                    },
+                    model_usage={
+                        "claude-sonnet-5-5-vertex": {
+                            "canonicalModel": "claude-sonnet-5-5"
+                        }
+                    },
+                ),
+            )
+
+        monkeypatch.setattr(sys.modules["app.app_utils.claude"], "run_turn", run_turn)
+        tel_path = tmp_path / "tel" / "telemetry.json"
+        monkeypatch.setenv("AGENTS_CLI_EVAL_TELEMETRY_PATH", str(tel_path))
+
+        assert mod.main() == 0
+
+        tel = json.loads(tel_path.read_text(encoding="utf-8"))
+        assert len(tel["cases"]) == 1
+        case_tel = tel["cases"][0]
+        assert case_tel["eval_case_id"] == "case_0"
+        assert len(case_tel["turns"]) == 1
+        turn_tel = case_tel["turns"][0]
+        assert turn_tel["duration_seconds"] >= 0.0
+        events = turn_tel["events"]
+        assert events[0]["author"] == "user"
+        assert events[1]["content"]["parts"][0]["function_call"]["name"] == (
+            "mcp__weather__get_weather"
+        )
+        assert events[2]["content"]["parts"][0]["function_response"]["response"] == {
+            "result": "60F"
+        }
+        final_ev = events[-1]
+        assert final_ev["modelVersion"] == "claude-sonnet-5-5"
+        assert final_ev["usageMetadata"] == {
+            "promptTokenCount": 125,
+            "candidatesTokenCount": 15,
+            "cachedContentTokenCount": 20,
+        }
+        # Legacy trace JSON remains clean of telemetry-only usageMetadata.
+        [trace_case] = json.loads(project.read_text(encoding="utf-8"))["eval_cases"]
+        assert "usageMetadata" not in trace_case["agent_data"]["turns"][0]["events"][-1]
+
+    def test_telemetry_sidecar_falls_back_to_model_usage_and_root_agent_model(
+        self, mod, project, monkeypatch, tmp_path
+    ):
+        async def run_turn(prompt, options, conversation_id):  # noqa: RUF029
+            del options, conversation_id
+            return SimpleNamespace(
+                text=f"reply to {prompt}",
+                tool_calls=[],
+                subagent_calls=[],
+                result=SimpleNamespace(
+                    usage=None,
+                    model_usage={
+                        "claude-haiku-4-5": {
+                            "inputTokens": 40,
+                            "outputTokens": 12,
+                            "cacheReadInputTokens": 8,
+                            "cacheCreationInputTokens": 2,
+                        }
+                    },
+                ),
+            )
+
+        monkeypatch.setattr(sys.modules["app.app_utils.claude"], "run_turn", run_turn)
+        tel_path = tmp_path / "telemetry.json"
+        monkeypatch.setenv("AGENTS_CLI_EVAL_TELEMETRY_PATH", str(tel_path))
+
+        assert mod.main() == 0
+
+        final_ev = json.loads(tel_path.read_text(encoding="utf-8"))["cases"][0]["turns"][
+            0
+        ]["events"][-1]
+        assert final_ev["modelVersion"] == "claude-haiku-4-5"
+        assert final_ev["usageMetadata"] == {
+            "promptTokenCount": 50,
+            "candidatesTokenCount": 12,
+            "cachedContentTokenCount": 8,
+        }
+
+    def test_telemetry_sidecar_uses_root_agent_model_and_skips_failed_cases(
+        self, mod, project, monkeypatch, tmp_path
+    ):
+        sys.modules["app.agent"].root_agent = SimpleNamespace(
+            model="claude-haiku-4-5",
+            mcp_servers={},
+            tools=None,
+            system_prompt=None,
+            agents=None,
+        )
+
+        async def run_turn(prompt, options, conversation_id):  # noqa: RUF029
+            del options, conversation_id
+            if prompt == "boom":
+                raise RuntimeError("boom")
+            return SimpleNamespace(
+                text=f"reply to {prompt}",
+                tool_calls=[],
+                subagent_calls=[],
+                result=SimpleNamespace(usage={"input_tokens": 10, "output_tokens": 5}),
+            )
+
+        monkeypatch.setattr(sys.modules["app.app_utils.claude"], "run_turn", run_turn)
+        dataset = tmp_path / "two_cases.json"
+        dataset.write_text(
+            json.dumps(
+                {
+                    "eval_cases": [
+                        {
+                            "eval_case_id": "c1",
+                            "agent_data": {"turns": [_user_turn("boom")]},
+                        },
+                        {
+                            "eval_case_id": "c2",
+                            "agent_data": {"turns": [_user_turn("ok")]},
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        tel_path = tmp_path / "telemetry.json"
+        monkeypatch.setenv("AGENTS_CLI_EVAL_TELEMETRY_PATH", str(tel_path))
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["eval_generate.py", "--dataset", str(dataset), "--output", str(project)],
+        )
+
+        assert mod.main() == 0
+
+        tel = json.loads(tel_path.read_text(encoding="utf-8"))
+        assert [c["eval_case_id"] for c in tel["cases"]] == ["c2"]
+        assert tel["cases"][0]["turns"][0]["events"][-1]["modelVersion"] == (
+            "claude-haiku-4-5"
+        )
+
+    def test_enforces_retries_and_timeout_env_vars(self, mod, project, monkeypatch):
+        import anyio
+
+        attempts = 0
+
+        async def flaky_turn(prompt, options, conversation_id):
+            await anyio.lowlevel.checkpoint()
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient")
+            return SimpleNamespace(
+                text=f"recovered:{prompt}",
+                tool_calls=[],
+                subagent_calls=[],
+                result=None,
+            )
+
+        monkeypatch.setattr(sys.modules["app.app_utils.claude"], "run_turn", flaky_turn)
+        monkeypatch.setenv("AGENTS_CLI_EVAL_RETRIES", "1")
+        monkeypatch.delenv("AGENTS_CLI_EVAL_TIMEOUT", raising=False)
+
+        assert mod.main() == 0
+        assert attempts == 2
+
+        async def slow_turn(prompt, options, conversation_id):
+            await anyio.sleep(0.5)
+            return SimpleNamespace(
+                text="late", tool_calls=[], subagent_calls=[], result=None
+            )
+
+        monkeypatch.setattr(sys.modules["app.app_utils.claude"], "run_turn", slow_turn)
+        monkeypatch.setenv("AGENTS_CLI_EVAL_RETRIES", "0")
+        monkeypatch.setenv("AGENTS_CLI_EVAL_TIMEOUT", "0.05")
+
+        # All cases time out -> exit code 1 (no artifact written).
+        assert mod.main() == 1

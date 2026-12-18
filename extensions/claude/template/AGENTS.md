@@ -35,6 +35,6 @@ This is a Claude Agent SDK project, not an ADK one: `app/agent.py` declares
 - Before any `--apply` or `terraform apply`, show the user the plan summary and wait for an
   explicit yes: `infra single-project --apply` and `infra cicd --apply` run
   `terraform apply -auto-approve`.
-- Run Python through uv: `uv run python script.py`, after `agents-cli install`.
+- Run Python through uv: `uv run python script.py`, after `uv sync`.
 - Same error three times means fix the cause, not retry.
 - Terraform 409: `terraform import`, don't recreate.

@@ -16,12 +16,12 @@ my-agent/
 ├── settings.gradle.kts
 ├── gradlew / gradlew.bat / gradle/wrapper/   // Gradle wrapper; keep
 ├── Dockerfile / Makefile / .env
-└── agents-cli-manifest.yaml
+└── .agents-cli/manifest.yaml
 ```
 
 Edit `Agent.kt`. `Main.kt` serves `Agent.rootAgent` under `APP_NAME`, which must stay equal to
 `create_params.app_name` in the manifest. `AgentTest.kt` calls the sample tools, so rewrite it when
-you replace them; `agents-cli build` doesn't compile tests, but `agents-cli install` and `./gradlew test` do.
+you replace them; `./gradlew installDist` doesn't compile tests, but `./gradlew testClasses` and `./gradlew test` do.
 The agent reads `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` in code, and Gradle doesn't load
 `.env`, so export them before `./gradlew test` or `make test` does it for you.
 
@@ -115,10 +115,10 @@ Needs a JDK 17 or later. The project ships the Gradle wrapper (`./gradlew`), whi
 Gradle version the project pins; don't use a `gradle` from `PATH`.
 
 ```bash
-agents-cli install                        # resolve dependencies
-agents-cli build                          # compile, including KSP
+./gradlew testClasses                     # resolve dependencies
+./gradlew installDist                     # compile, including KSP
 agents-cli run "Split 120 dollars between 4 people with an 18% tip"
-agents-cli lint                           # ktlint; --fix formats
+./gradlew ktlintCheck                     # ktlint (ktlintFormat formats)
 ./gradlew test                            # unit tests
 ```
 

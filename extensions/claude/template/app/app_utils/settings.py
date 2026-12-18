@@ -15,7 +15,7 @@
 """Project settings."""
 
 # The agent's name in traces and analytics. Keep in sync with
-# create_params.root_agent_name in agents-cli-manifest.yaml.
+# create_params.root_agent_name in .agents-cli/manifest.yaml.
 AGENT_NAME: str = "{{cookiecutter.root_agent_name}}"
 
 # The agents-cli version that created this project. Model calls send it in the

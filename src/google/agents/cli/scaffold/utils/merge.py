@@ -23,6 +23,7 @@ resolving conflicts, and applying file changes.  The central
 import difflib
 import enum
 import logging
+import os
 import pathlib
 import shutil
 import tempfile
@@ -33,18 +34,21 @@ import click
 from rich.markup import escape
 from rich.prompt import Prompt
 
+from google.agents.cli._coding_agent import AGENT_ENV_VARS
 from google.agents.cli._output import Console
+from google.agents.cli._project import EXTENSIONS_RELPATH
 from google.agents.cli.extension._manifest import (
-    EXTENSIONS_FILE,
     ExtensionEntry,
     ExtensionListError,
     check_extension_list,
+    extensions_file_path,
     read_extension_entries,
     upsert_extension_entry,
 )
 
 from ._remote_git import TemplatePinError
 from .cli_options import InteractionMode
+from .language import format_command_for_platform, get_language_config
 from .upgrade import (
     MERGE_DEPENDENCY_HANDLERS,
     WRITE_DEPENDENCY_HANDLERS,
@@ -175,7 +179,9 @@ def _run_pinned_create(
     logging.debug("Running pinned create via uvx: %s", cmd)
 
     try:
-        result = run_resolved(cmd, capture_output=True, text=True)
+        # Hide the coding agent, or the snapshot gets skills the merge then deletes.
+        env = {k: v for k, v in os.environ.items() if k not in AGENT_ENV_VARS}
+        result = run_resolved(cmd, capture_output=True, text=True, env=env)
     except Exception as e:
         logging.error("Could not run uvx to generate the %s template: %s", version, e)
         return False
@@ -331,10 +337,12 @@ def pending_template_extensions(
     Raises click.ClickException when the template has entries and the project's
     extension list cannot be read.
     """
-    template_entries = read_extension_entries(template_project / EXTENSIONS_FILE)
+    template_entries = read_extension_entries(
+        extensions_file_path(template_project, "project")
+    )
     if not template_entries:
         return []
-    manifest = project_dir / EXTENSIONS_FILE
+    manifest = extensions_file_path(project_dir, "project")
     try:
         check_extension_list(manifest)
     except (OSError, ExtensionListError) as e:
@@ -346,12 +354,23 @@ def pending_template_extensions(
     return [entry for entry in template_entries if entry not in recorded]
 
 
-def display_extension_changes(entries: list[ExtensionEntry]) -> None:
+def display_extension_changes(
+    entries: list[ExtensionEntry],
+    project_dir: pathlib.Path | None = None,
+) -> None:
     """Display the extension entries to record, if any."""
     if not entries:
         return
 
-    console.print(f"[bold]Extension changes ({EXTENSIONS_FILE}):[/bold]")
+    if project_dir is not None:
+        label = (
+            extensions_file_path(project_dir, "project")
+            .relative_to(project_dir)
+            .as_posix()
+        )
+    else:
+        label = EXTENSIONS_RELPATH
+    console.print(f"[bold]Extension changes ({label}):[/bold]")
     for entry in entries:
         console.print(
             f"  [green]+[/green] Record: {escape(entry.name)} ({escape(entry.source)})"
@@ -363,7 +382,7 @@ def record_template_extensions(
     project_dir: pathlib.Path, entries: list[ExtensionEntry]
 ) -> None:
     """Upsert ``entries`` into the project's extension list."""
-    manifest = project_dir / EXTENSIONS_FILE
+    manifest = extensions_file_path(project_dir, "project")
     for entry in entries:
         try:
             upsert_extension_entry(manifest, entry)
@@ -580,6 +599,7 @@ def run_three_way_merge(
     post_apply_hook: Callable[[pathlib.Path, str], None] | None = None,
     post_apply_no_changes_hook: Callable[[pathlib.Path, str], None] | None = None,
     rendered_manifest_hook: Callable[[pathlib.Path], None] | None = None,
+    patch_path: str | None = None,
 ) -> MergeResult:
     """Shared 3-way merge pipeline used by both *upgrade* and *enhance*.
 
@@ -721,7 +741,15 @@ def run_three_way_merge(
         console.print()
 
         # ── Display ──────────────────────────────────────────────────
+        if patch_path:
+            groups["skip"] = [r for r in groups["skip"] if r.path != patch_path]
         display_results(groups, dep_resolutions, extension_entries, dry_run)
+        if patch_path:
+            console.print(
+                "[bold yellow]Will patch (your code, minimal edit):[/bold yellow]"
+            )
+            console.print(f"  [yellow]~[/yellow] {patch_path}")
+            console.print()
 
         total_changes = (
             len(groups["auto_update"])
@@ -730,7 +758,12 @@ def run_three_way_merge(
             + len(groups["conflict"])
         )
         has_dep_changes = any(r.status != "unchanged" for r in dep_resolutions)
-        if total_changes == 0 and not has_dep_changes and not extension_entries:
+        if (
+            total_changes == 0
+            and not has_dep_changes
+            and not extension_entries
+            and not patch_path
+        ):
             console.print(
                 "[bold green]✅[/bold green] No changes needed to project files or "
                 "dependencies."
@@ -788,8 +821,11 @@ def run_three_way_merge(
             )
 
         if wrote_dependencies:
+            install_cmd = format_command_for_platform(
+                get_language_config(language)["install_command_name"]
+            )
             console.print(
-                "[dim] Dependencies updated — run [bold]agents-cli install[/bold] "
+                f"[dim] Dependencies updated — run [bold]{install_cmd}[/bold] "
                 "to install the new versions.[/dim]"
             )
 

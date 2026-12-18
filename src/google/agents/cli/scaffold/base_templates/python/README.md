@@ -51,24 +51,24 @@ uvx google-agents-cli setup
 Install required packages:
 
 ```bash
-agents-cli install
+uv sync
 ```
 
 Test the agent with a local web server:
 
 ```bash
-agents-cli playground
+agents-cli ui
 ```
 
 You can also use features from the [ADK](https://adk.dev/) CLI with `uv run adk`.
 
 ## Commands
 
-| Command              | Description                                                                                 |
-| -------------------- | ------------------------------------------------------------------------------------------- |
-| `agents-cli install` | Install dependencies using uv                                                         |
-| `agents-cli playground` | Launch local development environment                                                  |
-| `agents-cli lint`    | Run code quality checks                                                               |
+| Command                            | Description                               |
+| ---------------------------------- | ----------------------------------------- |
+| `uv sync`                          | Install dependencies using uv             |
+| `agents-cli ui`                    | Launch local development environment      |
+| `uv run --extra lint ruff check .` | Run Ruff checks                           |
 {%- if cookiecutter.settings.get("commands", {}).get("extra", {}) %}
 {%- for cmd_name, cmd_value in cookiecutter.settings.get("commands", {}).get("extra", {}).items() %}
 | `agents-cli run {{ cmd_name }}`       | {% if cmd_value is mapping %}{% if cmd_value.description %}{{ cmd_value.description }}{% else %}{% if cookiecutter.deployment_target in cmd_value %}{{ cmd_value[cookiecutter.deployment_target] }}{% else %}{{ cmd_value.command if cmd_value.command is string else "" }}{% endif %}{% endif %}{% else %}{{ cmd_value }}{% endif %} |
@@ -101,7 +101,7 @@ You can also use features from the [ADK](https://adk.dev/) CLI with `uv run adk`
 
 ## Development
 
-Edit your agent logic in `{{cookiecutter.agent_directory}}/agent.py` and test with `agents-cli playground` - it auto-reloads on save.
+Edit your agent logic in `{{cookiecutter.agent_directory}}/agent.py` and test with `agents-cli ui` - it auto-reloads on save.
 
 ## Deployment
 
@@ -117,7 +117,25 @@ To set up your production infrastructure, run `agents-cli infra cicd`.
 
 ## Observability
 
-Built-in telemetry exports to Cloud Trace, BigQuery, and Cloud Logging.
+Built-in OpenTelemetry instrumentation exports traces to Cloud Trace by default.
+
+### BigQuery trajectories (opt-in)
+
+To log full trajectories (prompts, model calls, tool calls) to BigQuery Agent Analytics for an environment, enable it in `.agents-cli/manifest.yaml`:
+
+```bash
+agents-cli observability enable --environment dev
+agents-cli observability status --environment dev
+agents-cli observability disable --environment dev
+```
+
+Full trajectories in BigQuery cost about $0.20 a month per 10k conversations at 75 KB each (ingestion plus 12 months of storage; about $2.50 at 1 MB each), and the free tiers cover most small agents. The writer starts only when `BQ_ANALYTICS=on` is set (never during local runs or tests). The default dataset is `<agent>_telemetry`; pass `--dataset` to override it. Each model-call row stores only the messages new since the previous model turn; set `BQ_ANALYTICS_FULL_PROMPTS=true` to log the full prompt history instead.
+
+agents-cli sets no retention on the table, so storage grows until you add an expiry:
+
+```bash
+bq update --time_partitioning_expiration 31536000 <project>:<agent>_telemetry.agent_events  # 365 days, in seconds
+```
 
 ## A2A Inspector
 

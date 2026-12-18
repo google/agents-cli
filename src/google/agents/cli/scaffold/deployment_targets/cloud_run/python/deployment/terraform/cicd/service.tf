@@ -91,7 +91,7 @@ resource "google_secret_manager_secret" "db_password" {
   for_each = local.deploy_project_ids
 
   project   = local.deploy_project_ids[each.key]
-  secret_id = "${var.project_name}-db-password"
+  secret_id = "${var.project_name}-db-password${local.env_suffix[each.key]}"
 
   replication {
     auto {}
@@ -129,7 +129,7 @@ resource "google_cloud_run_v2_service" "app" {
   functional_type = "FUNCTIONAL_TYPE_AGENT"
 {%- endif %}
 
-  name                = var.project_name
+  name                = local.env_service_names[each.key]
   location            = var.region
   project             = each.value
   deletion_protection = false
@@ -152,7 +152,7 @@ resource "google_cloud_run_v2_service" "app" {
 
       env {
         name  = "APP_URL"
-        value = "https://${var.project_name}-${data.google_project.project[each.key].number}.${var.region}.run.app"
+        value = "https://${local.env_service_names[each.key]}-${data.google_project.project[each.key].number}.${var.region}.run.app"
       }
 
       env {
@@ -172,8 +172,8 @@ resource "google_cloud_run_v2_service" "app" {
 
       resources {
         limits = {
-          cpu    = "1"
-          memory = "4Gi"
+          cpu    = "{{cookiecutter.default_cpu}}"
+          memory = "{{cookiecutter.default_memory}}"
         }
         cpu_idle = false
       }
@@ -219,8 +219,12 @@ resource "google_cloud_run_v2_service" "app" {
 
 {%- if cookiecutter.bq_analytics %}
       env {
+        name  = "BQ_ANALYTICS"
+        value = "on"
+      }
+      env {
         name  = "BQ_ANALYTICS_DATASET_ID"
-        value = google_bigquery_dataset.telemetry_dataset[each.key].dataset_id
+        value = local.telemetry_dataset_ids[each.key]
       }
       env {
         name  = "BQ_ANALYTICS_GCS_BUCKET"
@@ -235,7 +239,7 @@ resource "google_cloud_run_v2_service" "app" {
 
       env {
         name  = "OTEL_SERVICE_NAME"
-        value = "{{cookiecutter.project_name}}"
+        value = local.env_service_names[each.key]
       }
 
       env {
@@ -276,11 +280,11 @@ resource "google_cloud_run_v2_service" "app" {
 {%- endif %}
 
     service_account                = google_service_account.app_sa[each.key].email
-    max_instance_request_concurrency = 8
+    max_instance_request_concurrency = {{cookiecutter.default_concurrency}}
 
     scaling {
       min_instance_count = 1
-      max_instance_count = 10
+      max_instance_count = {{cookiecutter.default_max_instances}}
     }
 
     session_affinity = true

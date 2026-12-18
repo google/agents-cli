@@ -413,8 +413,12 @@ resource "kubernetes_deployment_v1" "app" {
 {%- endif %}
 {%- if cookiecutter.supports_bq_analytics and cookiecutter.bq_analytics %}
           env {
+            name  = "BQ_ANALYTICS"
+            value = "on"
+          }
+          env {
             name  = "BQ_ANALYTICS_DATASET_ID"
-            value = google_bigquery_dataset.telemetry_dataset.dataset_id
+            value = local.telemetry_dataset_id
           }
           env {
             name  = "BQ_ANALYTICS_GCS_BUCKET"
@@ -522,5 +526,5 @@ resource "kubernetes_deployment_v1" "app" {
     ]
   }
 
-  depends_on = [kubernetes_namespace_v1.app]
+  depends_on = [kubernetes_namespace_v1.app{%- if cookiecutter.supports_bq_analytics and cookiecutter.bq_analytics %}, google_bigquery_dataset_iam_member.agent_telemetry_writer, terraform_data.telemetry_ready{%- endif %}]
 }

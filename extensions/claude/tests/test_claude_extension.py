@@ -20,6 +20,7 @@ these overrides; the template config is read by the CLI and never copied.
 
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -67,17 +68,19 @@ class TestExtensionSpec:
         # scaffold.* belongs to the CLI now: the template is the scaffold.
         assert not {n for n in overrides if n.startswith("scaffold.")}
 
-    def test_refuses_the_adk_only_commands(self):
-        """Unoverridden, these die on a missing `google.adk` import or `adk` binary."""
+    def test_refuses_playground_without_overriding_eval_dataset_or_optimize(self):
+        """`playground` uses unsupported.py; core guards handle ADK-only eval commands."""
         spec = _spec()
+        overrides = {c.name for c in spec.commands if c.kind == "override"}
         refused = {
             c.name: c.run
             for c in spec.commands
             if c.kind == "override" and "scripts/unsupported.py" in c.run
         }
 
-        assert set(refused) == {"playground", "eval.dataset", "eval.optimize"}
-        assert refused["eval.dataset"][-1] == "eval dataset"
+        assert set(refused) == {"playground"}
+        assert "eval.dataset" not in overrides
+        assert "eval.optimize" not in overrides
         assert (_TEMPLATE_DIR / "scripts" / "unsupported.py").is_file()
 
     def test_every_refusal_explains_itself(self):
@@ -124,7 +127,7 @@ def _scaffold(out: Path, *flags: str) -> Path:
         create,
         [
             "claude-probe",
-            "--agent",
+            "--template",
             f"local@{_TEMPLATE_DIR}",
             "--skip-checks",
             "--skip-deps",
@@ -157,6 +160,8 @@ class TestScaffoldedProject:
         # .template is the CLI's to read, not the project's to carry.
         assert not (project / ".template").exists()
         assert (project / ".agents/skills/agents-cli-claude/SKILL.md").is_file()
+        # Conditional bq_analytics cleanup must not drop the template's own package.
+        assert (project / "app" / "app_utils" / "bq_analytics" / "__init__.py").is_file()
 
     def test_its_guide_replaces_the_adk_one(self, project):
         """The template ships AGENTS.md; the copy renames it to the project's."""
@@ -195,6 +200,46 @@ class TestScaffoldedProject:
         lock = tomllib.loads((project / "uv.lock").read_text())
         root = [p for p in lock["package"] if p["source"] == {"editable": "."}]
         assert [p["name"] for p in root] == ["claude-probe"]
+
+    def test_eval_dataset_list_and_show_work_while_adk_only_cmds_refuse(
+        self, project, tmp_path, monkeypatch
+    ):
+        from click.testing import CliRunner
+
+        from google.agents.cli.eval.cmd_dataset import dataset_group
+        from google.agents.cli.eval.cmd_eval_group import eval_group
+        from google.agents.cli.main import main
+
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.chdir(project)
+        monkeypatch.delenv("AGENTS_CLI_DISABLE_OVERRIDES", raising=False)
+        monkeypatch.setattr(main, "_extensions_applied", False)
+        monkeypatch.setattr(main, "_overrides", {})
+        monkeypatch.setattr(eval_group, "_overrides", {})
+        monkeypatch.setattr(dataset_group, "_overrides", {})
+
+        list_res = CliRunner().invoke(main, ["eval", "dataset", "list", "--json"])
+        assert list_res.exit_code == 0, list_res.output
+        payload = json.loads(list_res.output[list_res.output.find("{") :])
+        assert payload["schema"] == "eval-dataset-list/v1"
+        assert {d["id"] for d in payload["datasets"]} >= {"basic-dataset"}
+
+        show_res = CliRunner().invoke(
+            main, ["eval", "dataset", "show", "basic-dataset", "--json"]
+        )
+        assert show_res.exit_code == 0, show_res.output
+
+        for argv in (
+            ["eval", "dataset", "synthesize"],
+            ["eval", "dataset", "generate-cases", "basic-dataset"],
+            ["eval", "optimize"],
+        ):
+            res = CliRunner().invoke(main, argv)
+            assert res.exit_code != 0
+            assert "Google ADK project" in res.output
+            assert "Traceback" not in res.output
 
 
 def test_memory_bank_flag_turns_memory_on(tmp_path):
@@ -238,7 +283,7 @@ def test_enhance_renders_the_agent_name_into_a_project_without_it(
     assert (project / ".agents-cli-original" / "app" / "agent.py").read_text() == (
         user_agent
     )
-    manifest = yaml.safe_load((project / "agents-cli-manifest.yaml").read_text())
+    manifest = yaml.safe_load((project / ".agents-cli" / "manifest.yaml").read_text())
     name = manifest["create_params"]["root_agent_name"]
     assert name == "bookshop_agent"
     settings = (project / "app/app_utils/settings.py").read_text()

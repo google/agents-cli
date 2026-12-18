@@ -6,7 +6,7 @@
 2. The user gave the staging and prod project IDs, and optionally a separate CI/CD project (`--cicd-project`, defaults to prod).
 3. A GitHub repository name and owner. `--repository-owner` defaults to your `gh` user; set it for an organization.
 4. The project has CI/CD files. A prototype gets them from `agents-cli scaffold enhance . --cicd-runner <runner>`; if `agents-cli info` shows deployment target `none`, add `--deployment-target <target>`, or `enhance` records the runner and adds no files. <!-- remove the `none` clause when enhance --cicd-runner on deployment_target none asks for a target -->
-5. GitHub Actions: `gh auth login` done. Cloud Build: a GitHub PAT and app installation ID, or `-i` for the OAuth flow.
+5. GitHub Actions: `gh auth login` done. Cloud Build: a classic (`ghp_`) GitHub PAT with `repo` and `read:user` scopes (plus `read:org` for an organization installation) and an app installation ID, or `-i` for the OAuth flow. Neither `gh auth token` (`gho_`) nor fine-grained PATs (`github_pat_`) work for Cloud Build connections.
 6. Cloud Build with `-i` only: `roles/secretmanager.admin` for the Cloud Build service agent (`service-PROJECT_NUMBER@gcp-sa-cloudbuild.iam.gserviceaccount.com`) in the CI/CD project, because `gcloud` creates the connection's secret. With a PAT, Terraform grants that agent `secretAccessor` on the `github-pat` secret alone; add no project-wide role.
 
 ## Run
@@ -19,15 +19,16 @@ agents-cli infra cicd \
   --cicd-runner github_actions
 ```
 
-Ask the user before the first run: it changes cloud resources even without `--apply`. Every run, plan or apply:
+Without `--apply`, `infra cicd` runs a read-only `terraform plan` with no cloud or file writes. Show the user the plan summary. Add `--apply` only after an explicit yes. On `--apply`, it:
 - Creates the `<cicd-project>-terraform-state` bucket (versioned) if it's missing, unless `--local-state`.
 - Rewrites `backend.tf` in `cicd/` (prefix `<repo>/prod`) and `single-project/` (prefix `<repo>/dev`), replacing any backend already there (`terraform.md`, *Remote state*).
 - Replaces `cicd/vars/env.tfvars` whole, and with `--dev-project` replaces `single-project/vars/env.tfvars` with only `project_id`. Re-add values you set there, such as `region` and `project_name`, or keep them as `variables.tf` defaults. <!-- remove when infra cicd merges into existing tfvars -->
 - Cloud Build: creates or updates the `github-pat` secret in the CI/CD project from the PAT, or with `-i` creates the Cloud Build GitHub connection.
+- Records `staging` and `prod` (and `dev` with `--dev-project`) in `.agents-cli/manifest.yaml` (or legacy `agents-cli-manifest.yaml`) under `create_params.environments` (commit the updated manifest so teammates and CI share the environments) and adds those projects to local `hub.yaml` for Agent Command Center.
 
-Then it runs `terraform plan`. Show the user the plan summary. Add `--apply` only after an explicit yes: it runs `terraform apply -auto-approve` with no prompt, for `cicd/` and, with `--dev-project`, `single-project/`. In the staging and prod projects (and the CI/CD project) `--apply` creates:
+Then it runs `terraform apply -auto-approve` with no prompt, for `cicd/` and, with `--dev-project`, `single-project/`. In the staging and prod projects (and the CI/CD project) `--apply` creates:
 - APIs, the `cicd_runner_sa` pipeline identity, a `pr_checks_sa` with only `pr_checks_roles` and model predict in the CI/CD project (no deploy roles), each environment's runtime identity grants (`app_sa`, or Agent Identity roles), and their IAM bindings.
-- Per-environment logs buckets, the target's service and telemetry resources, and on Cloud Run and GKE an Artifact Registry repository.
+- Per-environment logs buckets, the target's service and telemetry resources, and on Cloud Run an Artifact Registry repository.
 - GitHub Actions: a Workload Identity pool and provider, repository secrets and variables (WIF IDs, project IDs, service accounts), and a `production` environment. Cloud Build: the GitHub connection (PAT mode), the repository link, and the PR, staging and production triggers.
 - With `--create`, a private GitHub repository.
 
@@ -35,7 +36,7 @@ It expects to exist already: the staging, prod and CI/CD projects, the GitHub re
 
 Rerunning with the same flags is idempotent: the bucket and secret are reused and Terraform applies only the difference. Drop `--create` on reruns, or the command stops because the repository exists.
 
-Add `--create` to make a new GitHub repository; without it the command checks that the repository exists. For Cloud Build, use `--cicd-runner google_cloud_build --github-app-installation-id ID` with the PAT in `$GH_TOKEN` (or `$GITHUB_TOKEN`), which `--github-pat` reads; never pass the token as an argument. If the user pastes it in chat anyway, keep going: set `GH_TOKEN` for that one command only, put it in no file, commit or log, and ask them to rotate it after setup. `agents-cli infra cicd --help` lists the rest.
+Add `--create` to make a new GitHub repository; without it the command checks that the repository exists. For Cloud Build, use `--cicd-runner google_cloud_build --github-app-installation-id ID` with a classic `ghp_` PAT (`repo` and `read:user` scopes, plus `read:org` for an organization installation) in `$GH_TOKEN` (or `$GITHUB_TOKEN`), which `--github-pat` reads; do not use `gh auth token` (`gho_`) or a fine-grained PAT (`github_pat_`), and never pass the token as an argument. If the user pastes it in chat anyway, keep going: set `GH_TOKEN` for that one command only, put it in no file, commit or log, and ask them to rotate it after setup. `agents-cli infra cicd --help` lists the rest.
 
 ## Runners
 
@@ -80,8 +81,6 @@ Apply it with `infra cicd`: plan first, and `--apply` only after the user approv
    - GitHub Actions: the step named "Deploy to ..." in `.github/workflows/staging.yaml` and in `.github/workflows/deploy-to-prod.yaml`.
    - Cloud Build: the `deploy-staging` step in `.cloudbuild/staging.yaml` and the deploy step (`trigger-deployment`, or `deploy-prod` in Java) in `.cloudbuild/deploy-to-prod.yaml`.
 
-GKE takes no `--secrets`: pods read secrets through Kubernetes Secrets or the Secret Manager API with Workload Identity.
-
 Done when both deploy projects hold the secret, each runtime identity has `secretAccessor` on it, and every pipeline deploy step passes `--secrets`.
 
 ## Pipeline stages
@@ -95,7 +94,7 @@ Done when both deploy projects hold the secret, each runtime identity has `secre
 Run `git status` first and stage only source and config files. Check that `.env`, `*.tfstate`, `deployment_metadata.json` and key files stay out:
 
 ```bash
-git add app tests deployment pyproject.toml uv.lock  # adjust to the project's files
+git add app tests deployment .agents-cli/manifest.yaml pyproject.toml uv.lock  # adjust to the project's files
 git commit -m "Initial agent implementation"
 git push origin main
 ```
@@ -103,6 +102,15 @@ git push origin main
 Staging CD runs only when a filtered path changes, so the first push after `infra cicd` may start nothing:
 - Python: the agent directory (`app/**`), `tests/**`, `deployment/**`, `uv.lock`.
 - Go: the agent directory, `e2e/**`, `deployment/**`, `go.mod`, `go.sum`.
+
+## Gate prod on evals
+
+Generated pipelines add no eval step. To block a production deploy when evals fail:
+
+1. Set numeric thresholds in `eval_config.yaml` (metrics without a threshold exit 0).
+2. Run `agents-cli eval run --url "$STAGING_URL"` after the staging deploy and before the prod deploy step.
+
+Exit codes: `0` pass, `1` fail, `2` inconclusive. A non-zero exit fails the build and stops the prod deploy.
 
 ## Approve production
 

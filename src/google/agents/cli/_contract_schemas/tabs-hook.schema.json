@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/google/agents-cli/main/schemas/tabs-hook.schema.json",
+  "title": "Extension Tabs Hook Output (hub <ext> tabs --json)",
+  "description": "What an extension's `hub.<name>.tabs` hook prints for `--agent A --json`. `agents-cli hub tabs` merges these across extensions and resolves `replaces` (agent-tabs-v1). An entry that breaks these rules is skipped with a note; it never fails the agent's view.",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "id",
+      "title",
+      "group"
+    ],
+    "oneOf": [
+      {
+        "required": [
+          "url"
+        ],
+        "not": {
+          "required": [
+            "action"
+          ]
+        }
+      },
+      {
+        "required": [
+          "action",
+          "replaces"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "url"
+              ]
+            },
+            {
+              "required": [
+                "start"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "embed": {
+            "const": false
+          }
+        }
+      }
+    ],
+    "properties": {
+      "id": {
+        "type": "string",
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+        "description": "Kebab-case, unique within the extension. ACC addresses the tab as `<extension>/<id>`."
+      },
+      "title": {
+        "type": "string",
+        "minLength": 1
+      },
+      "group": {
+        "type": "string",
+        "enum": [
+          "build",
+          "evaluate",
+          "ship",
+          "operate"
+        ]
+      },
+      "url": {
+        "type": "string",
+        "pattern": "^https?://",
+        "description": "What the tab shows, embedded or opened. A tab has `url` or `action`, never both."
+      },
+      "action": {
+        "type": "string",
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+        "description": "Instead of `url`, only on the tab that replaces `playground`: the id of one of the extension's actions (`actions-hook`) whose result carries a link. ACC runs it as the person (route 18, under that route's rules) and opens the `url` it returns in a new tab. No `embed` or `start`. A rejected claim leaves the tab out, since it has no page of its own."
+      },
+      "embed": {
+        "type": "boolean",
+        "default": false
+      },
+      "icon": {
+        "type": "string"
+      },
+      "start": {
+        "type": "string",
+        "description": "Local command that starts the server behind `url`, run once from the extension's folder without a shell (`hub tabs start`)."
+      },
+      "replaces": {
+        "type": "string",
+        "enum": [
+          "playground"
+        ],
+        "description": "Only `playground`, and only from the extension that serves the agent (`acc.serves`)."
+      }
+    }
+  }
+}

@@ -132,7 +132,7 @@ inspector: setup-inspector-if-needed build-inspector-if-needed
 	@echo "|    http://localhost:8080/.well-known/agent-card.json                        |"
 	@echo "|                                                                             |"
 	@echo "| Testing Remote Deployment:                                                  |"
-	@echo "|    1. Run: gcloud run services describe {{cookiecutter.project_name}} --region us-east1 |"
+	@echo "|    1. Run: gcloud run services describe {{cookiecutter.project_name}} --region {{cookiecutter.default_region}} |"
 	@echo "|    2. Copy the URL and append: /.well-known/agent-card.json                 |"
 	@echo "|                                                                             |"
 	@echo "==============================================================================="
@@ -168,7 +168,7 @@ publish-gemini-enterprise:
 	@PROJECT_ID=$$(gcloud config get-value project 2>/dev/null) && \
 	PROJECT_NUMBER=$$(gcloud projects describe $$PROJECT_ID --format="value(projectNumber)" 2>/dev/null) && \
 	uvx google-agents-cli@{{ cookiecutter.package_version }} publish gemini-enterprise \
-		--agent-card-url="https://{{cookiecutter.project_name}}-$$PROJECT_NUMBER.us-east1.run.app/.well-known/agent-card.json" \
+		--agent-card-url="https://{{cookiecutter.project_name}}-$$PROJECT_NUMBER.{{cookiecutter.default_region}}.run.app/.well-known/agent-card.json" \
 		--deployment-target="cloud_run" \
 		--project-number="$$PROJECT_NUMBER"
 

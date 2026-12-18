@@ -135,7 +135,7 @@ locals {
       ? "org-${data.google_project_ancestry.deploy_projects[key].org_id}"
       : "project-${data.google_project.projects[key].number}",
       ".system.id.goog/resources/run/projects/${data.google_project.projects[key].number}",
-      "/locations/${var.region}/services/${var.project_name}",
+      "/locations/${var.region}/services/${local.env_service_names[key]}",
     ])
   }
 }

@@ -12,12 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+
+from dotenv import load_dotenv
 from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
-from {{cookiecutter.agent_package}}.agent import root_agent
+# Load project .env before importing the agent without overriding existing env vars.
+load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
+
+from {{cookiecutter.agent_package}}.agent import root_agent  # noqa: E402
 
 
 def test_agent_stream() -> None:

@@ -16,6 +16,7 @@
 
 import logging
 import os
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import click
@@ -24,6 +25,19 @@ from google.agents.cli._runner import run
 from google.agents.cli._tools import is_windows
 
 GRADLE_LANGUAGES = frozenset({"java", "kotlin"})
+
+
+def resolve_project_commands(
+    commands: Sequence[Sequence[str]], project_root: Path
+) -> list[list[str]]:
+    """Resolve declarative language commands against ``project_root`` (e.g. Gradle wrapper)."""
+    resolved: list[list[str]] = []
+    for cmd in commands:
+        args = list(cmd)
+        if args and args[0] == "./gradlew":
+            args[0] = gradle_executable(project_root)
+        resolved.append(args)
+    return resolved
 
 
 def gradle_executable(project_root: Path) -> str:
@@ -85,6 +99,24 @@ def gradle_start_script(project_root: Path) -> Path:
             "  Run `gradle clean`, then `agents-cli build`."
         )
     return scripts[0]
+
+
+def normalize_java_vertex_env(
+    env: dict[str, str], *, inherited_env: Mapping[str, str] | None = None
+) -> None:
+    """Normalize ``GOOGLE_GENAI_USE_VERTEXAI=1`` to ``"true"`` for Java's ``Boolean.parseBoolean``.
+
+    Args:
+        env: Environment dictionary to update in place.
+        inherited_env: Fallback mapping checked when ``env`` omits the key;
+            defaults to ``os.environ`` when ``None``.
+    """
+    source = os.environ if inherited_env is None else inherited_env
+    raw = env.get("GOOGLE_GENAI_USE_VERTEXAI")
+    if raw is None:
+        raw = source.get("GOOGLE_GENAI_USE_VERTEXAI")
+    if isinstance(raw, str) and raw.strip() == "1":
+        env["GOOGLE_GENAI_USE_VERTEXAI"] = "true"
 
 
 def npm_build(project_root: Path) -> None:

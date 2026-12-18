@@ -36,12 +36,12 @@ resource "google_vertex_ai_reasoning_engine" "app" {
 
     deployment_spec {
       min_instances         = 1
-      max_instances         = 10
-      container_concurrency = 9
+      max_instances         = {{cookiecutter.agent_runtime_default_max_instances}}
+      container_concurrency = {{cookiecutter.agent_runtime_default_concurrency}}
 
       resource_limits = {
-        cpu    = "4"
-        memory = "8Gi"
+        cpu    = "{{cookiecutter.agent_runtime_default_cpu}}"
+        memory = "{{cookiecutter.agent_runtime_default_memory}}"
       }
 
       env {
@@ -105,8 +105,12 @@ resource "google_vertex_ai_reasoning_engine" "app" {
       }
 {%- if cookiecutter.supports_bq_analytics and cookiecutter.bq_analytics %}
       env {
+        name  = "BQ_ANALYTICS"
+        value = "on"
+      }
+      env {
         name  = "BQ_ANALYTICS_DATASET_ID"
-        value = google_bigquery_dataset.telemetry_dataset.dataset_id
+        value = local.telemetry_dataset_id
       }
       env {
         name  = "BQ_ANALYTICS_GCS_BUCKET"

@@ -16,7 +16,6 @@
 
 import logging
 import pathlib
-from pathlib import Path
 from typing import NamedTuple
 
 import yaml
@@ -118,12 +117,3 @@ def get_lock_filename(
         Formatted lock filename
     """
     return f"uv-{agent_name}-{deployment_target}.lock"
-
-
-def get_lock_path(
-    agent_name: str,
-    deployment_target: str,
-) -> Path:
-    """Get the path to the appropriate lock file."""
-    lock_filename = get_lock_filename(agent_name, deployment_target)
-    return _scaffold_root() / "resources" / "locks" / lock_filename

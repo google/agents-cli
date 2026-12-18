@@ -62,6 +62,26 @@ locals {
     staging = var.staging_project_id
   }
 
+  same_deploy_project = var.staging_project_id == var.prod_project_id
+
+  # Suffix per-environment resources when staging and prod share a project;
+  # keep unsuffixed names when projects differ to avoid replacing existing resources.
+  env_suffix = {
+    for env, _ in local.deploy_project_ids :
+    env => local.same_deploy_project ? "-${env}" : ""
+  }
+
+  env_service_names = {
+    for env, _ in local.deploy_project_ids :
+    env => "${var.project_name}${local.env_suffix[env]}"
+  }
+
+  # Service account IDs are capped at 30 chars and cannot end in '-'.
+  app_sa_account_ids = {
+    for env, _ in local.deploy_project_ids :
+    env => "${trim(substr(var.project_name, 0, 30 - length("-app${local.env_suffix[env]}")), "-")}-app${local.env_suffix[env]}"
+  }
+
   all_project_ids = [
     var.cicd_runner_project_id,
     var.prod_project_id,

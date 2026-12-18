@@ -241,7 +241,8 @@ def latest_wheel_release(
 ) -> WheelRelease:
     """Return the newest non-yanked release in ``version_range`` (any if None).
 
-    Pre-releases count only when ``version_range`` names one.
+    Pre-releases count when ``version_range`` names one, or when ``version_range``
+    is None and ``newest_allowed`` is itself a pre-release.
     """
     index = _index()
     listing = _list_wheels(index, package)
@@ -250,7 +251,9 @@ def latest_wheel_release(
     )
     any_final = SpecifierSet()
     overall = [
-        w.version for w in listing.wheels if _is_candidate(w, any_final, newest_allowed)
+        w.version
+        for w in listing.wheels
+        if _is_candidate(w, any_final, newest_allowed, include_prereleases=False)
     ]
     return WheelRelease(picked.version, max(overall, default=None))
 
@@ -263,8 +266,8 @@ def extension_from_wheel(
     if not _SHA256_RE.fullmatch(sha256):
         raise PypiError(
             f"invalid wheel hash {sha256!r}: expected 64 lowercase hex characters. "
-            "If it is the `sha:` recorded in agents-cli-extensions.yaml, fix it "
-            "or remove and re-add the extension."
+            "If it is the `sha:` recorded in .agents-cli/extensions.yaml (or "
+            "agents-cli-extensions.yaml), fix it or remove and re-add the extension."
         )
     if selector is not None and not stays_inside(selector):
         raise PypiError(
@@ -464,7 +467,18 @@ def _newest_matching_wheel(
     newest_allowed: Version | None,
 ) -> _Wheel:
     wanted = SpecifierSet(version_range or "")
-    candidates = [w for w in listing.wheels if _is_candidate(w, wanted, newest_allowed)]
+    include_prereleases = bool(wanted.prereleases) or (
+        version_range is None
+        and newest_allowed is not None
+        and newest_allowed.is_prerelease
+    )
+    candidates = [
+        w
+        for w in listing.wheels
+        if _is_candidate(
+            w, wanted, newest_allowed, include_prereleases=include_prereleases
+        )
+    ]
     if not candidates:
         raise _no_matching_wheel_error(
             listing,
@@ -473,9 +487,16 @@ def _newest_matching_wheel(
             version_range=version_range,
             wanted=wanted,
             newest_allowed=newest_allowed,
+            include_prereleases=include_prereleases,
         )
     picked = _best_wheel(candidates)
-    _warn_if_newer_unhashed(listing, picked, wanted, newest_allowed)
+    _warn_if_newer_unhashed(
+        listing,
+        picked,
+        wanted,
+        newest_allowed,
+        include_prereleases=include_prereleases,
+    )
     return picked
 
 
@@ -487,11 +508,13 @@ def _no_matching_wheel_error(
     version_range: str | None,
     wanted: SpecifierSet,
     newest_allowed: Version | None,
+    include_prereleases: bool,
 ) -> PypiError:
-    kind = "non-yanked release" if wanted.prereleases else "final, non-yanked release"
+    kind = "non-yanked release" if include_prereleases else "final, non-yanked release"
     in_range = f" in {version_range}" if version_range else ""
     capped = newest_allowed is not None and any(
-        _is_candidate(w, wanted, None) for w in listing.wheels
+        _is_candidate(w, wanted, None, include_prereleases=include_prereleases)
+        for w in listing.wheels
     )
     which = (
         f"{kind}{in_range} at or below agents-cli {newest_allowed}"
@@ -607,11 +630,16 @@ def _warn_if_newer_unhashed(
     picked: _Wheel,
     wanted: SpecifierSet,
     newest_allowed: Version | None,
+    *,
+    include_prereleases: bool,
 ) -> None:
     newer = {
         w.version
         for w in listing.unhashed
-        if w.version > picked.version and _is_candidate(w, wanted, newest_allowed)
+        if w.version > picked.version
+        and _is_candidate(
+            w, wanted, newest_allowed, include_prereleases=include_prereleases
+        )
     }
     if newer:
         logging.warning(
@@ -622,14 +650,18 @@ def _warn_if_newer_unhashed(
 
 
 def _is_candidate(
-    wheel: _Wheel, wanted: SpecifierSet, newest_allowed: Version | None
+    wheel: _Wheel,
+    wanted: SpecifierSet,
+    newest_allowed: Version | None,
+    *,
+    include_prereleases: bool,
 ) -> bool:
     if wheel.yanked:
         return False
     if newest_allowed is not None and wheel.version > newest_allowed:
         return False
     # Pass `prereleases` explicitly: packaging 26 lets `contains` match them by default.
-    return wanted.contains(wheel.version, prereleases=bool(wanted.prereleases))
+    return wanted.contains(wheel.version, prereleases=include_prereleases)
 
 
 def _download_wheel(wheel: _Wheel, index: _Index, dest: Path) -> None:

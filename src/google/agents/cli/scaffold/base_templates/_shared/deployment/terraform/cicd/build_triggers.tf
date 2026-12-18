@@ -95,6 +95,7 @@ resource "google_cloudbuild_trigger" "cd_pipeline" {
 {%- endif %}
     _REGION                        = var.region
 {%- if cookiecutter.deployment_target == 'cloud_run' %}
+    _SERVICE_NAME                  = local.env_service_names["staging"]
     _CONTAINER_NAME                = var.project_name
     _ARTIFACT_REGISTRY_REPO_NAME   = resource.google_artifact_registry_repository.repo-artifacts-genai.repository_id
 {%- elif cookiecutter.deployment_target == 'gke' %}
@@ -102,6 +103,7 @@ resource "google_cloudbuild_trigger" "cd_pipeline" {
     _ARTIFACT_REGISTRY_REPO_NAME   = resource.google_artifact_registry_repository.repo-artifacts-genai.repository_id
     _GKE_CLUSTER_NAME              = "${var.project_name}-staging"
 {%- elif cookiecutter.deployment_target == 'agent_runtime' %}
+    _SERVICE_NAME                  = local.env_service_names["staging"]
 {%- endif %}
     # Your other CD Pipeline substitutions
   }
@@ -138,13 +140,15 @@ resource "google_cloudbuild_trigger" "deploy_to_prod_pipeline" {
 {%- endif %}
     _REGION                      = var.region
 {%- if cookiecutter.deployment_target == 'cloud_run' %}
+    _SERVICE_NAME                = local.env_service_names["prod"]
     _CONTAINER_NAME              = var.project_name
     _ARTIFACT_REGISTRY_REPO_NAME = resource.google_artifact_registry_repository.repo-artifacts-genai.repository_id
 {%- elif cookiecutter.deployment_target == 'gke' %}
-    _CONTAINER_NAME                = var.project_name
-    _ARTIFACT_REGISTRY_REPO_NAME   = resource.google_artifact_registry_repository.repo-artifacts-genai.repository_id
-    _GKE_CLUSTER_NAME              = "${var.project_name}-prod"
+    _CONTAINER_NAME              = var.project_name
+    _ARTIFACT_REGISTRY_REPO_NAME = resource.google_artifact_registry_repository.repo-artifacts-genai.repository_id
+    _GKE_CLUSTER_NAME            = "${var.project_name}-prod"
 {%- elif cookiecutter.deployment_target == 'agent_runtime' %}
+    _SERVICE_NAME                = local.env_service_names["prod"]
 {%- endif %}
     # Your other Deploy to Prod Pipeline substitutions
   }

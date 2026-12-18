@@ -10,7 +10,7 @@ description: >
 metadata:
   author: Google
   license: Apache-2.0
-  version: 1.18.0
+  version: 2.0.0a1
   requires:
     bins:
       - agents-cli
@@ -21,8 +21,8 @@ metadata:
 
 Work through the stages in order. At the start of each stage, and again after context compaction, call the Skill tool with the skill in its row. No Skill tool: read that skill's `SKILL.md` in the sibling folder (`../<skill-name>/SKILL.md`) instead.
 
-> Requires: google-agents-cli ~= 1.18.0
-> If version is behind, run: uv tool install "google-agents-cli~=1.18.0"
+> Requires: google-agents-cli ~= 2.0.0a1
+> If version is behind, run: uv tool install "google-agents-cli~=2.0.0a1"
 
 | Stage | Skill | Done when |
 |---|---|---|
@@ -39,7 +39,7 @@ Resuming? Read `.agents-cli-spec.md` if it exists (the source of truth), then ru
 
 ## 1. Detect language and framework
 
-1. Run `agents-cli info`. Inside a project it prints the language, not the framework. Read `framework:` in `agents-cli-manifest.yaml`: `google-adk` means ADK. Any other value: read the framework skill the project's guidance file (`CLAUDE.md`, `GEMINI.md` or `AGENTS.md`) names.
+1. Run `agents-cli info`. Inside a project it prints the language, not the framework. Read `framework:` in `.agents-cli/manifest.yaml` (or legacy `agents-cli-manifest.yaml`): `google-adk` means ADK. Any other value: read the framework skill the project's guidance file (`CLAUDE.md`, `GEMINI.md` or `AGENTS.md`) names.
 2. No manifest: read `pyproject.toml`, `go.mod`, `build.gradle.kts` or `package.json`. `google-adk` means ADK Python, `google.golang.org/adk` means ADK Go; Java, Kotlin and TypeScript ADK dependencies map to the experimental ADK templates. Another framework: find its extension (`references/extension.md`). <!-- remove when agents-cli info reports the framework and detects it without a manifest -->
 3. A new project with no signal and no language in the request: stage 2 asks the stack.
 
@@ -83,19 +83,19 @@ If the spec lists recipes, call the Skill tool with `google-agents-cli-adk-code`
 
 ## 4. Build
 
-- Edit the agent directory `agents-cli info` prints. Tools you write go in their own module (`tools.py`, `tools.go`) and return each failure the spec lists as a result the model can explain, not an exception.
-- After each change, smoke-test with `agents-cli run "<prompt>"`, including one about several items (a date range, two orders); `agents-cli playground` opens a chat UI on `127.0.0.1` (`--host` to change).
-- Check behavior with eval cases. Unit tests (`pytest`, `go test`) cover code and each tool failure, and never assert on model output, which varies between runs.
+- Edit the agent directory `agents-cli info` prints. Put new tools in their own module (`tools.py`, `tools.go`) and return spec failures as results the model can explain, not exceptions.
+- Smoke-test with `agents-cli run "<prompt>"`, including one about several items (a date range, two orders). Share any Command Center link printed, or run `agents-cli ui` (`references/command-center.md`).
+- Check behavior with eval cases. Unit tests (`pytest`, `go test`) cover code and tool failures, never model output.
 
-Code preservation: change only what's asked; unrelated config, comments, formatting, `.env` and template files stay identical.
+Code preservation: change only what the user asked for. Keep everything else identical: config values, comments, formatting, `.env` entries and generated files.
 
-Models: keep the model the code names, the scaffold's default in a new project, unless the user asks to change it. Model names from training data are often retired or not served in the project's location. On a model 404, set `GOOGLE_CLOUD_LOCATION` in `.env` (try `global`) and keep the model name.
+Models: keep the model the code names (the scaffold default in new projects) unless asked to change it. Training-data model names are often retired or unavailable in the project's location. On a model 404, set `GOOGLE_CLOUD_LOCATION` in `.env` (try `global`) and keep the model name.
 
 ## 5. Evaluate before deploy
 
 Call the Skill tool with `google-agents-cli-eval` and follow its loop.
 
-Record the agreed bar as `thresholds` in the eval config, so `eval run` ends with `RESULT: PASS|FAIL (...)`.
+Record the agreed bar as `thresholds` in the eval config, so `eval run` ends with `RESULT: PASS|FAIL (...)` (and exits 0 on PASS, 1 on FAIL, 2 on INCONCLUSIVE in Run Bundle mode, with an ACC link).
 
 Done when the scores of the last eval run after the last edit meet the agreed bar and the user has seen them.
 
@@ -109,3 +109,4 @@ Call the Skill tool with `google-agents-cli-deploy` before deploying, provisioni
 |---|---|
 | `references/design.md` | Designing a non-trivial agent: questions, approaches, scope, the spec template |
 | `references/extension.md` | Overriding or adding a command, or adopting an extension |
+| `references/command-center.md` | Opening Agent Command Center (`agents-cli ui`), landing behavior, local hub troubleshooting |

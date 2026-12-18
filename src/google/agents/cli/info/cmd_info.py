@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import platform
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ import click
 import google.agents.cli as _cli_pkg
 from google.agents.cli import _telemetry
 from google.agents.cli.__init__ import __version__
+from google.agents.cli._click import directory_option, preserve_cwd
 from google.agents.cli._output import emit
 from google.agents.cli._project import (
     CREATE_PROJECT_HINT,
@@ -34,19 +36,67 @@ from google.agents.cli._project import (
     resolve_root_agent_name,
 )
 from google.agents.cli._skills_check import (
+    NO_UPDATE_CHECK_ENV,
     find_parent_workspace_skills,
     get_installed_skills,
+    update_checks_disabled,
 )
 from google.agents.cli.extension._loader import ExtensionSet, current_extension_set
+from google.agents.cli.extension._paths import user_cache_root, user_config_root
+from google.agents.cli.observability._manifest import manifest_observability_summary
 
 _CLI_INSTALL_PATH = str(Path(_cli_pkg.__file__).parent)
 
 
-def _telemetry_status(enabled: bool) -> str:
+def _telemetry_status(status: _telemetry.TelemetryStatus) -> str:
     """Human-readable telemetry state + how to change it."""
-    if enabled:
-        return "enabled (opt out with AGENTS_CLI_TELEMETRY=0 or DO_NOT_TRACK=1)"
-    return "disabled"
+    if status.enabled:
+        if status.source == _telemetry.SOURCE_ENV:
+            return f"enabled (via {status.env_override})"
+        if status.source == _telemetry.SOURCE_CONFIG:
+            return (
+                f"enabled (via {status.config_path}; "
+                "opt out with `agents-cli telemetry disable`, "
+                "AGENTS_CLI_TELEMETRY=0, or DO_NOT_TRACK=1)"
+            )
+        return (
+            "enabled (opt out with `agents-cli telemetry disable`, "
+            "AGENTS_CLI_TELEMETRY=0, or DO_NOT_TRACK=1)"
+        )
+    if status.source == _telemetry.SOURCE_DO_NOT_TRACK:
+        return f"disabled (via {_telemetry.DO_NOT_TRACK_ENV})"
+    if status.source == _telemetry.SOURCE_ENV:
+        return f"disabled (via {status.env_override})"
+    if status.source == _telemetry.SOURCE_ADK_CONFIG:
+        return (
+            f"disabled (via {status.adk_config_path}; "
+            "run `agents-cli telemetry enable` to override)"
+        )
+    return (
+        f"disabled (via {status.config_path}; "
+        "run `agents-cli telemetry enable` to re-enable)"
+    )
+
+
+def _print_observability(summary: dict[str, Any]) -> None:
+    envs = summary.get("environments") or {}
+    legacy = bool(summary.get("legacy_bq_analytics"))
+    if not envs and not legacy:
+        click.echo("Observability:      off (run `agents-cli observability enable`)")
+        return
+    if not envs and legacy:
+        click.echo("Observability:      legacy 1.x BQAA plugin (enabled on deploy)")
+        return
+    parts: list[str] = []
+    for env_name, cfg in envs.items():
+        state = cfg.get("state", "off")
+        backend = cfg.get("backend", "bqaa")
+        dataset = cfg.get("dataset")
+        detail = f"{backend} ({state})"
+        if dataset:
+            detail += f", dataset={dataset}"
+        parts.append(f"{env_name}: {detail}")
+    click.echo(f"Observability:      {'; '.join(parts)}")
 
 
 def _print_extensions(extension_set: ExtensionSet) -> None:
@@ -78,8 +128,12 @@ def _print_extensions(extension_set: ExtensionSet) -> None:
 
 def _print_installed_skills(
     skills: list[dict] | None,
+    skipped: bool,
 ) -> None:
     """Print installed skills summary."""
+    if skipped:
+        click.echo(f"Installed skills:   (not checked: {NO_UPDATE_CHECK_ENV} is set)")
+        return
     if skills is None:
         click.echo("Installed skills:   (could not query)")
         return
@@ -95,6 +149,34 @@ def _print_installed_skills(
         click.echo(f"Installed skills:   {len(names)} ({scope})")
         for name in sorted(names):
             click.echo(f"  - {name}")
+
+
+def _hub_paths() -> dict[str, Any]:
+    """Where the config, cache and hub log are, and whether the hub runs."""
+    # Imported here: the hub modules are not worth loading for the rest of `info`.
+    from google.agents.cli.hub.ensure import find_hub, hub_log_path
+
+    hub = find_hub()
+    return {
+        "config_root": str(user_config_root()),
+        "cache_root": str(user_cache_root()),
+        "hub_log": str(hub_log_path()),
+        "hub": {"url": hub.url, "version": hub.version, "pid": hub.pid}
+        if hub.running
+        else None,
+    }
+
+
+def _print_hub_paths(paths: dict[str, Any]) -> None:
+    click.echo(f"Config root:        {paths['config_root']}")
+    click.echo(f"Cache root:         {paths['cache_root']}")
+    click.echo(f"Hub log:            {paths['hub_log']}")
+    hub = paths["hub"]
+    click.echo(
+        f"Hub:                running at {hub['url']} (version {hub['version']})"
+        if hub
+        else "Hub:                not running"
+    )
 
 
 def _path_or_none(path: Path | None) -> str | None:
@@ -116,10 +198,20 @@ def _print_parent_workspace_skills_hint(
 
 
 @click.command()
+@directory_option(help="Project directory (defaults to current directory).")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON.")
-def cmd_info(as_json: bool) -> None:
+def cmd_info(directory: Path | None, as_json: bool) -> None:
     """Show project configuration, paths, and CLI version."""
-    installed_skills = get_installed_skills()
+    with preserve_cwd():
+        if directory is not None:
+            os.chdir(directory.resolve())
+        _run_info(as_json=as_json)
+
+
+def _run_info(*, as_json: bool) -> None:
+    # `npx skills list` takes about a second; hub children and CI set this to skip it.
+    skills_skipped = update_checks_disabled()
+    installed_skills = None if skills_skipped else get_installed_skills()
     project_root = find_project_root()
     # Only worth pointing at a parent's skills when none load here. Start at the
     # project root so skills installed there aren't reported as a parent's.
@@ -128,8 +220,9 @@ def cmd_info(as_json: bool) -> None:
         None if installed_skills else find_parent_workspace_skills(skills_target_dir)
     )
     os_info = platform.platform()
-    telemetry_enabled = _telemetry.is_telemetry_enabled()
+    telemetry_status = _telemetry.get_telemetry_status()
     extension_set = current_extension_set()
+    hub_paths = _hub_paths()
     if project_root is None:
         if as_json:
             payload: dict[str, Any] = {
@@ -142,15 +235,18 @@ def cmd_info(as_json: bool) -> None:
                 "extensions": extension_set.command_rows(),
                 "extension_conflicts": extension_set.conflict_rows(),
                 "extension_incompatible": extension_set.incompatible_rows(),
-                "telemetry_enabled": telemetry_enabled,
+                "telemetry_enabled": telemetry_status.enabled,
+                "telemetry_source": telemetry_status.source,
+                **hub_paths,
             }
             emit(payload)
         else:
             click.echo(f"CLI version:        {__version__}")
             click.echo(f"CLI install path:   {_CLI_INSTALL_PATH}")
             click.echo(f"OS info:            {os_info}")
-            click.echo(f"Telemetry:          {_telemetry_status(telemetry_enabled)}")
-            _print_installed_skills(installed_skills)
+            click.echo(f"Telemetry:          {_telemetry_status(telemetry_status)}")
+            _print_hub_paths(hub_paths)
+            _print_installed_skills(installed_skills, skills_skipped)
             _print_parent_workspace_skills_hint(parent_skills_dir, skills_target_dir)
             _print_extensions(extension_set)
             click.echo()
@@ -161,6 +257,7 @@ def cmd_info(as_json: bool) -> None:
 
     cfg = read_project_config(str(project_root))
     check_cli_version(cfg)
+    obs_summary = manifest_observability_summary(project_root, cfg)
 
     info = {
         "cli_version": __version__,
@@ -176,10 +273,13 @@ def cmd_info(as_json: bool) -> None:
         "agent_directory": cfg.agent_directory,
         "is_a2a": cfg.is_a2a,
         "region": cfg.region,
+        "observability": obs_summary,
         "extensions": extension_set.command_rows(),
         "extension_conflicts": extension_set.conflict_rows(),
         "extension_incompatible": extension_set.incompatible_rows(),
-        "telemetry_enabled": telemetry_enabled,
+        "telemetry_enabled": telemetry_status.enabled,
+        "telemetry_source": telemetry_status.source,
+        **hub_paths,
     }
 
     if as_json:
@@ -189,8 +289,9 @@ def cmd_info(as_json: bool) -> None:
     click.echo(f"CLI version:        {__version__}")
     click.echo(f"CLI install path:   {_CLI_INSTALL_PATH}")
     click.echo(f"OS info:            {os_info}")
-    click.echo(f"Telemetry:          {_telemetry_status(telemetry_enabled)}")
-    _print_installed_skills(installed_skills)
+    click.echo(f"Telemetry:          {_telemetry_status(telemetry_status)}")
+    _print_hub_paths(hub_paths)
+    _print_installed_skills(installed_skills, skills_skipped)
     _print_parent_workspace_skills_hint(parent_skills_dir, skills_target_dir)
     click.echo()
     click.echo(f"Project root:       {project_root}")
@@ -202,4 +303,5 @@ def cmd_info(as_json: bool) -> None:
     click.echo(f"Region:             {cfg.region}")
     if cfg.is_a2a:
         click.echo("A2A:                yes")
+    _print_observability(obs_summary)
     _print_extensions(extension_set)

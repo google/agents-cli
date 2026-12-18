@@ -16,4 +16,4 @@ This ADK Java project was scaffolded by agents-cli. The agent code lives in `{{c
 - API keys and secrets go in Secret Manager. Infrastructure goes in Terraform.
 - A Terraform 409 or "already exists" means `terraform import`, not a new resource.
 - `agents-cli <command> --help` is authoritative, and its last line names the source file that implements the command.
-- Run `agents-cli install` after changing dependencies, and `./gradlew test` before deploying.
+- Run `./gradlew testClasses` after changing dependencies, and `./gradlew test` before deploying.

@@ -47,7 +47,7 @@ To override the manifest, or to deploy without one (for example, from CI), pass 
 The deployment target is set when you create your project:
 
 ```bash
-agents-cli create my-agent -a adk_python -d cloud_run    # or agent_runtime, gke
+agents-cli create my-agent -t adk_python -d cloud_run    # or agent_runtime, gke
 ```
 
 To change the deployment target for an existing project, use `scaffold enhance`:
@@ -74,7 +74,7 @@ agents-cli deploy --status  # Check a pending --no-wait deployment
 
 ### Agent Runtime
 
-*Selected with `agents-cli create my-agent -a <template> -d agent_runtime`, or `create_params.deployment_target: agent_runtime` in `agents-cli-manifest.yaml`.*
+*Selected with `agents-cli create my-agent -t <template> -d agent_runtime`, or `create_params.deployment_target: agent_runtime` in `agents-cli-manifest.yaml`.*
 
 Agent Runtime is fully managed. You provide a `Dockerfile` (scaffolded for you), and Agent Runtime builds and runs the container. There is no cluster or service to operate. The LangChain and Claude templates are experimental on Agent Runtime and have limits, such as `publish gemini` being refused. See [First-party frameworks](extensions/first-party.md). Deploy with:
 
@@ -105,7 +105,7 @@ agents-cli deploy --status      # Check progress later
 
 ### Cloud Run
 
-*Selected with `agents-cli create my-agent -a <template> -d cloud_run`, or `create_params.deployment_target: cloud_run` in `agents-cli-manifest.yaml`.*
+*Selected with `agents-cli create my-agent -t <template> -d cloud_run`, or `create_params.deployment_target: cloud_run` in `agents-cli-manifest.yaml`.*
 
 Builds a container from source and deploys as a Cloud Run service:
 
@@ -130,13 +130,13 @@ The service is private by default. The deploy command always passes `--no-allow-
 New projects run the service as its own [Agent Identity](https://docs.cloud.google.com/gemini-enterprise-agent-platform/scale/runtime/agent-identity) principal, and `--service-account` is then ignored. Opt out at scaffold time with `--cloud-run-identity-default service_account`. A project created before Agent Identity became the default opts in with `--agent-identity` on the first deploy. You can't turn it off later without deleting the service. Grant secret access to the service account (`app_sa`) even then, because Cloud Run checks that account when it deploys.
 
 !!! tip
-    If you need Cloud Run features that `agents-cli` flags don't expose, use `--dry-run` (or `-n`) to print the full `gcloud` command. Then copy it and add the arguments you need.
+    If you need Cloud Run features that `agents-cli` flags don't expose, use `--dry-run` to print the full `gcloud` command. Then copy it and add the arguments you need.
 
     The dry run first runs read-only checks on Google Cloud. They run as your gcloud account, which the deploy uses, or as your Application Default Credentials when gcloud's token does not work for direct API calls. The output names the account. If it is not the account gcloud deploys as, failed checks only warn (⚠️). It still prints the command when a check fails (❌), but then exits with code 1.
 
 ### GKE
 
-*Selected with `agents-cli create my-agent -a <template> -d gke`, or `create_params.deployment_target: gke` in `agents-cli-manifest.yaml`.*
+*Selected with `agents-cli create my-agent -t <template> -d gke`, or `create_params.deployment_target: gke` in `agents-cli-manifest.yaml`.*
 
 Deploys to a GKE cluster using Terraform and kubectl:
 
@@ -147,7 +147,7 @@ agents-cli deploy --project my-gcp-project
 The deploy targets the cluster that Terraform creates, which has the same name as your agent project. To deploy to an existing cluster with a different name, add `--cluster-name CLUSTER_NAME`.
 
 !!! tip
-    Use `--dry-run` (or `-n`) to see the Terraform, Cloud Build and kubectl steps without running them. The dry run first runs read-only checks on Google Cloud: the APIs, the cluster and your IAM permissions.
+    Use `--dry-run` to see the Terraform, Cloud Build and kubectl steps without running them. The dry run first runs read-only checks on Google Cloud: the APIs, the cluster and your IAM permissions.
 
     - gcloud and kubectl steps are checked as your gcloud account. Terraform steps are checked as your Application Default Credentials.
     - kubectl is checked as your Application Default Credentials instead when `CLOUDSDK_CONTAINER_USE_APPLICATION_DEFAULT_CREDENTIALS` is true.

@@ -26,7 +26,7 @@ variable "project_id" {
 variable "region" {
   type        = string
   description = "Google Cloud region for resource deployment."
-  default     = "us-east1"
+  default     = "{{cookiecutter.default_region}}"
 }
 
 variable "telemetry_logs_filter" {
@@ -53,7 +53,6 @@ variable "app_sa_roles" {
     "roles/secretmanager.secretAccessor",
 {%- endif %}
 {%- if cookiecutter.bq_analytics %}
-    "roles/bigquery.dataOwner",
     "roles/bigquery.jobUser",
 {%- endif %}
   ]
@@ -88,7 +87,6 @@ variable "agent_identity_roles" {
     "roles/secretmanager.secretAccessor",
 {%- endif %}
 {%- if cookiecutter.bq_analytics %}
-    "roles/bigquery.dataOwner",
     "roles/bigquery.jobUser",
 {%- endif %}
   ]

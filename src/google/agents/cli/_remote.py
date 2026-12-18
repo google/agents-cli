@@ -38,6 +38,11 @@ from google.agents.cli.auth import get_access_token, get_id_token
 if TYPE_CHECKING:
     from a2a.types import AgentCard
 
+# A Google Cloud region is lowercase letters, digits and dashes. Anything else in
+# a record's region could turn the regional API host into another host.
+REGION_PATTERN = r"[a-z0-9-]+"
+# Cloud Run service names: the segment becomes part of an API path.
+CLOUD_RUN_SERVICE_PATTERN = r"[a-z][a-z0-9-]{0,62}"
 _AGENT_ENGINE_URL_FRAGMENT = "aiplatform.googleapis.com"
 _REASONING_ENGINE_PATH = "reasoningEngines"
 # A valid Agent Runtime host carries a location prefix: <location>-aiplatform.googleapis.com
@@ -174,30 +179,36 @@ def _parse_header(value: str) -> tuple[str, str]:
     return key.strip(), val.strip()
 
 
+class GoogleCloudCredentials:
+    """The caller's own Google Cloud sign-in: ADC first, then gcloud."""
+
+    def access_token(self) -> str:
+        return get_access_token()
+
+    def id_token(self, audience: str) -> str:
+        return get_id_token(audience)
+
+
 def build_remote_headers(
     custom_headers: tuple[str, ...], url: str = ""
 ) -> dict[str, str]:
     """Build headers for remote requests.
 
-    Auto-detects Google Cloud credentials unless the caller supplies
-    an ``Authorization`` header via ``--header``.
-
-    Uses an access token for ``*.googleapis.com`` hosts, an identity token
-    with the URL's origin as audience for other hosts, and no token for
-    loopback URLs.
+    Auto-detects Google Cloud credentials unless the caller supplies an
+    ``Authorization`` header via ``--header``. Uses an access token only for
+    ``https://<location>-aiplatform.googleapis.com``, an identity token with
+    the URL's origin as audience elsewhere, and no token for loopback URLs.
+    The rules live in ``_agent_transport.auth_headers``.
     """
+    # Imported here because _agent_transport imports this module.
+    from google.agents.cli._agent_transport import auth_headers
+
     headers: dict[str, str] = {"Content-Type": "application/json"}
     parsed = dict(_parse_header(h) for h in custom_headers)
 
-    if "Authorization" not in parsed and not _is_loopback_url(url):
+    if "Authorization" not in parsed:
         try:
-            parsed_url = urlparse(url)
-            if (parsed_url.hostname or "").endswith(".googleapis.com"):
-                token = get_access_token()
-            else:
-                audience = f"{parsed_url.scheme}://{parsed_url.netloc}"
-                token = get_id_token(audience)
-            headers["Authorization"] = f"Bearer {token}"
+            headers.update(auth_headers(url, GoogleCloudCredentials()))
         except Exception as exc:
             logging.warning("Could not obtain credentials: %s", exc)
 
@@ -205,7 +216,8 @@ def build_remote_headers(
     return headers
 
 
-def _is_loopback_url(url: str) -> bool:
+def is_loopback_url(url: str) -> bool:
+    """True for localhost, ``*.localhost`` and loopback or unspecified IPs."""
     host = urlparse(url).hostname or ""
     # *.localhost always resolves to loopback (RFC 6761).
     if host == "localhost" or host.endswith(".localhost"):
@@ -216,6 +228,9 @@ def _is_loopback_url(url: str) -> bool:
         return False
     # 0.0.0.0 / :: is what local servers print as their bind address.
     return ip.is_loopback or ip.is_unspecified
+
+
+_is_loopback_url = is_loopback_url
 
 
 def fetch_agent_card(

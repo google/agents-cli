@@ -27,6 +27,8 @@ import shutil
 
 import click
 
+from google.agents.cli._project import manifest_relpath_for_project
+
 from .remote_template import (
     ADK_RECIPE_DIRS,
     ADK_RECIPE_INDEX_URLS,
@@ -92,7 +94,11 @@ def record_migrated_base_template(project_dir: pathlib.Path, url: str) -> None:
     )
 
     if updated:
-        logging.warning("Updated base_template in agents-cli-manifest.yaml to %s.", url)
+        logging.warning(
+            "Updated base_template in %s to %s.",
+            manifest_relpath_for_project(project_dir),
+            url,
+        )
 
 
 def _resolve_recipe_url(agent_spec: str) -> str:

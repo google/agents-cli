@@ -19,13 +19,13 @@ my-agent/
 ├── build.gradle.kts / settings.gradle.kts
 ├── gradlew / gradlew.bat / gradle/wrapper/   // Gradle wrapper; keep
 ├── Dockerfile / Makefile / .env
-└── agents-cli-manifest.yaml
+└── .agents-cli/manifest.yaml
 ```
 
 Edit `Agent.java`. Keep `APP_NAME` and the `agentLoader()` bean: they serve `ROOT_AGENT` under the
 app name agents-cli calls (`create_params.app_name` in the manifest). `unit/AgentTest.java` calls
-`getWeather`, so rewrite it when you replace the sample tool; `agents-cli build` doesn't compile
-tests, but `agents-cli install` and `./gradlew test` do.
+`getWeather`, so rewrite it when you replace the sample tool; `./gradlew installDist` doesn't compile
+tests, but `./gradlew testClasses` and `./gradlew test` do.
 
 ## Tools
 
@@ -122,10 +122,10 @@ Needs a JDK 17 or later. The project ships the Gradle wrapper (`./gradlew`), whi
 Gradle version the project pins; don't use a `gradle` from `PATH`.
 
 ```bash
-agents-cli install                        # resolve dependencies
-agents-cli build                          # compile
+./gradlew testClasses                     # resolve dependencies
+./gradlew installDist                     # compile
 agents-cli run "Split 120 dollars between 4 people with an 18% tip"
-agents-cli lint                           # spotless (google-java-format)
+./gradlew spotlessCheck                   # spotless (google-java-format; spotlessApply formats)
 ./gradlew test                            # unit + e2e tests; export .env first or run make test
 ```
 

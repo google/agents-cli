@@ -39,7 +39,7 @@ def vendored_extensions_dir(scope_root: Path) -> Path:
     return scope_root / "extensions"
 
 
-def scope_root(scope: str) -> Path | None:
+def scope_root(scope: str, *, cwd: Path | None = None) -> Path | None:
     """Root for an install scope, or None for project scope outside a project.
 
     Returning None rather than raising leaves the wording of "you need a project"
@@ -47,29 +47,34 @@ def scope_root(scope: str) -> Path | None:
     """
     if scope == "user":
         return user_config_root()
-    return find_project_root(Path.cwd())
+    return find_project_root(cwd if cwd is not None else Path.cwd())
 
 
-def installed_scope_roots() -> Iterator[tuple[str, Path]]:
+def installed_scope_roots(*, cwd: Path | None = None) -> Iterator[tuple[str, Path]]:
     """Yield (scope, root) for each resolvable scope, project before user.
 
     Skips project scope when not inside a project, so callers can iterate both
     scopes without repeating the "resolve root, skip if no project" boilerplate.
     """
     for scope in ("project", "user"):
-        root = scope_root(scope)
+        root = scope_root(scope, cwd=cwd)
         if root is not None:
             yield scope, root
 
 
-def git_cache_root() -> Path:
-    """Return the shared git cache root directory."""
-    # Local (LOCALAPPDATA), not Roaming: re-clonable, and not worth syncing.
+def user_cache_root() -> Path:
+    """Return the folder for data that can be fetched again."""
+    # Local (LOCALAPPDATA), not Roaming: re-fetchable, and not worth syncing.
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA")
         root = Path(base) if base else Path.home() / "AppData" / "Local"
-        return root / "agents-cli" / "git"
-    return Path.home() / ".cache" / "agents-cli" / "git"
+        return root / "agents-cli"
+    return Path.home() / ".cache" / "agents-cli"
+
+
+def git_cache_root() -> Path:
+    """Return the shared git cache root directory."""
+    return user_cache_root() / "git"
 
 
 def git_cache_dir_name(identity: str, url: str | None) -> str:

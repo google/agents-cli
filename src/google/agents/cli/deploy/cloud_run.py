@@ -22,8 +22,9 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import backoff
 import click
@@ -35,6 +36,7 @@ from google.agents.cli._gcp_project import (
     get_gcp_project_ancestors,
     get_gcp_project_number,
 )
+from google.agents.cli._json_output import OutputMode, event_log_stream, output_mode
 from google.agents.cli._project import (
     ProjectConfig,
     find_project_root,
@@ -50,6 +52,10 @@ from google.agents.cli.deploy._agent_identity import (
     grant_secret_access_to_principal,
     should_use_agent_identity,
 )
+from google.agents.cli.deploy._bare_adk import (
+    is_bare_python_adk_dir,
+    stage_bare_adk_build_context,
+)
 from google.agents.cli.deploy._cloud_run_validation import validate_cloud_run_deployment
 from google.agents.cli.deploy._utils import (
     KeyValueChanges,
@@ -62,7 +68,11 @@ from google.agents.cli.deploy._utils import (
     redact_command,
     secret_resource_name,
 )
+from google.agents.cli.deploy.agent_runtime import _packaged_files
 from google.agents.cli.scaffold.utils.language import get_project_version
+
+if TYPE_CHECKING:
+    from subprocess import Popen
 
 # gcloud names the org policy constraint a rejected deploy violated.
 _CONSTRAINT_RE = re.compile(r"constraints/([\w.]+)")
@@ -98,6 +108,18 @@ _CLOUD_RUN_DEPLOY_BACKOFF_MAX_VALUE = 30
 
 # The first version of Agents CLI that supports Agent Identity in Cloud Run deployments.
 _CLOUD_RUN_AGENT_IDENTITY_VERSION = "1.13.0"
+# How long gcloud gets to exit after SIGTERM when the deploy is cancelled.
+_GCLOUD_STOP_TIMEOUT = 5
+_UNSET_PROJECT_NUMBER: object = object()
+
+
+@dataclass(frozen=True)
+class CloudRunStatus:
+    """What `deploy --status` found for a Cloud Run service."""
+
+    ready: bool
+    url: str | None
+    reason: str | None
 
 
 class _TransientCloudRunDeployError(click.ClickException):
@@ -127,11 +149,20 @@ def deploy_cloud_run(
     label_changes: KeyValueChanges,
     no_wait: bool,
     dry_run: bool,
-) -> None:
-    """Deploy with ``gcloud run deploy``, or print the command on dry run."""
+    project_number: str | object | None = _UNSET_PROJECT_NUMBER,
+) -> str | None:
+    """Deploy with ``gcloud run deploy``, or print the command on dry run.
+
+    Returns the service's URL when it is known.
+    """
     _tools.require_tool("gcloud")
 
-    project_number = get_gcp_project_number(project)
+    resolved_project_number = (
+        get_gcp_project_number(project)
+        if project_number is _UNSET_PROJECT_NUMBER
+        else (project_number if isinstance(project_number, str) else None)
+    )
+    project_number = resolved_project_number
 
     env_var_map = _cloud_run_env_vars(
         project=project,
@@ -140,6 +171,14 @@ def deploy_cloud_run(
         service_name=service_name,
         env_vars=env_var_changes.updates,
     )
+    if (
+        image is None
+        and is_bare_python_adk_dir(Path.cwd())
+        and "GOOGLE_API_KEY" not in env_var_map
+    ):
+        env_var_map.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "true")
+        env_var_map.setdefault("GOOGLE_CLOUD_PROJECT", project)
+        env_var_map.setdefault("GOOGLE_CLOUD_LOCATION", "global")
     secret_args = _cloud_run_secret_args(secret_changes, env_var_map)
     dry_run_validation_report, service_exists = None, None
     already_agent_identity = False
@@ -210,9 +249,16 @@ def deploy_cloud_run(
         image=image,
         agent_identity=bool(agent_identity),
     )
+    enforce_private = _needs_no_allow_unauthenticated(
+        creating=creating or dry_run,
+        project=project,
+        region=region,
+        service=service_name,
+    )
     args.extend(_cloud_run_shape_args(shape, creating=creating))
     args.extend(
         _cloud_run_service_args(
+            enforce_private=enforce_private,
             timeout=timeout,
             ingress=ingress,
             port=port,
@@ -237,6 +283,7 @@ def deploy_cloud_run(
         for part in (flag, ",".join(f"{key}=***" for key in values))
     ]
     display_cmd = redact_command([*args, *masked_env_vars])
+    service_url = env_var_map.get("APP_URL")
     agent_identity_roles = _cloud_run_agent_identity_roles(cfg.session_type)
     if dry_run_validation_report is not None:
         _print_cloud_run_plan(display_cmd, service_exists=service_exists, region=region)
@@ -252,7 +299,7 @@ def deploy_cloud_run(
                 only_missing=already_agent_identity,
             )
         dry_run_validation_report.raise_if_failed()
-        return
+        return service_url
 
     agent_identity_principal = None
     if agent_identity or already_agent_identity:
@@ -328,20 +375,41 @@ def deploy_cloud_run(
         (existing_service or {}).get("ingress", "")
     )
     with _gcloud_flags_file(env_var_flags) as flags_file_args:
-        _run_cloud_run_deploy_with_retry(
-            [*args, *flags_file_args], project=project, ingress=effective_ingress
-        )
+        deploy_args = [*args, *flags_file_args]
+        if image is None and is_bare_python_adk_dir(Path.cwd()):
+            click.echo(
+                "📦 No Dockerfile found; staging a temporary ADK container build context..."
+            )
+            with tempfile.TemporaryDirectory(prefix="acc-bare-adk-") as tmp_dir:
+                staging_dir = Path(tmp_dir)
+                stage_bare_adk_build_context(
+                    Path.cwd(), staging_dir, _packaged_files(Path.cwd())
+                )
+                with contextlib.chdir(staging_dir):
+                    _run_cloud_run_deploy_with_retry(
+                        deploy_args, project=project, ingress=effective_ingress
+                    )
+        else:
+            _run_cloud_run_deploy_with_retry(
+                deploy_args, project=project, ingress=effective_ingress
+            )
 
     if not no_wait:
         _print_cloud_run_next_steps(
             service_name=service_name,
             region=region,
             project=project,
-            service_url=env_var_map.get("APP_URL"),
+            service_url=service_url,
             agent_identity_principal=agent_identity_principal,
             is_a2a=cfg.is_a2a,
             ingress=effective_ingress,
         )
+    return service_url
+
+
+def cloud_run_resource(project: str, region: str, service_name: str) -> str:
+    """The service's resource name, as the catalog record and `deploy --json` give it."""
+    return f"projects/{project}/locations/{region}/services/{service_name}"
 
 
 def _warn_if_terraform_predates_agent_identity(cfg: ProjectConfig) -> None:
@@ -359,7 +427,7 @@ def check_cloud_run_status(
     project: str,
     region: str,
     service_name: str,
-) -> None:
+) -> CloudRunStatus:
     """Check the status of the Cloud Run service."""
     _tools.require_tool("gcloud")
     args = [
@@ -387,9 +455,9 @@ def check_cloud_run_status(
     ready = any(
         c.get("type") == "Ready" and c.get("status") == "True" for c in conditions
     )
+    url = svc.get("status", {}).get("url") or None
 
     if ready:
-        url = svc.get("status", {}).get("url", "")
         click.echo(f"✅ Cloud Run service '{service_name}' is ready.")
         if url:
             click.echo(f"   URL: {url}")
@@ -403,15 +471,16 @@ def check_cloud_run_status(
         )
         if principal:
             click.echo(f"   Agent Identity principal: {principal}")
-    else:
-        reason = ""
-        for c in conditions:
-            if c.get("type") == "Ready":
-                reason = c.get("message", "")
-                break
-        click.echo(f"⏳ Cloud Run service '{service_name}' is not yet ready.")
-        if reason:
-            click.echo(f"   Reason: {reason}")
+        return CloudRunStatus(ready=True, url=url, reason=None)
+    reason = ""
+    for c in conditions:
+        if c.get("type") == "Ready":
+            reason = c.get("message", "")
+            break
+    click.echo(f"⏳ Cloud Run service '{service_name}' is not yet ready.")
+    if reason:
+        click.echo(f"   Reason: {reason}")
+    return CloudRunStatus(ready=False, url=url, reason=reason or None)
 
 
 def _get_agent_identity_principal(
@@ -594,8 +663,67 @@ def _cloud_run_shape_args(shape: MachineShape, *, creating: bool) -> list[str]:
     return args
 
 
+_PUBLIC_INVOKER_MEMBERS = frozenset({"allUsers", "allAuthenticatedUsers"})
+
+
+def _needs_no_allow_unauthenticated(
+    *, creating: bool, project: str, region: str, service: str
+) -> bool:
+    """Whether to pass ``--no-allow-unauthenticated`` to ``gcloud run deploy``.
+
+    Always True on create. On update, reads the service's IAM policy (covered
+    by ``roles/run.developer``) and returns True if ``allUsers`` or
+    ``allAuthenticatedUsers`` holds ``roles/run.invoker`` or the read fails
+    (fail closed). When the service is already private, returns False so
+    ``gcloud`` skips ``run.services.setIamPolicy`` (which needs ``roles/run.admin``).
+    """
+    if creating or not region:
+        return True
+    url = (
+        f"https://{region}-run.googleapis.com/v2/projects/{project}"
+        f"/locations/{region}/services/{service}:getIamPolicy"
+    )
+    try:
+        resp = requests.get(
+            url, headers={"Authorization": f"Bearer {get_access_token()}"}, timeout=30
+        )
+        if resp.status_code != 200:
+            logging.debug(
+                "Could not read Cloud Run IAM policy (HTTP %s); passing --no-allow-unauthenticated",
+                resp.status_code,
+            )
+            return True
+        policy = resp.json()
+    except Exception as exc:
+        logging.debug(
+            "Could not read Cloud Run IAM policy (%s); passing --no-allow-unauthenticated",
+            exc,
+        )
+        return True
+
+    if not isinstance(policy, dict):
+        return True
+    bindings = policy.get("bindings")
+    if bindings is None:
+        return False
+    if not isinstance(bindings, list):
+        return True
+    for binding in bindings:
+        if not isinstance(binding, dict):
+            continue
+        if binding.get("role") != "roles/run.invoker":
+            continue
+        members = binding.get("members")
+        if isinstance(members, list) and any(
+            m in _PUBLIC_INVOKER_MEMBERS for m in members
+        ):
+            return True
+    return False
+
+
 def _cloud_run_service_args(
     *,
+    enforce_private: bool,
     timeout: int | None,
     ingress: str | None,
     port: int | None,
@@ -604,7 +732,8 @@ def _cloud_run_service_args(
     agent_identity: bool,
 ) -> list[str]:
     """Access, networking, and identity flags for ``gcloud run deploy``."""
-    args = ["--no-allow-unauthenticated", "--no-cpu-throttling"]
+    args = ["--no-allow-unauthenticated"] if enforce_private else []
+    args.append("--no-cpu-throttling")
     if timeout is not None:
         args.extend(["--timeout", str(timeout)])
     if ingress:
@@ -638,10 +767,14 @@ def _cloud_run_env_vars(
         env_var_map["AGENT_VERSION"] = get_project_version(project_root)
     # Fail closed: ADK defaults content-in-spans to true; keep it off for bare deploys.
     env_var_map.setdefault("ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", "false")
+    # Cloud Run's GFE rate-limits trace sampling (~0.1 req/s), so pre-flight probes
+    # consume the sampled token and POST /run_sse arrives unsampled (o=0). Override
+    # OTel's default ParentBased(ALWAYS_ON) sampler so agent turns are still traced.
+    env_var_map.setdefault("OTEL_TRACES_SAMPLER", "always_on")
 
     # Set APP_URL so the service knows its own URL (used by A2A agent cards, etc.)
     if "APP_URL" not in env_var_map:
-        app_url = _cloud_run_app_url(
+        app_url = cloud_run_app_url(
             project=project,
             project_number=project_number,
             region=region,
@@ -652,17 +785,160 @@ def _cloud_run_env_vars(
     return env_var_map
 
 
-def _cloud_run_app_url(
-    *, project: str, project_number: str | None, region: str, service_name: str
+def live_cloud_run_service(project: str, region: str, service_name: str) -> dict | None:
+    """The deployed service from the Cloud Run Admin API; None only when it is a 404.
+
+    Any other failure raises, so a caller never mistakes "could not tell" for "new".
+    """
+    resp = requests.get(
+        cloud_run_service_url(project=project, region=region, service=service_name),
+        headers={"Authorization": f"Bearer {get_access_token()}"},
+        timeout=30,
+    )
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
+def service_env_vars(service: dict) -> dict[str, str]:
+    """Plain env vars in a Cloud Run service document."""
+    containers = service.get("template", {}).get("containers", [])
+    return {
+        e["name"]: e["value"]
+        for c in containers
+        for e in c.get("env", [])
+        if "name" in e and "value" in e
+    }
+
+
+def _resolve_cloud_run_agent_identity_principal(
+    *,
+    service: dict | None,
+    project: str,
+    region: str,
+    service_name: str,
+) -> str | None:
+    revision = (service or {}).get("latestReadyRevision", "")
+    if revision:
+        principal = _get_agent_identity_principal(
+            project=project,
+            region=region,
+            service=service_name,
+            revision=revision.rpartition("/")[2],
+        )
+        if principal:
+            return principal
+    return _build_agent_identity_principal(
+        project=project,
+        project_number=get_gcp_project_number(project),
+        region=region,
+        service=service_name,
+    )
+
+
+def service_runtime_account(service: dict, project: str) -> str | None:
+    """The IAM identity a service document runs as; the default compute account if unset.
+
+    Returns an Agent Identity ``principal://...`` when the service uses Agent
+    Identity, else its configured service account, else the default compute
+    service account. None when the project number cannot be told.
+    """
+    if cloud_run_has_agent_identity(service):
+        parts = str(service.get("name", "")).split("/")
+        if len(parts) >= 6 and parts[2] == "locations" and parts[4] == "services":
+            return _resolve_cloud_run_agent_identity_principal(
+                service=service,
+                project=project,
+                region=parts[3],
+                service_name=parts[5],
+            )
+        return None
+    if account := service.get("template", {}).get("serviceAccount"):
+        return str(account)
+    number = get_gcp_project_number(project)
+    return f"{number}-compute@developer.gserviceaccount.com" if number else None
+
+
+def cloud_run_service_env(
+    *, project: str, region: str, service_name: str
+) -> dict[str, str]:
+    """Plain env vars of the deployed service; {} only when the service is new.
+
+    Raises when the lookup fails, so a deploy never repoints on a guess.
+    """
+    return service_env_vars(live_cloud_run_service(project, region, service_name) or {})
+
+
+def cloud_run_runtime_account(
+    *,
+    project: str,
+    region: str,
+    service_name: str,
+    service_account: str | None,
+    agent_identity: bool | None = None,
+    identity_default: str | None = None,
+) -> str | None:
+    """The identity a Cloud Run service runs as, or None when it cannot be told.
+
+    Returns the Agent Identity principal when Agent Identity is enabled (or the
+    service already runs with it); otherwise ``service_account`` if passed, else
+    the deployed service's own service account, else the default compute account.
+    """
+    if service_account and (
+        agent_identity is False or (agent_identity is None and not identity_default)
+    ):
+        return service_account
+    try:
+        service = live_cloud_run_service(project, region, service_name)
+        creating = service is None
+        already_agent_identity = cloud_run_has_agent_identity(service)
+        use_agent_identity = should_use_agent_identity(
+            agent_identity_flag=agent_identity,
+            identity_default=identity_default or "",
+            is_update=not creating,
+        )
+        if use_agent_identity or already_agent_identity:
+            return _resolve_cloud_run_agent_identity_principal(
+                service=service,
+                project=project,
+                region=region,
+                service_name=service_name,
+            )
+        if service_account:
+            return service_account
+        return service_runtime_account(service or {}, project)
+    except Exception as e:  # a lookup failure only means the grant is reported as skipped
+        logging.warning("Could not read the service account of %s: %s", service_name, e)
+        return None
+
+
+def cloud_run_app_url(
+    *,
+    project: str,
+    region: str,
+    service_name: str,
+    project_number: str | object | None = _UNSET_PROJECT_NUMBER,
+    project_number_out: list[str | None] | None = None,
 ) -> str | None:
     """The service's deterministic ``run.app`` URL, or None if unresolvable."""
-    if not project_number:
+    resolved_number = (
+        get_gcp_project_number(project)
+        if project_number is _UNSET_PROJECT_NUMBER
+        else project_number
+    )
+    normalized = (
+        resolved_number if isinstance(resolved_number, str) and resolved_number else None
+    )
+    if project_number_out is not None:
+        project_number_out.append(normalized)
+    if normalized is None:
         logging.warning(
             "Could not determine the project number of %s — skipping APP_URL injection.",
             project,
         )
         return None
-    return f"https://{service_name}-{project_number}.{region}.run.app"
+    return f"https://{service_name}-{normalized}.{region}.run.app"
 
 
 def _cloud_run_env_var_args(
@@ -851,26 +1127,36 @@ def _run_cloud_run_deploy_with_retry(
 ) -> None:
     """Run ``gcloud run deploy``, streaming output, retrying transient IAM errors.
 
-    Streams stderr to the terminal in real time (char by char, since gcloud
-    renders progress with carriage returns rather than newlines) while capturing
-    it for error classification. Raises:
+    Streams stderr in real time (char by char, since gcloud renders progress
+    with carriage returns rather than newlines) while capturing it for error
+    classification: to the terminal, or as `log` events with --events jsonl.
+    gcloud is stopped if the deploy is cancelled. Raises:
       * ``_TransientCloudRunDeployError`` for cross-project IAM propagation
         failures, which backoff retries.
       * ``click.ClickException`` for all other failures, which fail fast.
     """
     process = popen_resolved(args, stderr=subprocess.PIPE, text=True)
+    sink = (
+        event_log_stream("gcloud") if output_mode() is OutputMode.EVENTS else sys.stderr
+    )
 
     assert process.stderr is not None
     stderr_chars = []
-    while True:
-        char = process.stderr.read(1)
-        if not char:
-            break
-        sys.stderr.write(char)
-        sys.stderr.flush()
-        stderr_chars.append(char)
-
-    process.wait()
+    finished = False
+    try:
+        while True:
+            char = process.stderr.read(1)
+            if not char:
+                break
+            sink.write(char)
+            sink.flush()
+            stderr_chars.append(char)
+        process.wait()
+        finished = True
+    finally:
+        # Cancelled or failed mid-read: gcloud must not outlive the deploy.
+        if not finished:
+            _stop_gcloud(process)
 
     if process.returncode == 0:
         return
@@ -902,6 +1188,17 @@ def _run_cloud_run_deploy_with_retry(
     raise click.ClickException(
         f"Cloud Run deployment failed (exit code {process.returncode})"
     )
+
+
+def _stop_gcloud(process: "Popen[str]") -> None:
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=_GCLOUD_STOP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def _ingress_policy_hint(ingress: str | None) -> str:

@@ -33,7 +33,7 @@ from google.agents.cli._runner import run_resolved
 # Only a full 40-char SHA is unambiguous. A short/partial hex string could
 # instead be a branch or tag named like hex (e.g. "cafe123").
 _COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
-_RELEASE_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+_RELEASE_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:(?P<pre>a|b|rc)[0-9]+)?")
 # scp-style, as offered by most hosts' "clone with SSH" button: git@host:org/repo.
 GIT_SCP_RE = re.compile(r"^[A-Za-z0-9._-]+@(?P<host>[A-Za-z0-9._-]+):(?P<path>.+)$")
 
@@ -53,7 +53,7 @@ def is_commit_sha(value: str) -> bool:
 
 
 def is_release_tag(ref: str | None) -> bool:
-    """True for an exact ``vX.Y.Z`` release tag."""
+    """True for an exact ``vX.Y.Z`` or ``vX.Y.Z{a|b|rc}N`` release tag."""
     return ref is not None and _RELEASE_TAG_RE.fullmatch(ref) is not None
 
 
@@ -131,15 +131,21 @@ def parse_ls_remote_ref(
     return None
 
 
-def parse_ls_remote_release_tags(stdout: str) -> list[str]:
-    """Return ``vX.Y.Z`` tag names from ``git ls-remote --tags`` output."""
+def parse_ls_remote_release_tags(
+    stdout: str, *, include_prereleases: bool = False
+) -> list[str]:
+    """Return ``vX.Y.Z`` tag names from ``git ls-remote --tags`` output.
+
+    Set ``include_prereleases=True`` to include ``vX.Y.Z{a|b|rc}N`` tags.
+    """
     tags: list[str] = []
     for line in stdout.splitlines():
         _, sep, name = line.partition("\t")
         if not sep or not name.startswith("refs/tags/"):
             continue
         tag = name.removeprefix("refs/tags/")
-        if is_release_tag(tag):
+        match = _RELEASE_TAG_RE.fullmatch(tag)
+        if match is not None and (include_prereleases or match.group("pre") is None):
             tags.append(tag)
     return tags
 

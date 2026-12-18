@@ -91,6 +91,8 @@ jobs:
           {%- endif %}
             --project {% raw %}${{ vars.PROD_PROJECT_ID }}{% endraw %} \
             --region {% raw %}${{ vars.REGION }}{% endraw %} \
+            --environment prod \
+            --service-name {% raw %}${{ vars.SERVICE_NAME_PROD || '{% endraw %}{{ cookiecutter.project_name | replace('_', '-') }}{% raw %}' }}{% endraw %} \
             --image {% raw %}${{ vars.REGION }}{% endraw %}-docker.pkg.dev/{% raw %}${{ vars.CICD_PROJECT_ID }}{% endraw %}/{% raw %}${{ vars.ARTIFACT_REGISTRY_REPO_NAME }}{% endraw %}/{% raw %}${{ vars.CONTAINER_NAME }}{% endraw %}:{% raw %}${{ github.sha }}{% endraw %} \
             --update-env-vars="OTEL_RESOURCE_ATTRIBUTES=service.version={% raw %}${{ github.sha }}{% endraw %}"
 {%- elif cookiecutter.deployment_target == 'gke' %}

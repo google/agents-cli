@@ -259,7 +259,7 @@ def merge_module(
 
 
 def tidy(project_dir: pathlib.Path) -> None:
-    hint = "Run `agents-cli install` in the project before building or deploying it."
+    hint = "Run `go mod tidy` in the project before building or deploying it."
     try:
         result = run(
             get_language_config("go")["lock_command"], cwd=project_dir, check=False
@@ -395,7 +395,7 @@ def _merge_requirements(
     except DependencyReadError as e:
         logging.warning(
             "Could not add %s's go.mod requirements to the project: %s. Install Go "
-            "and run `agents-cli install` in the project to resolve them.",
+            "and run `go mod tidy` in the project to resolve them.",
             template_name,
             e,
         )

@@ -42,7 +42,7 @@ object Agent {
     @JvmField
     val rootAgent =
         LlmAgent(
-            // Keep in sync with agents-cli-manifest.yaml: agents-cli derives this name
+            // Keep in sync with .agents-cli/manifest.yaml: agents-cli derives this name
             // from the project `name:` recorded there, and telemetry reports it as
             // gen_ai.agent.name. Renaming the agent only here makes the two disagree,
             // and anything selecting traces by name stops finding this agent's.

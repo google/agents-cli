@@ -37,7 +37,7 @@ my-agent/
 ├── README.md
 ├── .env                          # Environment variables (project ID, location)
 ├── .env.example
-└── uv.lock                       # Locked dependency versions (written by agents-cli install)
+└── uv.lock                       # Locked dependency versions (written by uv sync / uv lock)
 ```
 
 ---
@@ -123,7 +123,7 @@ create_params:
 ```
 
 - **`agent_directory`** tells `agents-cli` commands where your agent code is. It defaults to `app` and can be nested, such as `src/my_agent`. Set it at scaffold time with `--agent-directory`.
-- **`language`** tells the dev commands (`playground`, `run`, `lint`, `install`) which toolchain to use.
+- **`language`** tells the dev commands (`ui`, `playground`, `run`, `lint`, `install`, `build`) which toolchain to use.
 - **`create_params`** records how the project was created. The `agents-cli scaffold upgrade` command uses it to preserve your configuration.
 
 For an ADK project agents-cli did not create, `agents-cli scaffold enhance --from-adk-project` writes this file from what it detects (name, language, agent directory, root agent name) without rendering a template or adding deployment files. Preview with `--dry-run`; pass `--name` or `--agent-directory` when detection is wrong.
@@ -196,7 +196,7 @@ agents-cli scaffold enhance --deployment-target cloud_run --dry-run
 
 ## Go projects
 
-A project made with `--agent adk_go` has the same manifest, guidance file, and deployment directories, a `.env` that sets `GOOGLE_GENAI_USE_VERTEXAI` instead of `GOOGLE_GENAI_USE_ENTERPRISE`, with Go sources in place of the Python ones:
+A project made with `--template adk_go` has the same manifest, guidance file, and deployment directories, a `.env` that sets `GOOGLE_GENAI_USE_VERTEXAI` instead of `GOOGLE_GENAI_USE_ENTERPRISE`, with Go sources in place of the Python ones:
 
 ```
 my-agent/

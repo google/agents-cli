@@ -101,7 +101,7 @@ def agent_runtime_location() -> str:
     location = os.environ.get("GOOGLE_CLOUD_LOCATION")
     if location and location != "global":
         return location
-    return "us-east1"
+    return "{{cookiecutter.default_region}}"
 {%- else %}
     if uri := os.environ.get("SESSION_SERVICE_URI"):
         return create_session_service_from_options(

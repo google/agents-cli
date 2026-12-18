@@ -14,7 +14,11 @@
 
 output "telemetry_dataset_id" {
   description = "BigQuery dataset ID for telemetry data"
+{%- if cookiecutter.bq_analytics %}
+  value       = local.telemetry_dataset_ids
+{%- else %}
   value       = { for k, v in google_bigquery_dataset.telemetry_dataset : k => v.dataset_id }
+{%- endif %}
 }
 
 output "telemetry_bigquery_connection_id" {

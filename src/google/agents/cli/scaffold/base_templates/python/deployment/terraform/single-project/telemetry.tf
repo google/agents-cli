@@ -12,6 +12,224 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+{%- if cookiecutter.bq_analytics %}
+{%- set ds_id = "local.telemetry_dataset_id" %}
+{%- set ds_dep = "terraform_data.telemetry_ready" %}
+{%- else %}
+{%- set ds_id = "google_bigquery_dataset.telemetry_dataset.dataset_id" %}
+{%- set ds_dep = "google_bigquery_dataset.telemetry_dataset" %}
+{%- endif %}
+
+{%- if cookiecutter.bq_analytics %}
+
+# ====================================================================
+# Trajectory objects (BigQuery Agent Analytics)
+# ====================================================================
+#
+# The dataset, `agent_events` and the `trajectory_summaries` view are created with the
+# same SQL `agents-cli deploy` runs (the files in the app's bq_analytics folder), as
+# idempotent DDL jobs: `CREATE ... IF NOT EXISTS`. A dataset made first by `agents-cli
+# deploy`, `hub add` or `agents-cli telemetry setup` is kept as it is, so `terraform
+# apply` works in either order with no `terraform import`. The cost: Terraform does
+# not own the dataset, so `terraform destroy` leaves it (and its data) in place.
+# Nothing here changes an object that exists: new SQL, a new location or a retention
+# value reach only a new dataset or table (the jobs re-run and report success).
+# BigQuery drops job history after 6 months; a job re-run then is harmless.
+
+variable "telemetry_dataset_name" {
+  description = "Dataset id for telemetry. null derives it from project_name with the rule `agents-cli deploy` uses; set it when you deployed with a different --service-name, or to the old name when upgrading a project whose name starts with a digit or has a dash at either end."
+  type        = string
+  default     = null
+}
+
+variable "telemetry_partition_expiration_days" {
+  description = "Default partition expiration in days for tables created in a new telemetry dataset. null keeps data forever. Ignored when the dataset already exists: use `bq update` on agent_events instead."
+  type        = number
+  default     = null
+}
+
+# Same rule as dataset_name() in agents-cli: non-word characters become `_`, outer `_`
+# go, a leading digit gets `a_`.
+# dataset-name-rule begin
+locals {
+  telemetry_dataset_slug = trim(replace(var.project_name, "/[^a-zA-Z0-9_]/", "_"), "_")
+  telemetry_dataset_base = local.telemetry_dataset_slug == "" ? "agent" : local.telemetry_dataset_slug
+  telemetry_dataset_name = coalesce(
+    var.telemetry_dataset_name,
+    "${can(regex("^[0-9]", local.telemetry_dataset_base)) ? "a_" : ""}${local.telemetry_dataset_base}_telemetry"
+  )
+}
+# dataset-name-rule end
+
+locals {
+  telemetry_sql_dir      = "${path.module}/../../../{{cookiecutter.agent_directory}}/app_utils/bq_analytics"
+  telemetry_dataset_options = join(", ", compact([
+    "location = \"${var.region}\"",
+    "description = \"GenAI telemetry and agent trajectories\"",
+    var.telemetry_partition_expiration_days == null ? "" : "default_partition_expiration_days = ${var.telemetry_partition_expiration_days}",
+  ]))
+  telemetry_sql = {
+    dataset = "CREATE SCHEMA IF NOT EXISTS `${var.project_id}.${local.telemetry_dataset_name}` OPTIONS (${local.telemetry_dataset_options})"
+    events = templatefile("${local.telemetry_sql_dir}/agent_events.sql", {
+      project_id = var.project_id
+      dataset_id = local.telemetry_dataset_name
+    })
+    atif_view = templatefile("${local.telemetry_sql_dir}/atif_events.sql", {
+      project_id = var.project_id
+      dataset_id = local.telemetry_dataset_name
+    })
+    view = templatefile("${local.telemetry_sql_dir}/trajectory_summaries.sql", {
+      project_id = var.project_id
+      dataset_id = local.telemetry_dataset_name
+    })
+  }
+}
+
+# A job id can be used once, so a new random suffix keeps an apply from a fresh state
+# (the old one lost) from failing on an id that ran before. The keepers re-run a job
+# only when its SQL changes.
+resource "random_id" "telemetry_job" {
+  byte_length = 4
+  keepers = {
+    dataset   = sha256(local.telemetry_sql.dataset)
+    events    = sha256(local.telemetry_sql.events)
+    atif_view = sha256(local.telemetry_sql.atif_view)
+    view      = sha256(local.telemetry_sql.view)
+  }
+}
+
+resource "google_bigquery_job" "telemetry_dataset" {
+  project  = var.project_id
+  location = var.region
+  job_id   = "${var.project_name}-telemetry-dataset-${substr(random_id.telemetry_job.keepers.dataset, 0, 8)}-${random_id.telemetry_job.hex}"
+
+  query {
+    query              = local.telemetry_sql.dataset
+    use_legacy_sql     = false
+    create_disposition = ""
+    write_disposition  = ""
+  }
+
+  depends_on = [google_project_service.services]
+
+  # A failed DDL job still creates the job resource, so check its result here. A wrong
+  # location is the usual cause: `CREATE SCHEMA IF NOT EXISTS` is then a silent no-op.
+  lifecycle {
+    postcondition {
+      condition     = length(self.status[0].error_result) == 0
+      error_message = "BigQuery DDL failed: ${jsonencode(self.status[0].error_result)}. Fix the cause (for example the existing dataset's location differs from var.region), then run: terraform apply -replace=random_id.telemetry_job"
+    }
+  }
+}
+
+resource "google_bigquery_job" "telemetry_agent_events" {
+  project  = var.project_id
+  location = var.region
+  job_id   = "${var.project_name}-telemetry-events-${substr(random_id.telemetry_job.keepers.events, 0, 8)}-${random_id.telemetry_job.hex}"
+
+  query {
+    query              = local.telemetry_sql.events
+    use_legacy_sql     = false
+    create_disposition = ""
+    write_disposition  = ""
+  }
+
+  depends_on = [google_bigquery_job.telemetry_dataset]
+
+  # A failed DDL job still creates the job resource, so check its result here. A wrong
+  # location is the usual cause: `CREATE SCHEMA IF NOT EXISTS` is then a silent no-op.
+  lifecycle {
+    postcondition {
+      condition     = length(self.status[0].error_result) == 0
+      error_message = "BigQuery DDL failed: ${jsonencode(self.status[0].error_result)}. Fix the cause (for example the existing dataset's location differs from var.region), then run: terraform apply -replace=random_id.telemetry_job"
+    }
+  }
+}
+
+resource "google_bigquery_job" "telemetry_atif_events" {
+  project  = var.project_id
+  location = var.region
+  job_id   = "${var.project_name}-telemetry-atif-${substr(random_id.telemetry_job.keepers.atif_view, 0, 8)}-${random_id.telemetry_job.hex}"
+
+  query {
+    query              = local.telemetry_sql.atif_view
+    use_legacy_sql     = false
+    create_disposition = ""
+    write_disposition  = ""
+  }
+
+  depends_on = [google_bigquery_job.telemetry_agent_events]
+
+  # A failed DDL job still creates the job resource, so check its result here. A wrong
+  # location is the usual cause: `CREATE SCHEMA IF NOT EXISTS` is then a silent no-op.
+  lifecycle {
+    postcondition {
+      condition     = length(self.status[0].error_result) == 0
+      error_message = "BigQuery DDL failed: ${jsonencode(self.status[0].error_result)}. Fix the cause (for example the existing dataset's location differs from var.region), then run: terraform apply -replace=random_id.telemetry_job"
+    }
+  }
+}
+
+resource "google_bigquery_job" "telemetry_trajectory_summaries" {
+  project  = var.project_id
+  location = var.region
+  job_id   = "${var.project_name}-telemetry-view-${substr(random_id.telemetry_job.keepers.view, 0, 8)}-${random_id.telemetry_job.hex}"
+
+  query {
+    query              = local.telemetry_sql.view
+    use_legacy_sql     = false
+    create_disposition = ""
+    write_disposition  = ""
+  }
+
+  depends_on = [google_bigquery_job.telemetry_atif_events]
+
+  # A failed DDL job still creates the job resource, so check its result here. A wrong
+  # location is the usual cause: `CREATE SCHEMA IF NOT EXISTS` is then a silent no-op.
+  lifecycle {
+    postcondition {
+      condition     = length(self.status[0].error_result) == 0
+      error_message = "BigQuery DDL failed: ${jsonencode(self.status[0].error_result)}. Fix the cause (for example the existing dataset's location differs from var.region), then run: terraform apply -replace=random_id.telemetry_job"
+    }
+  }
+}
+
+# Dependents wait on this with depends_on and read the plan-time name, not an output:
+# an unknown dataset_id would replace their tables, and the rows in them, on upgrade.
+resource "terraform_data" "telemetry_ready" {
+  input      = local.telemetry_dataset_name
+  depends_on = [google_bigquery_job.telemetry_trajectory_summaries]
+}
+
+locals {
+  telemetry_dataset_id = local.telemetry_dataset_name
+}
+
+# Projects from before this file: the dataset was a Terraform resource. Forget it
+# without deleting it; the jobs above keep it.
+removed {
+  from = google_bigquery_dataset.telemetry_dataset
+  lifecycle {
+    destroy = false
+  }
+}
+
+# The agent's identity writes to this dataset only; project IAM holds jobUser, not a data role.
+resource "google_bigquery_dataset_iam_member" "agent_telemetry_writer" {
+  project    = var.project_id
+  dataset_id = local.telemetry_dataset_name
+  role       = "roles/bigquery.dataEditor"
+{%- if not cookiecutter.agent_identity_enabled %}
+  member     = "serviceAccount:${google_service_account.app_sa.email}"
+{%- elif cookiecutter.deployment_target == 'cloud_run' %}
+  member     = local.agent_identity_principal
+{%- else %}
+  member     = "principal://${google_vertex_ai_reasoning_engine.app.spec[0].effective_identity}"
+{%- endif %}
+  depends_on = [google_bigquery_job.telemetry_dataset]
+}
+{%- else %}
+
 # BigQuery dataset for telemetry external tables
 resource "google_bigquery_dataset" "telemetry_dataset" {
   project       = var.project_id
@@ -21,6 +239,7 @@ resource "google_bigquery_dataset" "telemetry_dataset" {
   description   = "Dataset for GenAI telemetry data stored in GCS"
   depends_on    = [google_project_service.services]
 }
+{%- endif %}
 
 # BigQuery connection for accessing GCS telemetry data
 resource "google_bigquery_connection" "genai_telemetry_connection" {
@@ -58,7 +277,7 @@ resource "google_storage_bucket_iam_member" "telemetry_connection_access" {
 resource "google_logging_project_sink" "genai_logs_to_bq" {
   name        = "${var.project_name}-genai-logs"
   project     = var.project_id
-  destination = "bigquery.googleapis.com/projects/${var.project_id}/datasets/${google_bigquery_dataset.telemetry_dataset.dataset_id}"
+  destination = "bigquery.googleapis.com/projects/${var.project_id}/datasets/${ {{- ds_id -}} }"
   # Match GenAI completion logs on the event.name label (the log id, and hence
   # the BigQuery sink table name, varies by deployment target).
   filter      = "labels.\"event.name\"=\"gen_ai.client.inference.operation.details\" AND (labels.\"gen_ai.input.messages_ref\" =~ \".*${var.project_name}.*\" OR labels.\"gen_ai.output.messages_ref\" =~ \".*${var.project_name}.*\")"
@@ -69,15 +288,18 @@ resource "google_logging_project_sink" "genai_logs_to_bq" {
     use_partitioned_tables = true
   }
 
-  depends_on = [google_bigquery_dataset.telemetry_dataset]
+  depends_on = [{{ ds_dep }}]
 }
 
 # Grant log sink service accounts write access to the BigQuery dataset
 resource "google_bigquery_dataset_iam_member" "genai_logs_bq_writer" {
   project    = var.project_id
-  dataset_id = google_bigquery_dataset.telemetry_dataset.dataset_id
+  dataset_id = {{ ds_id }}
   role       = "roles/bigquery.dataEditor"
   member     = google_logging_project_sink.genai_logs_to_bq.writer_identity
+{%- if cookiecutter.bq_analytics %}
+  depends_on = [terraform_data.telemetry_ready]
+{%- endif %}
 }
 
 # ====================================================================
@@ -87,7 +309,7 @@ resource "google_bigquery_dataset_iam_member" "genai_logs_bq_writer" {
 # External table for completions data (messages/parts) stored in GCS
 resource "google_bigquery_table" "completions_external_table" {
   project             = var.project_id
-  dataset_id          = google_bigquery_dataset.telemetry_dataset.dataset_id
+  dataset_id          = {{ ds_id }}
   table_id            = "completions"
   deletion_protection = false
 
@@ -125,7 +347,8 @@ resource "google_bigquery_table" "completions_external_table" {
   depends_on = [
     google_storage_bucket.logs_data_bucket,
     google_bigquery_connection.genai_telemetry_connection,
-    google_storage_bucket_iam_member.telemetry_connection_access
+    google_storage_bucket_iam_member.telemetry_connection_access{%- if cookiecutter.bq_analytics %},
+    terraform_data.telemetry_ready{%- endif %}
   ]
 }
 
@@ -141,7 +364,7 @@ resource "google_bigquery_table" "completions_external_table" {
 
 resource "google_bigquery_table" "genai_logs_table" {
   project             = var.project_id
-  dataset_id          = google_bigquery_dataset.telemetry_dataset.dataset_id
+  dataset_id          = {{ ds_id }}
   table_id            = {% if cookiecutter.deployment_target == 'agent_runtime' %}"aiplatform_googleapis_com_reasoning_engine_stdout"{% else %}"gen_ai_client_inference_operation_details"{% endif %}
   deletion_protection = false
   description         = "GenAI inference logs exported directly from Cloud Logging"
@@ -168,7 +391,7 @@ resource "google_bigquery_table" "genai_logs_table" {
     ignore_changes = [schema]
   }
 
-  depends_on = [google_bigquery_dataset.telemetry_dataset]
+  depends_on = [{{ ds_dep }}]
 }
 
 # ====================================================================
@@ -178,7 +401,7 @@ resource "google_bigquery_table" "genai_logs_table" {
 # View that joins BigQuery log export data with GCS-stored completions data
 resource "google_bigquery_table" "completions_view" {
   project             = var.project_id
-  dataset_id          = google_bigquery_dataset.telemetry_dataset.dataset_id
+  dataset_id          = {{ ds_id }}
   table_id            = "completions_view"
   description         = "View of GenAI completion logs joined with the GCS prompt/response external table"
   deletion_protection = false
@@ -186,7 +409,7 @@ resource "google_bigquery_table" "completions_view" {
   view {
     query = templatefile("${path.module}/../shared/completions.sql", {
       project_id                 = var.project_id
-      dataset_id                 = google_bigquery_dataset.telemetry_dataset.dataset_id
+      dataset_id                 = {{ ds_id }}
       completions_external_table = google_bigquery_table.completions_external_table.table_id
       genai_logs_table           = google_bigquery_table.genai_logs_table.table_id
     })

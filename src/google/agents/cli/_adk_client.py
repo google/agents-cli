@@ -20,6 +20,7 @@ import asyncio
 import enum
 import json
 import logging
+import socket
 import time
 from collections.abc import (
     AsyncGenerator,
@@ -27,12 +28,15 @@ from collections.abc import (
     Iterator,
 )
 from typing import Any, NamedTuple
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import requests
+import urllib3
 
 _SESSION_TIMEOUT = 30
-_RUN_SSE_TIMEOUT = 120
+_RUN_SSE_CONNECT_TIMEOUT = 30
+# Per-read idle timeout for /run_sse (300s model idle cap).
+_RUN_SSE_TIMEOUT = 300
 _APP_INFO_TIMEOUT = 10
 
 DEFAULT_WS_PATH = "/run_live"
@@ -63,14 +67,23 @@ def create_session(
     *,
     headers: dict,
     prior_events: list[dict] | None = None,
+    state: dict | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Create an ADK session and return the server's session JSON.
 
-    When ``prior_events`` are supplied, the ADK server seeds the fresh
-    session with them.
+    Posts a ``CreateSessionRequest`` payload to
+    ``POST /apps/{app}/users/{user}/sessions`` with any supplied
+    ``session_id``, ``state``, and ``events`` fields.
     """
-    session_url = f"{base_url}/apps/{app_name}/users/{user_id}/sessions"
-    body: dict = {}
+    quoted_app = quote(app_name, safe="")
+    quoted_user = quote(user_id, safe="")
+    session_url = f"{base_url}/apps/{quoted_app}/users/{quoted_user}/sessions"
+    body: dict[str, Any] = {}
+    if session_id:
+        body["session_id"] = session_id
+    if state is not None:
+        body["state"] = state
     if prior_events:
         body["events"] = prior_events
 
@@ -79,6 +92,28 @@ def create_session(
     )
     resp.raise_for_status()
     return resp.json()
+
+
+def format_session_create_error(
+    exc: BaseException,
+    *,
+    base_url: str,
+    user_id: str,
+    session_id: str | None,
+) -> str:
+    """Format a session creation failure with actionable guidance on HTTP 409."""
+    if (
+        session_id
+        and isinstance(exc, requests.HTTPError)
+        and exc.response is not None
+        and exc.response.status_code == 409
+    ):
+        return (
+            f"Session '{session_id}' for user '{user_id}' already exists on "
+            f"{base_url}; omit user_id for automatic run isolation or delete "
+            "the existing session first."
+        )
+    return f"Session create failed: {type(exc).__name__}: {exc}"
 
 
 def fetch_app_info(
@@ -107,6 +142,70 @@ def fetch_app_info(
     return root_agent_name, agents
 
 
+def fetch_list_apps(
+    *,
+    base_url: str,
+    headers: dict,
+) -> list[str]:
+    """Fetch hosted app names from ADK's ``GET /list-apps`` endpoint.
+
+    Returns the non-empty app name strings reported by the server in order.
+
+    Raises ``requests.RequestException`` if the endpoint is unreachable or
+    returns a non-2xx status, or ``ValueError`` if the response body is not a
+    JSON list.
+    """
+    url = f"{base_url}/list-apps"
+    resp = requests.get(url, headers=headers, timeout=_APP_INFO_TIMEOUT)
+    resp.raise_for_status()
+    payload = resp.json()
+    if not isinstance(payload, list):
+        raise ValueError(
+            f"/list-apps returned {type(payload).__name__}, expected a JSON list."
+        )
+    return [item.strip() for item in payload if isinstance(item, str) and item.strip()]
+
+
+def _is_read_timeout(exc: BaseException) -> bool:
+    """True when *exc* (or a wrapped cause/arg) is a read timeout, not a connect timeout."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    saw_timeout = False
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(
+            cur,
+            (
+                requests.exceptions.ConnectTimeout,
+                urllib3.exceptions.ConnectTimeoutError,
+            ),
+        ):
+            return False
+        if isinstance(
+            cur,
+            (
+                requests.exceptions.ReadTimeout,
+                urllib3.exceptions.ReadTimeoutError,
+                TimeoutError,
+                socket.timeout,
+            ),
+        ):
+            saw_timeout = True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    if saw_timeout:
+        return True
+    return "read timed out" in str(exc).lower()
+
+
 def run_sse(
     base_url: str,
     app_name: str,
@@ -115,12 +214,18 @@ def run_sse(
     user_message: dict,
     headers: dict,
     user_id: str,
+    timeout: float | None = None,
 ) -> Iterator[dict]:
     """Stream ADK events for a single user turn.
 
     Yields each ``data:`` line's decoded JSON dict as it arrives. Blank
     lines, non-``data:`` lines, and payloads that fail to JSON-decode are
     silently skipped.
+
+    *timeout* is the per-read idle timeout in seconds (defaults to
+    ``_RUN_SSE_TIMEOUT``). Both header-wait timeouts and mid-stream SSE read
+    timeouts (which ``requests`` wraps in ``ConnectionError``) are normalized
+    to ``requests.exceptions.ReadTimeout``.
     """
     run_url = f"{base_url}/run_sse"
     payload = {
@@ -129,24 +234,42 @@ def run_sse(
         "sessionId": session_id,
         "newMessage": user_message,
     }
+    read_timeout = float(_RUN_SSE_TIMEOUT if timeout is None else timeout)
+    connect_timeout = min(float(_RUN_SSE_CONNECT_TIMEOUT), read_timeout)
 
-    with requests.post(
-        run_url, headers=headers, json=payload, stream=True, timeout=_RUN_SSE_TIMEOUT
-    ) as resp:
-        resp.raise_for_status()
-        # Honor the server's explicit charset if provided; otherwise,
-        # fall back to UTF-8 rather than latin-1.
-        if "charset" not in resp.headers.get("Content-Type", "").lower():
-            resp.encoding = "utf-8"
-        for line in resp.iter_lines(decode_unicode=True):
-            # The space after "data:" is optional; ADK Java's server omits it.
-            if not isinstance(line, str) or not line.startswith("data:"):
-                continue
-            data_str = line[len("data:") :]
-            try:
-                yield json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
+    try:
+        with requests.post(
+            run_url,
+            headers=headers,
+            json=payload,
+            stream=True,
+            timeout=(connect_timeout, read_timeout),
+        ) as resp:
+            resp.raise_for_status()
+            # Honor the server's explicit charset if provided; otherwise,
+            # fall back to UTF-8 rather than latin-1.
+            if "charset" not in resp.headers.get("Content-Type", "").lower():
+                resp.encoding = "utf-8"
+            for line in resp.iter_lines(decode_unicode=True):
+                # The space after "data:" is optional; ADK Java's server omits it.
+                if not isinstance(line, str) or not line.startswith("data:"):
+                    continue
+                data_str = line[len("data:") :]
+                try:
+                    yield json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+    except requests.exceptions.ConnectTimeout:
+        raise
+    except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as exc:
+        if isinstance(exc, requests.exceptions.ReadTimeout) or _is_read_timeout(exc):
+            raise requests.exceptions.ReadTimeout(
+                f"/run_sse read timed out after {read_timeout:g}s waiting for the "
+                f"next event from {run_url}",
+                request=exc.request,
+                response=exc.response,
+            ) from exc
+        raise
 
 
 def _event_parts(event: dict) -> list:
@@ -234,7 +357,7 @@ def stream_live_events(
     user_id: str,
 ) -> Iterator[dict | None]:
     """Stream ADK events for a Live conversation over one /run_live socket."""
-    return _iter_async(
+    return iter_async(
         _stream_live_events(
             ws_base,
             app_name,
@@ -438,7 +561,7 @@ def _decode_ws_frame(raw) -> dict | None:
         return None
 
 
-def _iter_async(agen) -> Iterator:
+def iter_async(agen) -> Iterator:
     """Drive an async generator from sync code on a dedicated event loop."""
     loop = asyncio.new_event_loop()
     try:
@@ -452,3 +575,6 @@ def _iter_async(agen) -> Iterator:
         # Finalize websockets' own async generators before closing the loop.
         loop.run_until_complete(loop.shutdown_asyncgens())
         loop.close()
+
+
+_iter_async = iter_async

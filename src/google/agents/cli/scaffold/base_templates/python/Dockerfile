@@ -25,6 +25,10 @@ COPY ./pyproject.toml ./README.md ./uv.lock* ./
 
 COPY ./{{cookiecutter.agent_directory}} ./{{cookiecutter.agent_directory}}
 
+# Host files from umask 027/077 checkouts must be readable, but not writable, by appuser.
+RUN chmod -R a+rX,go-w ./pyproject.toml ./README.md ./{{cookiecutter.agent_directory}} \
+  && { [ ! -e ./uv.lock ] || chmod a+r,go-w ./uv.lock; }
+
 RUN uv sync --frozen
 
 ENV PATH="/code/.venv/bin:$PATH"

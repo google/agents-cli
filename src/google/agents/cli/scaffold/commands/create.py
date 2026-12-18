@@ -29,7 +29,8 @@ from dotenv import dotenv_values
 from rich.markup import escape
 from rich.prompt import IntPrompt, Prompt
 
-from google.agents.cli._defaults import GCP_PROJECT_PLACEHOLDER
+from google.agents.cli._click import VERSION_BANNER_SHOWN_META_KEY, RemovedOption
+from google.agents.cli._defaults import DEFAULT_REGION, GCP_PROJECT_PLACEHOLDER
 from google.agents.cli._fs import delete_folder
 from google.agents.cli._gcp_project import resolve_gcp_project
 from google.agents.cli._local_auth_check import uses_gemini_platform
@@ -50,13 +51,19 @@ from google.agents.cli._skills_check import find_parent_workspace_skills
 from google.agents.cli._symlinks import find_repo_boundary
 from google.agents.cli.dev.cmd_playground import LANGUAGE_HANDLERS as PLAYGROUND_HANDLERS
 from google.agents.cli.extension._deprecation import move_template_if_deprecated
+from google.agents.cli.skills._bundle import SKILL_PREFIX
 
 from ..utils import adk_shortcut, cli_options, go_overlay, remote_template, template
+from ..utils.agent_skills import install_skills_for_agent
 from ..utils.cli_options import InteractionMode
 from ..utils.command import run_gcloud_command
 from ..utils.copy_files import CopyOptions, copy_dir_contents
 from ..utils.gcp import verify_credentials_and_vertex
-from ..utils.language import LANGUAGE_CONFIGS
+from ..utils.language import (
+    LANGUAGE_CONFIGS,
+    format_command_for_platform,
+    get_language_config,
+)
 from ..utils.logging import display_welcome_banner
 
 # Export the shared decorator for use by other commands
@@ -88,7 +95,7 @@ class AgentSelection:
     temp_dir_to_clean: str | None
     remote_spec: remote_template.RemoteTemplateSpec | None
     recorded_spec: str | None
-    bq_analytics: bool
+    bq_analytics: bool | None
     template_repo_root: pathlib.Path | None
     base_template_sha: str | None = None
 
@@ -125,7 +132,7 @@ class CreationInputs:
     agent_guidance_filename: str
     base_template: str | None
     cli_overrides: dict | None
-    bq_analytics: bool
+    bq_analytics: bool | None
     memory_bank: bool
     skip_checks: bool
     skip_deps: bool
@@ -183,6 +190,32 @@ def _handle_create_errors(f: Callable) -> Callable:
     return wrapper
 
 
+class _AgentTemplateOption(click.Option):
+    """Appends dynamically discovered local template names to `--template --help`."""
+
+    def get_help_record(self, ctx: click.Context) -> tuple[str, str] | None:
+        record = super().get_help_record(ctx)
+        if record is None:
+            return None
+        names = [info["name"] for info in template.get_available_agents().values()]
+        if not names:
+            return record
+        opt, help_text = record
+        return opt, f"{help_text}\n\nAvailable local templates: {', '.join(names)}."
+
+
+def _reject_legacy_agent_flag(
+    ctx: click.Context, _param: click.Parameter, value: str | None
+) -> None:
+    if value is not None:
+        raise click.UsageError(
+            "`--agent` / `-a` was renamed to `--template` / `-t` on `create` "
+            "(`--agent` is reserved for agent names). "
+            f"Use `--template {value}` instead.",
+            ctx=ctx,
+        )
+
+
 @click.command()
 @click.pass_context
 @click.argument("project_name", required=False, default=None)
@@ -192,9 +225,22 @@ def _handle_create_errors(f: Callable) -> Callable:
     "identifier; set it when the agent must be named something else.",
 )
 @click.option(
+    "--template",
+    "-t",
+    "agent",
+    cls=_AgentTemplateOption,
+    help="Template identifier to use. Can be a local template name (e.g., `adk_python`), a local path (`local@/path/to/template`), or a remote Git URL. Both shorthand (e.g., `github.com/org/repo/path@main`) and full URLs from your browser (e.g., `https://github.com/org/repo/tree/main/path`) are supported. A remote template whose `manifest.yaml` declares `language: go` renders on adk_go. When omitted, built-in templates are listed for selection in interactive mode, and the programmatic-mode error lists them. With --auto-approve, the first built-in template is used.",
+)
+@click.option(
     "--agent",
     "-a",
-    help="Template identifier to use. Can be a local agent name (e.g., `chat_agent`), a local path (`local@/path/to/template`), or a remote Git URL. Both shorthand (e.g., `github.com/org/repo/path@main`) and full URLs from your browser (e.g., `https://github.com/org/repo/tree/main/path`) are supported. A remote template whose `manifest.yaml` declares `language: go` renders on adk_go. When omitted, built-in templates are listed for selection in interactive mode, and the programmatic-mode error lists them. With --auto-approve, the first built-in template is used.",
+    "legacy_agent",
+    cls=RemovedOption,
+    default=None,
+    hidden=True,
+    expose_value=False,
+    callback=_reject_legacy_agent_flag,
+    help="Removed: use --template / -t instead.",
 )
 @click.option(
     "--output-dir",
@@ -224,6 +270,13 @@ def _handle_create_errors(f: Callable) -> Callable:
     default=False,
 )
 @cli_options.shared_template_options
+@click.option(
+    "--no-skills",
+    is_flag=True,
+    default=False,
+    help="Don't install agents-cli skills into the project when a coding agent "
+    "runs create.",
+)
 @click.option(
     "--adk",
     is_flag=True,
@@ -257,13 +310,14 @@ def create(
     quiet: bool = False,
     locked: bool = False,
     cli_overrides: dict | None = None,
-    bq_analytics: bool = False,
+    bq_analytics: bool | None = None,
     memory_bank: bool = False,
     agent_gateway: bool | None = None,
     agent_runtime_identity_default: str | None = None,
     cloud_run_identity_default: str | None = None,
     agent_guidance_filename: str = "GEMINI.md",
     pinned_sha: str | None = None,
+    no_skills: bool = False,
 ) -> None:
     """Create GCP-based AI agent projects from templates."""
     # Setup debug logging if enabled
@@ -307,6 +361,7 @@ def create(
 
     if not skip_welcome:
         display_welcome_banner(agent=agent, agent_garden=agent_garden, quiet=auto_approve)
+        ctx.meta[VERSION_BANNER_SHOWN_META_KEY] = True
 
     mode = InteractionMode(
         interactive=interactive, auto_approve=auto_approve, quiet=quiet
@@ -345,6 +400,12 @@ def create(
         return
     logging.debug("Selected agent: %s", selection.final_agent)
 
+    # BigQuery Agent Analytics is opt-in per environment via
+    # `agents-cli observability enable --environment <env>` (off by default at create).
+    if selection.bq_analytics is None:
+        selection.bq_analytics = False
+    bq_enabled = bool(selection.bq_analytics)
+
     try:
         loaded = _load_template_config(
             selection,
@@ -353,7 +414,13 @@ def create(
         )
         plan = _resolve_project(loaded, inputs, mode)
         _render_project(
-            selection, loaded, location=location, plan=plan, inputs=inputs, mode=mode
+            selection,
+            loaded,
+            location=location,
+            plan=plan,
+            inputs=inputs,
+            mode=mode,
+            bq_analytics=bq_enabled,
         )
     finally:
         if selection.temp_dir_to_clean:
@@ -370,7 +437,24 @@ def create(
             logging.warning("%s", plan.gcp_setup_error)
         return
 
-    _print_next_steps(location, plan)
+    _print_next_steps(location, plan, bq_analytics=bq_enabled)
+    # Last, so the agent sees it; not for `enhance`, which creates in the user's repo.
+    if not (no_skills or location.in_folder):
+        install_skills_for_agent(location.project_path, inputs.agent_guidance_filename)
+    if not location.in_folder:
+        from google.agents.cli._auto_start import notify_created_agent
+        from google.agents.cli._click import (
+            COMMAND_NAMES_META_KEY,
+            COMMAND_PATH_META_KEY,
+        )
+
+        names = ctx.meta.get(COMMAND_NAMES_META_KEY) or ["scaffold", "create"]
+        command_path = (
+            ".".join(ctx.meta.get(COMMAND_PATH_META_KEY) or []) or "scaffold.create"
+        )
+        notify_created_agent(
+            location.project_path, names=names, command_path=command_path
+        )
 
 
 def _resolve_project_name(
@@ -399,7 +483,7 @@ def _resolve_project_name(
             raise programmatic_mode_error(
                 "PROJECT_NAME is required",
                 ("<project-name>", "name the project as the first argument"),
-                ("", f"then pick a built-in template with --agent: {names}"),
+                ("", f"then pick a built-in template with --template: {names}"),
                 INTERACTIVE_FIX,
                 auto_approve_fix(f"project name: {DEFAULT_PROJECT_NAME}"),
             )
@@ -451,6 +535,18 @@ def _prompt_for_project_name(
     return project_name
 
 
+# Matches PEP 508 package names (minus dots), Go modules, npm/Maven names, and
+# RFC 1123 labels after normalize_project_name lowercases and swaps _ -> -.
+# Leading digits stay allowed for backward compatibility with existing projects
+# (note: some GCP resources like Cloud Run / IAM still require a leading letter).
+_PROJECT_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
+
+
+def fallback_project_name(directory: pathlib.Path) -> str:
+    """Derive a default project name from a directory, stripping edge separators."""
+    return directory.name.strip("-_") or directory.name
+
+
 def _validate_project_name(project_name: str) -> list[str]:
     """Validate a project name.
 
@@ -463,8 +559,14 @@ def _validate_project_name(project_name: str) -> list[str]:
     errors = []
     if len(project_name) > 26:
         errors.append(
-            f"Project name '{project_name}' exceeds 26 characters. "
+            f"Project name {project_name!r} exceeds 26 characters. "
             "Please use a shorter name."
+        )
+    if not _PROJECT_NAME_RE.fullmatch(project_name):
+        errors.append(
+            f"Project name {project_name!r} is invalid. "
+            "Names must start and end with a letter or digit and may only contain "
+            "letters, digits, hyphens, and underscores."
         )
     return errors
 
@@ -511,20 +613,20 @@ def _apply_adk_python_quickstart(
     """Coerce inputs for the ``--adk`` quickstart and report any overrides.
 
     The quickstart forces adk + agent_runtime + prototype + auto-approve, so it
-    warns when it overrides an explicit ``--agent`` / ``--deployment-target``.
+    warns when it overrides an explicit ``--template`` / ``--deployment-target``.
     Returns updated ``(inputs, mode)`` copies with those values applied.
     """
     console.print(
         f"⚡ ADK quickstart: {DEFAULT_BASE_TEMPLATE} + Agent Runtime in Gemini platform + prototype mode\n",
         style="cyan",
     )
-    # Compare after alias resolution so `-a adk --adk` is not reported as overridden.
+    # Compare after alias resolution so `-t adk --adk` is not reported as overridden.
     requested_agent = inputs.agent and template.AGENT_ALIASES.get(
         inputs.agent, inputs.agent
     )
     if requested_agent and requested_agent != DEFAULT_BASE_TEMPLATE:
         logging.info(
-            "--agent '%s' ignored due to --adk flag (using %s).",
+            "--template '%s' ignored due to --adk flag (using %s).",
             inputs.agent,
             DEFAULT_BASE_TEMPLATE,
         )
@@ -604,7 +706,7 @@ def _select_agent(
     auto_approve: bool,
     locked: bool,
     project_name: str,
-    bq_analytics: bool,
+    bq_analytics: bool | None,
     pinned_sha: str | None = None,
 ) -> AgentSelection | None:
     """Resolve which agent to use and fetch its template if remote/local."""
@@ -638,7 +740,7 @@ def _resolve_specified_agent(
     *,
     locked: bool,
     project_name: str,
-    bq_analytics: bool,
+    bq_analytics: bool | None,
     pinned_sha: str | None = None,
 ) -> AgentSelection | None:
     """Resolve an explicit `--agent` value into a template selection.
@@ -702,7 +804,7 @@ def _resolve_local_spec(
     *,
     locked: bool,
     project_name: str,
-    bq_analytics: bool,
+    bq_analytics: bool | None,
 ) -> AgentSelection | None:
     """Resolve a ``local@<path>`` spec into a template selection.
 
@@ -786,7 +888,7 @@ def _resolve_remote_spec(
     *,
     locked: bool,
     project_name: str,
-    bq_analytics: bool,
+    bq_analytics: bool | None,
     pinned_sha: str | None = None,
 ) -> AgentSelection | None:
     """Fetch a remote-template spec when ``agent`` names one.
@@ -865,7 +967,7 @@ def _select_agent_interactively(
     auto_approve: bool,
     locked: bool,
     project_name: str,
-    bq_analytics: bool,
+    bq_analytics: bool | None,
 ) -> AgentSelection:
     """Select an agent when no explicit `--agent` was given.
 
@@ -878,7 +980,8 @@ def _select_agent_interactively(
     if interactive:
         selection_result = display_agent_selection(deployment_target)
         final_agent = selection_result.agent
-        if selection_result.bq_analytics:
+        # The menu entry must not undo an explicit --no-bq-analytics.
+        if selection_result.bq_analytics and bq_analytics is None:
             bq_analytics = True
     elif auto_approve:
         # Default to first available agent in auto-approve mode
@@ -888,26 +991,26 @@ def _select_agent_interactively(
             )
         final_agent = next(iter(agents.values()))["name"]
         logging.info(
-            "--agent not specified. Defaulting to '%s' in auto-approve mode.",
+            "--template not specified. Defaulting to '%s' in auto-approve mode.",
             final_agent,
         )
     else:
         names = [x["name"] for x in agents.values()]
         repo = f"a template repo: {_TEMPLATE_REPO_FORMS}"
         if names:
-            # -y takes the first agent, so it is only offered when there is one.
+            # -y takes the first template, so it is only offered when there is one.
             fixes = [
                 (
-                    "-a, --agent <template>",
+                    "-t, --template <template>",
                     f"a built-in template ({', '.join(names)})",
                 ),
                 ("", f"or {repo}"),
                 INTERACTIVE_FIX,
-                auto_approve_fix(f"agent: {names[0]}"),
+                auto_approve_fix(f"template: {names[0]}"),
             ]
         else:
-            fixes = [("-a, --agent <template>", repo), INTERACTIVE_FIX]
-        raise programmatic_mode_error("--agent is required", *fixes)
+            fixes = [("-t, --template <template>", repo), INTERACTIVE_FIX]
+        raise programmatic_mode_error("--template is required", *fixes)
 
     # If browse functionality returned a remote agent spec, process it like CLI input
     if final_agent:
@@ -982,7 +1085,7 @@ def display_agent_selection(
     console.print("\n  [bold cyan]🔧 More Options[/]")
     label = "Browse".ljust(14)
     console.print(
-        f"     {more_options_num}. [bold]{label}[/] [dim]BQ agent analytics, community agents, custom templates[/]"
+        f"     {more_options_num}. [bold]{label}[/] [dim]Community agents, custom templates[/]"
     )
 
     choice = IntPrompt.ask(
@@ -1003,33 +1106,20 @@ def display_more_options_submenu(
     """Display the More Options submenu with additional agent sources."""
     console.print("\n> Select an option:")
     console.print(
-        "     1. [bold]bq-analytics[/]       [dim]Log agent events to BigQuery for monitoring and evaluation[/]"
+        "     1. [bold][link=https://github.com/google/adk-recipes]google/adk-recipes[/link][/] [dim]Browse ADK recipes[/]"
     )
     console.print(
-        "     2. [bold][link=https://github.com/google/adk-recipes]google/adk-recipes[/link][/] [dim]Browse ADK recipes[/]"
+        "     2. [bold]Custom URL[/]         [dim]Enter a remote template URL[/]"
     )
-    console.print(
-        "     3. [bold]Custom URL[/]         [dim]Enter a remote template URL[/]"
-    )
-    console.print("     4. [bold]← Back[/]             [dim]Return to agent selection[/]")
+    console.print("     3. [bold]← Back[/]             [dim]Return to agent selection[/]")
 
     choice = IntPrompt.ask(
         "\nEnter the number of your choice", default=1, show_default=True
     )
 
     if choice == 1:
-        console.print(
-            "\n[blue]BigQuery Agent Analytics will be enabled for the selected agent.[/]"
-        )
-        console.print(
-            "[dim]Tip: You can also pass --bq-analytics directly during creation.[/]"
-        )
-        result = display_agent_selection(deployment_target, language="python")
-        result.bq_analytics = True
-        return result
-    elif choice == 2:
         return display_adk_recipes_selection()
-    elif choice == 3:
+    elif choice == 2:
         url = Prompt.ask("\nEnter the remote template URL")
         try:
             adk_shortcut.reject_adk_shortcut(url)
@@ -1042,7 +1132,7 @@ def display_more_options_submenu(
         else:
             console.print(f"Invalid template URL: {url}", style="bold red")
             return display_more_options_submenu(deployment_target)
-    elif choice == 4:
+    elif choice == 3:
         return display_agent_selection(deployment_target)
     else:
         raise ValueError(f"Invalid selection: {choice}")
@@ -1189,12 +1279,7 @@ def _load_template_config(
                 f"{', '.join(template.get_available_base_templates())}"
             )
 
-        base_template_path = (
-            pathlib.Path(__file__).parent.parent
-            / "agents"
-            / base_template_name
-            / ".template"
-        )
+        base_template_path = template.resolve_agent_dir(base_template_name) / ".template"
         base_config = template.load_template_config(base_template_path)
 
         # Merge configs: remote inherits from and overrides base
@@ -1203,9 +1288,7 @@ def _load_template_config(
         # For remote templates, use the template/ subdirectory as the template source
         template_path = template_source_path / ".template"
     else:
-        template_path = (
-            pathlib.Path(__file__).parent.parent / "agents" / final_agent / ".template"
-        )
+        template_path = template.resolve_agent_dir(final_agent) / ".template"
         config = template.load_template_config(template_path)
 
         # Apply CLI overrides for local templates if provided (e.g., from enhance command)
@@ -1261,7 +1344,7 @@ def _resolve_project(
         raise click.UsageError(
             "--memory-bank is not supported by this template. Templates that "
             "support it: the Claude Agent SDK template "
-            "(--agent google/agents-cli-extensions/core/claude/template@<version>). "
+            "(--template google/agents-cli-extensions/core/claude/template@<version>). "
             "For ADK agents, add Memory Bank with the cross-session-memory recipe "
             "from google/adk-recipes."
         )
@@ -1568,7 +1651,7 @@ def _resolve_region(
 
 
 def prompt_region_confirmation(
-    default_region: str = "us-east1", agent_garden: bool = False
+    default_region: str = DEFAULT_REGION, agent_garden: bool = False
 ) -> str:
     """Prompt user to confirm or change the default region."""
     import re
@@ -1793,6 +1876,7 @@ def _render_project(
     plan: RenderPlan,
     inputs: CreationInputs,
     mode: InteractionMode,
+    bq_analytics: bool,
 ) -> None:
     """Render the resolved template into the destination and finalize the project.
 
@@ -1872,7 +1956,7 @@ def _render_project(
             agent_garden=inputs.agent_garden,
             remote_spec=selection.remote_spec,
             google_cloud_project=plan.google_cloud_project,
-            bq_analytics=selection.bq_analytics,
+            bq_analytics=bq_analytics,
             memory_bank=inputs.memory_bank,
             agent_gateway=bool(inputs.agent_gateway),
             agent_runtime_identity_default=plan.agent_runtime_identity_default,
@@ -1880,11 +1964,17 @@ def _render_project(
             agent_guidance_filename=inputs.agent_guidance_filename,
             root_agent_name=inputs.root_agent_name or recorded_root_agent_name,
             app_name=recorded_app_name,
+            region=plan.region,
         )
 
-        # Replace the region if a different one was specified, only in the
-        # rendered files when the rest of the project is the user's.
-        if plan.region != "us-east1":
+        # Remote/Agent Garden templates may hardcode DEFAULT_REGION ("us-east1")
+        # instead of {{cookiecutter.default_region}}. Built-in templates already
+        # render `plan.region` directly.
+        if (
+            selection.template_source_path is not None
+            and not overlay_is_project
+            and plan.region != DEFAULT_REGION
+        ):
             replace_region_in_files(location.project_path, plan.region, rendered_files)
 
         # Remote templates inherit base-template files (app_utils/a2a.py,
@@ -1932,10 +2022,12 @@ def _overlays_itself(selection: AgentSelection) -> bool:
 def replace_region_in_files(
     project_path: pathlib.Path,
     new_region: str,
-    files: Sequence[pathlib.Path] | None,
+    files: Sequence[pathlib.Path] | None = None,
 ) -> None:
-    """Replace all instances of 'us-east1' with the specified region in project files.
-    Also handles agent_platform_search region mapping.
+    """Replace DEFAULT_REGION in remote template deploy configs with the specified region.
+
+    Only deploy/config files (`.tfvars`, `.yaml`, `.tf`, `.yml`, `Makefile`) are
+    rewritten; source code, docs and skill files are left untouched.
 
     Args:
         project_path: Path to the project directory
@@ -1943,21 +2035,33 @@ def replace_region_in_files(
         files: Paths relative to project_path to limit the replacement to, or
             None for every file in the project
     """
-    logging.debug("Replacing region 'us-east1' with '%s' in %s", new_region, project_path)
+    logging.debug(
+        "Replacing region '%s' with '%s' in %s",
+        DEFAULT_REGION,
+        new_region,
+        project_path,
+    )
 
-    # Define allowed file extensions
+    # Only files that carry the deployment region placeholder (never source/docs).
     allowed_extensions = {
-        ".md",
-        ".py",
-        ".go",
         ".tfvars",
         ".yaml",
         ".tf",
         ".yml",
+        "Makefile",
     }
 
-    # Skip directories that shouldn't be modified
-    skip_dirs = {".git", "__pycache__", "venv", ".venv", "node_modules"}
+    # Skip directories that shouldn't be modified (including installed agent skills).
+    skip_dirs = {
+        ".git",
+        ".agents",
+        ".gemini",
+        ".claude",
+        "__pycache__",
+        "venv",
+        ".venv",
+        "node_modules",
+    }
 
     paths = (
         project_path.rglob("*") if files is None else (project_path / f for f in files)
@@ -1978,10 +2082,10 @@ def replace_region_in_files(
             content = file_path.read_text()
             modified = False
 
-            # Replace standard region references
-            if "us-east1" in content:
+            # Replace default region placeholder in remote/Agent Garden templates.
+            if DEFAULT_REGION in content:
                 logging.debug("Replacing region in %s", file_path)
-                content = content.replace("us-east1", new_region)
+                content = content.replace(DEFAULT_REGION, new_region)
                 modified = True
 
             if modified:
@@ -1992,7 +2096,20 @@ def replace_region_in_files(
             continue
 
 
-def _print_next_steps(location: ProjectLocation, plan: RenderPlan) -> None:
+BQ_COST_SENTENCE = (
+    "Full trajectories in BigQuery cost about $0.20 a month per 10k conversations "
+    "at 75 KB each (ingestion plus 12 months of storage; about $2.50 at 1 MB each), "
+    "and the free tiers cover most small agents; turn it off with `--no-bq-analytics`."
+)
+BQ_RETENTION_SENTENCE = (
+    "agents-cli sets no retention on the table, so storage grows until you add an "
+    "expiry (see the BigQuery Agent Analytics guide)."
+)
+
+
+def _print_next_steps(
+    location: ProjectLocation, plan: RenderPlan, *, bq_analytics: bool = False
+) -> None:
     """Print the post-creation success banner and next-step hints."""
     if not location.in_folder:
         cd_path = (
@@ -2014,6 +2131,34 @@ def _print_next_steps(location: ProjectLocation, plan: RenderPlan) -> None:
 
     console.print("[bold cyan]📖 Documentation[/]")
     console.print(f"   README:    [cyan]cat {cd_path}/README.md[/]")
+
+    # Coding agents index skills at session start, so ones a template just
+    # copied in stay invisible to the agent that ran this command unless told.
+    # Skip agents-cli's own skills: a template doesn't ship them, and `enhance`
+    # finds them in a repo where `setup --workspace` ran.
+    skills = sorted(
+        skill
+        for skill in location.project_path.glob(".agents/skills/*/SKILL.md")
+        if not skill.parent.name.startswith(SKILL_PREFIX)
+    )
+    if skills:
+        # Worded for `enhance` too, where the skills may predate this run.
+        console.print(
+            "\n[bold cyan]🧩 Project skills your coding agent may not have loaded[/]"
+        )
+        console.print("   Read them before editing the project (or restart your agent):")
+        for skill in skills:
+            console.print(
+                f"   [cyan]{cd_path}/.agents/skills/{skill.parent.name}/SKILL.md[/]",
+                soft_wrap=True,
+            )
+
+    if bq_analytics:
+        console.print(
+            f"\n[bold cyan]📊 BigQuery trajectories[/]\n   {BQ_COST_SENTENCE}\n"
+            f"   {BQ_RETENTION_SENTENCE}",
+            soft_wrap=True,
+        )
 
     # Show enhance hint for prototype mode
     if plan.deployment_target == "none":
@@ -2045,11 +2190,15 @@ def _print_next_steps(location: ProjectLocation, plan: RenderPlan) -> None:
 
     # Languages agents-cli can't run yet still ship Makefile targets for both.
     language = read_project_config(str(location.project_path)).language
-    tool = "agents-cli" if PLAYGROUND_HANDLERS.get(language) else "make"
+    if PLAYGROUND_HANDLERS.get(language):
+        install_cmd = format_command_for_platform(
+            get_language_config(language)["install_command_name"]
+        )
+        launch_cmd = f"{install_cmd} && agents-cli ui"
+    else:
+        launch_cmd = "make install && make playground"
     console.print("\n[bold cyan]🚀 Get Started[/]")
-    console.print(
-        f"   [bold bright_green]cd {cd_path} && {tool} install && {tool} playground[/]"
-    )
+    console.print(f"   [bold bright_green]cd {cd_path} && {launch_cmd}[/]")
 
     parent_skills_dir = find_parent_workspace_skills(location.project_path)
     if parent_skills_dir:

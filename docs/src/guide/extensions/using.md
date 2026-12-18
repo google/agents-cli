@@ -28,12 +28,11 @@ An extension contributes two things:
 
 - **Command overrides**: the extension maps a command name to a `run:` command vector, a list such as `["uv", "run", "scripts/custom_deploy.py"]`. When you invoke the command, `agents-cli` runs that vector (no shell) with your arguments appended.
 - **Skills**: directories with a `SKILL.md`. The `extension add` command copies them into the skills folder: `<project>/.agents/skills/` at project scope, or `~/.agents/skills/` with `--global`.
-    - A skill folder that an extension copied belongs to the extension. The `extension add`, `extension update`, and `agents-cli install` commands replace the whole folder, so your own files there are lost. To change a skill, copy its folder under a new name. The copy is yours: `agents-cli` never replaces or deletes it.
+    - A skill folder that an extension copied belongs to the extension. The `extension add`, `extension update`, and `extension sync` commands replace the whole folder, so your own files there are lost. To change a skill, copy its folder under a new name. The copy is yours: `agents-cli` never replaces or deletes it.
     - Many coding agents read the project folder, for example Gemini CLI, Antigravity, Codex, and Cursor. Fewer read `~/.agents/skills/`. Claude Code reads `.claude/skills/` instead, so link or copy the skill there yourself.
-    - For Antigravity, `agents-cli` links each `--global` skill into its global skills folder.
     - If your home folder is a project, both scopes share `~/.agents/skills/`, so an extension with skills can be installed at only one of them.
 
-Extensions come from these places: any `org/repo` on GitHub, a URL on any git host, a package on PyPI or another Python package index, a local path, or an `agents-cli-extension.yaml` committed at your project root (auto-loaded, no install step). A framework template ships that last kind, so scaffolding from one needs no install. A template ships its skills as files under `.agents/skills/`, and scaffolding copies them like any other file. Only `extension add`, `extension update`, and `agents-cli install` read the `skills:` field.
+Extensions come from these places: any `org/repo` on GitHub, a URL on any git host, a package on PyPI or another Python package index, a local path, or an `agents-cli-extension.yaml` committed at your project root (auto-loaded, no install step). A framework template ships that last kind, so scaffolding from one needs no install. A template ships its skills as files under `.agents/skills/`, and scaffolding copies them like any other file. Only `extension add`, `extension update`, and `extension sync` read the `skills:` field.
 
 ---
 
@@ -42,6 +41,7 @@ Extensions come from these places: any `org/repo` on GitHub, a URL on any git ho
 ```bash
 agents-cli extension add <ref> [--global] [--ref <branch|tag|sha|:latest> | --version <version|range|:latest>] [--yes]
 agents-cli extension list                      # active extensions, their scope, and the commands they contribute
+agents-cli extension sync                      # restore pinned extensions and reinstall their skills
 agents-cli extension update [<name>] [--to <branch|tag|sha|version|range|:latest>]  # advance or move the pin and replace its skills
 agents-cli extension remove <name> [--global]  # drop it, its vendored copy, and skills no other scope uses
 agents-cli info                                # active extensions, their sources, and any conflicts
@@ -80,7 +80,7 @@ A `pypi@` reference installs an extension from a wheel:
 
 ## Scopes
 
-- **Project (default)**: recorded in this repo's `agents-cli-extensions.yaml`, with the working copy vendored under `extensions/`. It affects **only this project**, and committing both means teammates and CI get the same overrides.
+- **Project (default)**: recorded in this repo's `.agents-cli/extensions.yaml` (or legacy `agents-cli-extensions.yaml`), with the working copy vendored under `extensions/`. It affects **only this project**, and committing both means teammates and CI get the same overrides.
 - **User (`--global`)**: stored in `~/.config/agents-cli/` (`%APPDATA%\agents-cli` on Windows). Applies to every project on the machine, and works *before a project exists*, so you can use it to bootstrap an override.
 
 When both scopes define the same command, **project wins**; `agents-cli info` shows the source.
@@ -102,7 +102,7 @@ Extensions from `google/agents-cli`, `google/agents-cli-extensions` and `google/
 
 Extensions pin exact content, like a lockfile: a git extension pins a commit SHA, and a `pypi@` extension pins a wheel's sha256.
 
-- **`extension add`** resolves the reference to its pin, records it under `extensions:` in `agents-cli-extensions.yaml`, vendors a working copy under `extensions/`, and copies the extension's skills into the skills folder.
+- **`extension add`** resolves the reference to its pin, records it under `extensions:` in `.agents-cli/extensions.yaml` (or legacy `agents-cli-extensions.yaml`), vendors a working copy under `extensions/`, and copies the extension's skills into the skills folder.
     - A git entry records `source` / `ref` / `sha`, where `sha` is the commit, and `version_range` when `--version` was a version or range.
     - `--ref` always names a branch, tag, SHA, or `:latest`, even when it looks like a version (`--ref 1.13`).
     - `--version` takes a version, a version range, or `:latest` for any git extension. `--version 1.9` means the newest 1.9.x release, `--version 1.9.2` means exactly that release, and `--version '>=1.9,<2'` means the newest release in the range. A version inside a range reads the same way, so `--version '1.9,<1.9.5'` means the newest 1.9.x release below 1.9.5. `extension add` picks the newest matching `vX.Y.Z` release tag (and for `google/agents-cli` and `google/agents-cli-extensions`, no newer than your agents-cli) and pins its commit. If no tag qualifies, it fails. The entry records the range in `version_range`, and `ref` records the tag it picked. `--ref :latest` and `--version :latest` pin the newest `vX.Y.Z` release tag (no newer than your agents-cli for `google/agents-cli` and `google/agents-cli-extensions`) without recording a `version_range`. `--ref` and `--version` can't be used together.
@@ -110,17 +110,17 @@ Extensions pin exact content, like a lockfile: a git extension pins a commit SHA
     - Each copied skill folder gets a `.agents-cli-extension` marker file that holds the extension name and the skill name. A skill folder without this file, or copied under a new folder name, is yours. A folder whose file names another extension belongs to that extension. Neither is overwritten. Don't delete the marker: without it, `agents-cli` treats the folder as yours and no longer replaces or removes it.
     - If a skill folder is yours or another extension's, `extension add` stops with an error, changes no skill, and records nothing.
     - While it copies or deletes skills, `agents-cli` uses hidden folders named `.<name>.incoming` and `.<name>.outgoing` in the skills folder. Don't keep your own files under these names, because they can be overwritten.
-- **`agents-cli install`** fetches any missing vendored copy from the pinned SHA, so CI and fresh checkouts get the exact reviewed code, and commands and overrides work immediately. It never advances a pin.
-    - It never replaces an existing copy of a git or `pypi@` extension. If the copy was made from a different SHA than `agents-cli-extensions.yaml` pins, or has no record of its version, `agents-cli install` warns and leaves the copy and its skills as they are. To use the pin, delete the copy and run `agents-cli install` again. To move the pin, run `extension update <name> --to <ref>`.
-    - It also leaves a symlink or a file at the copy's path as it is, for any extension. Delete it and run `agents-cli install` again.
+- **`agents-cli extension sync`** fetches any missing vendored copy from the pinned SHA, so CI and fresh checkouts get the exact reviewed code, and commands and overrides work immediately. It never advances a pin.
+    - It never replaces an existing copy of a git or `pypi@` extension. If the copy was made from a different SHA than `.agents-cli/extensions.yaml` (or legacy `agents-cli-extensions.yaml`) pins, or has no record of its version, `agents-cli extension sync` warns, leaves the copy and its skills as they are, and exits non-zero. To use the pin, delete the copy and run `agents-cli extension sync` again. To move the pin, run `extension update <name> --to <ref>`.
+    - It also leaves a symlink or a file at the copy's path as it is, for any extension, and exits non-zero. Delete it and run `agents-cli extension sync` again.
     - It does re-copy a `local@` extension whose source changed since the copy was taken.
     - It re-copies all of an extension's skills when any of them is missing or differs from the vendored copy. Caches such as `__pycache__` and `.DS_Store` don't count.
     - It deletes the skills of extensions that are no longer recorded, for example after a teammate removed one. It deletes none in these cases:
         - An extension list for that skills folder can't be fully read. Fix that list first.
         - The project reaches its `.agents/skills` folder through a link, or `~/.agents/skills` leads to it. Then it deletes none at either scope, because that folder can hold skills that another list records.
         - `~/.agents/skills` leads somewhere else, for example into a project. Then it deletes none from that folder, in any project.
-    - If project A links its `.agents` folder to `~/.agents`, A's skills land in `~/.agents/skills`. Running `agents-cli install` in another project doesn't read A's list, so it can delete them. Run `agents-cli install` in A to bring them back.
-    - If a skill folder is yours or another extension's, `agents-cli install` warns, skips that extension's skills, and installs everything else, so CI doesn't break.
+    - If project A links its `.agents` folder to `~/.agents`, A's skills land in `~/.agents/skills`. Running `agents-cli extension sync` in another project doesn't read A's list, so it can delete them. Run `agents-cli extension sync` in A to bring them back.
+    - If a skill folder is yours or another extension's, `agents-cli extension sync` warns, skips that extension's skills, still syncs everything else, and exits non-zero.
 - **`extension update [name]`** re-resolves pins, re-prompting for trust unless the extension is verified by the agents-cli team. Nothing updates in the background.
     - A git extension advances to the latest commit of the **same tracked ref** (for example, a branch). A pinned tag or SHA stays where it is.
     - A git extension with a `version_range` moves to the newest release in that range (no newer than your agents-cli for `google/agents-cli` and `google/agents-cli-extensions`).
@@ -139,7 +139,7 @@ Extensions pin exact content, like a lockfile: a git extension pins a commit SHA
     - If your home folder is a project and the extension is recorded at both scopes, `remove` keeps the shared skills, because the other install still uses them. To delete them, also run the command that `remove` prints for the other scope.
 
 !!! note "Commit both files"
-    For a project-scoped extension, commit both the `extensions:` entry in `agents-cli-extensions.yaml` and the vendored copy under `extensions/`. Then it works offline: `agents-cli install` restores the vendored copy, command overrides, and skills on a fresh checkout.
+    For a project-scoped extension, commit both the `extensions:` entry in `.agents-cli/extensions.yaml` (or legacy `agents-cli-extensions.yaml`) and the vendored copy under `extensions/`. Then it works offline: `agents-cli extension sync` restores the vendored copy, command overrides, and skills on a fresh checkout.
 
     If you also commit `.agents/skills/`, keep the `.agents-cli-extension` files in it: they tell `agents-cli` which skill folders belong to which extension.
 

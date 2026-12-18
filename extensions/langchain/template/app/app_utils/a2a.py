@@ -93,9 +93,14 @@ class LangGraphAgentExecutor(AgentExecutor):
         streamed = False
         final_reply = ""
         with _tracer.start_as_current_span("invoke_agent"):
+            session_id = task.context_id or task.id
             async for mode, data in self._agent.astream(
                 {"messages": [{"role": "user", "content": user_input}]},
-                config={"configurable": {"thread_id": task.context_id or task.id}},
+                config={
+                    "configurable": {"thread_id": session_id},
+                    # BigQuery agent_events rows carry session_id only from here.
+                    "metadata": {"session_id": session_id},
+                },
                 stream_mode=["messages", "values"],
             ):
                 if mode == "messages":
@@ -117,12 +122,21 @@ class LangGraphAgentExecutor(AgentExecutor):
                             getattr(messages[-1], "content", "")
                         )
 
-            if not streamed and final_reply:
+            if streamed:
+                await updater.add_artifact(
+                    [],
+                    artifact_id=artifact_id,
+                    name="response",
+                    append=True,
+                    last_chunk=True,
+                )
+            elif final_reply:
                 # Non-streaming node: emit the final reply as a single artifact.
                 await updater.add_artifact(
                     [Part(text=final_reply)],
                     artifact_id=artifact_id,
                     name="response",
+                    last_chunk=True,
                 )
         await updater.complete()
 

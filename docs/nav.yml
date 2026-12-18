@@ -42,6 +42,8 @@ nav:
         - Overview: guide/observability/index.md
         - Cloud Trace: guide/observability/cloud-trace.md
         - BigQuery Agent Analytics: guide/observability/bq-agent-analytics.md
+        - Upgrade to ATIF 2.0: guide/observability/upgrade-to-atif.md
+        - Where ACC reads trajectories: guide/observability/atif-sources.md
   - Reference:
     - CLI: cli/index.md
     - Skills: reference/skills.md

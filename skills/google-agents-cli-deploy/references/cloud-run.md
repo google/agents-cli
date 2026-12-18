@@ -30,7 +30,7 @@ Cloud SQL deployed without Terraform (for example `gcloud run deploy --add-cloud
 
 ## Auth, ingress and IAP
 
-The service deploys with `--no-allow-unauthenticated`, so every request needs an identity token. `agents-cli run --url` mints one. For curl, send `Authorization: Bearer $(gcloud auth print-identity-token)`. A 403 while testing usually means the header is missing.
+The service deploys with `--no-allow-unauthenticated` for new services. Updates check the service's IAM policy and pass `--no-allow-unauthenticated` if `allUsers` or `allAuthenticatedUsers` holds `roles/run.invoker` (or if the policy read fails), omitting it for already-private services so `roles/run.developer` needs no `setIamPolicy`. Every request needs an identity token. `agents-cli run --url` mints one. For curl, send `Authorization: Bearer $(gcloud auth print-identity-token)`. A 403 while testing usually means the header is missing.
 
 To test through a local proxy:
 

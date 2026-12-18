@@ -18,6 +18,9 @@ one persistent ADK /run_live WebSocket.
 
 from __future__ import annotations
 
+import uuid
+from typing import Any
+
 from google.genai import types as genai_types
 from websockets.exceptions import ConnectionClosed
 
@@ -25,12 +28,14 @@ from google.agents.cli._adk_client import (
     DEFAULT_WS_PATH,
     create_session,
     finished_transcript,
+    format_session_create_error,
     group_turns,
     is_transcription_event,
     stream_live_events,
 )
 from google.agents.cli._agent_platform_types import types
 from google.agents.cli._remote import resolve_agent_endpoints
+from google.agents.cli.eval import _dataset_catalog
 from google.agents.cli.eval._events import (
     final_response_content_from_events,
     parse_content_event,
@@ -45,8 +50,8 @@ from google.agents.cli.eval._events import (
 _UNGRADABLE_MIME_PREFIXES = ("audio/", "video/")
 
 # Content-less control frames the Live stream interleaves with content; skipped
-# rather than treated as malformed. Live-only: /run_sse never emits these, and
-# skipping a content-less SSE frame would undo the failure contract from #762.
+# rather than treated as malformed. Live-only: /run_sse never emits these, so
+# skipping them on /run_sse would hide malformed frames.
 _LIVE_CONTROL_KEYS = (
     "turnComplete",
     "interrupted",
@@ -236,28 +241,67 @@ def run_case_live(
     """
     try:
         user_turns = extract_user_turns(case)
+        session_cfg = _dataset_catalog.normalize_case_session(
+            case.model_extra or {},
+            case_id=case.eval_case_id or "<unnamed>",
+        )
     except Exception as exc:
         return case, str(exc)
+
+    pinned_user_id = (
+        str(session_cfg["user_id"])
+        if session_cfg and session_cfg.get("user_id")
+        else None
+    )
+    requested_session_id = session_cfg.get("session_id") if session_cfg else None
+    initial_state = (
+        dict(session_cfg["state"])
+        if session_cfg and session_cfg.get("state") is not None
+        else None
+    )
+    if pinned_user_id is not None:
+        effective_user_id = pinned_user_id
+    elif requested_session_id is not None:
+        effective_user_id = f"{user_id}-{uuid.uuid4().hex[:8]}"
+    else:
+        effective_user_id = user_id
 
     endpoints = resolve_agent_endpoints(base_url)
 
     # Conversation history accrues over the live socket; only seeded input
     # state has to be in place before the first turn.
     seed_events = [to_adk_event_payload(e) for e in input_state_events(case)]
-    try:
-        session_id = create_session(
-            endpoints.http_base,
-            app_name,
-            user_id,
-            headers=headers,
-            prior_events=seed_events or None,
-        )["id"]
-    except Exception as exc:
-        return case, f"Session create failed: {type(exc).__name__}: {exc}"
-
     source = [
         c.model_dump(mode="json", exclude_none=True, by_alias=True) for c in user_turns
     ]
+
+    try:
+        session_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "prior_events": seed_events or None,
+        }
+        if initial_state is not None:
+            session_kwargs["state"] = initial_state
+        if requested_session_id is not None:
+            session_kwargs["session_id"] = requested_session_id
+        session = create_session(
+            endpoints.http_base,
+            app_name,
+            effective_user_id,
+            **session_kwargs,
+        )
+        session_id = (
+            session.get("id") or requested_session_id
+            if requested_session_id is not None
+            else session["id"]
+        )
+    except Exception as exc:
+        return case, format_session_create_error(
+            exc,
+            base_url=endpoints.http_base,
+            user_id=effective_user_id,
+            session_id=requested_session_id,
+        )
 
     built_turns: list[types.evals.ConversationTurn] = []
     try:
@@ -269,7 +313,7 @@ def run_case_live(
                     session_id,
                     user_turns=source,
                     headers=headers,
-                    user_id=user_id,
+                    user_id=effective_user_id,
                 )
             )
         ):

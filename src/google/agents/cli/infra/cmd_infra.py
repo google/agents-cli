@@ -50,5 +50,5 @@ infra_group.add_lazy_command(
 infra_group.add_lazy_command(
     "datastore",
     "google.agents.cli.infra.cmd_datastore:cmd_infra_datastore",
-    "Removed: RAG is now a clone-and-study recipe.",
+    "(Deprecated) Removed: RAG is now a clone-and-study recipe.",
 )

@@ -445,15 +445,18 @@ def _resolve_latest_release_target(
         raise TemplatePinError(
             f"Could not list release tags of {repo_url}: {result.stderr.strip()}"
         )
-    tags = parse_ls_remote_release_tags(result.stdout)
+    newest_allowed = (
+        release_cap(running_version) if url_tracks_cli_releases(repo_url) else None
+    )
+    include_prereleases = newest_allowed is not None and newest_allowed.is_prerelease
+    tags = parse_ls_remote_release_tags(
+        result.stdout, include_prereleases=include_prereleases
+    )
     if not tags:
         raise TemplatePinError(
             f"{repo_url} has no release tags (vX.Y.Z); pass a branch, tag, or "
             "commit SHA to --to instead."
         )
-    newest_allowed = (
-        release_cap(running_version) if url_tracks_cli_releases(repo_url) else None
-    )
     eligible = [
         tag for tag in tags if newest_allowed is None or Version(tag) <= newest_allowed
     ]

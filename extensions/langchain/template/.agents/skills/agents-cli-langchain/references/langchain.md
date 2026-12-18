@@ -71,8 +71,8 @@ AGENTS_CLI_DISABLE_OVERRIDES=1 agents-cli run --url https://<service-url> --mode
 ## Journey
 
 ```bash
-agents-cli create my-lc-agent --agent google/agents-cli-extensions/core/langchain/template -d cloud_run
-cd my-lc-agent && agents-cli install
+agents-cli create my-lc-agent --template google/agents-cli-extensions/core/langchain/template -d cloud_run
+cd my-lc-agent && uv sync
 agents-cli run "hello"                     # in-process graph invocation, tool calls shown
 agents-cli eval run                        # generate traces, then grade them
 agents-cli deploy                          # only after the user approves the scores

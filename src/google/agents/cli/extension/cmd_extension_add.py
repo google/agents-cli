@@ -17,28 +17,36 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import click
 
 from google.agents.cli.__init__ import __version__
+from google.agents.cli._click import directory_option
 from google.agents.cli._fs import delete_folder, make_folders_writable
 from google.agents.cli._git import is_release_tag
+from google.agents.cli._project import MANIFEST_RELPATH
 from google.agents.cli._releases import LATEST
 from google.agents.cli._trust import require_confirmation
 from google.agents.cli.extension._deprecation import move_if_deprecated
+from google.agents.cli.extension._hub_hooks import (
+    foreign_hub_commands,
+    foreign_hub_refusal,
+)
 from google.agents.cli.extension._loader import (
-    RECOVERY_COMMANDS,
+    clear_cache,
     current_extension_set,
     is_out_of_range,
     load_extension_spec,
 )
 from google.agents.cli.extension._manifest import (
-    EXTENSIONS_FILE,
     ExtensionEntry,
     ExtensionListError,
     check_extension_list,
+    extensions_file_path,
     read_extension_entries,
     upsert_extension_entry,
 )
@@ -56,6 +64,7 @@ from google.agents.cli.extension._refs import (
     parse_ref,
     parse_version_ref,
 )
+from google.agents.cli.extension._reserved import filter_reserved_commands
 from google.agents.cli.extension._resolver import (
     CopyChangedError,
     ResolverError,
@@ -70,7 +79,6 @@ from google.agents.cli.extension._skills import (
     SkillExistsError,
     SkillUndoError,
     installed_skill_names,
-    link_skills_for_antigravity_if_global,
     other_scope_extensions,
     remove_skills,
     replace_skills,
@@ -138,23 +146,35 @@ def _incompatible_pin_hint(ref: ExtensionRef) -> str:
 
 
 def _check_reserved_commands(spec: ExtensionSpec | None) -> None:
-    """Refuse an extension that claims a reserved command (see RECOVERY_COMMANDS).
+    """Refuse an extension that claims a reserved command (see `extension._reserved`).
 
     Caught at install because that is where a human can read why. The loader
     ignores such a claim too, for manifests edited by hand.
     """
     if spec is None:
         return
-    reserved = sorted({c.name for c in spec.commands} & RECOVERY_COMMANDS)
+    reserved = filter_reserved_commands(c.name for c in spec.commands)
     if reserved:
         raise click.ClickException(
             f"Extension claims {', '.join(repr(r) for r in reserved)}, which "
-            "cannot be overridden: these commands inspect, set up or repair "
-            "agents-cli and its extensions, so they always run the built-in."
+            "cannot be overridden: these commands set up, repair or report on "
+            "agents-cli, its extensions and your agents, so they always run the "
+            "built-in."
         )
 
 
-def _check_command_conflicts(spec: ExtensionSpec | None, scope: str) -> None:
+def _check_hub_commands(name: str, spec: ExtensionSpec | None) -> None:
+    """Refuse an extension that declares another extension's `hub.<name>` commands."""
+    if spec is None:
+        return
+    foreign = foreign_hub_commands(name, [c.name for c in spec.commands])
+    if foreign:
+        raise click.ClickException(foreign_hub_refusal(name, foreign))
+
+
+def _check_command_conflicts(
+    spec: ExtensionSpec | None, scope: str, *, cwd: Path | None = None
+) -> None:
     """Raise if the candidate claims a command *another* extension already owns.
 
     Re-adding the same name at the same scope is a replace, which is how a pin
@@ -163,7 +183,7 @@ def _check_command_conflicts(spec: ExtensionSpec | None, scope: str) -> None:
     """
     if spec is None:
         return
-    installed = current_extension_set()
+    installed = current_extension_set(cwd=cwd)
     clashes = sorted(
         (contribution.name, owner.extension_name)
         for contribution in spec.commands
@@ -181,6 +201,7 @@ def _check_command_conflicts(spec: ExtensionSpec | None, scope: str) -> None:
 
 @click.command("add")
 @click.argument("reference")
+@directory_option(help="Project directory (defaults to the current directory).")
 @click.option(
     "--global",
     "global_",
@@ -217,6 +238,8 @@ def cmd_add(
     ref_override: str | None,
     version: str | None,
     auto_approve: bool,
+    *,
+    directory: Path | None = None,
 ) -> None:
     """Add an extension from git, a local path, or PyPI."""
     scope = "user" if global_ else "project"
@@ -252,15 +275,16 @@ def cmd_add(
 
     ref = move_if_deprecated(ref, pin=pin)
 
-    root = scope_root(scope)
+    root = scope_root(scope, cwd=directory)
     if root is None:
+        expected = (directory if directory is not None else Path.cwd()) / MANIFEST_RELPATH
         raise click.ClickException(
-            "No agents-cli-manifest.yaml found. Run inside a project (extensions "
-            "install at project scope by default), or pass --global to install "
-            "for all projects."
+            f"No project manifest found at {expected}. "
+            "Run inside a project (extensions install at project scope by default), "
+            "pass -C/--directory PATH, or pass --global to install for all projects."
         )
 
-    manifest = root / EXTENSIONS_FILE
+    manifest = extensions_file_path(root, scope)
     try:
         check_extension_list(manifest)
     except (OSError, ExtensionListError) as e:
@@ -283,6 +307,7 @@ def cmd_add(
     except ResolverError as e:
         raise click.ClickException(str(e)) from e
     name, extension_dir = _materialize_or_fail(ref, sha, root, installed_extensions)
+    recorded_ref = _anchor_local_ref(ref, scope, root)
 
     # Every gate runs before anything is recorded, so a refused install leaves
     # no entry to roll back. The vendored copy has to exist first (the gates read
@@ -293,7 +318,8 @@ def cmd_add(
         _check_other_scope(name, scope, other_scope, spec, skills_dir)
         _check_compat(spec, ref)
         _check_reserved_commands(spec)
-        _check_command_conflicts(spec, scope)
+        _check_hub_commands(name, spec)
+        _check_command_conflicts(spec, scope, cwd=directory)
         removed_skills = _replace_skills_or_fail(
             spec, skills_dir, name, installed_extensions | other_scope
         )
@@ -308,9 +334,10 @@ def cmd_add(
             raise _still_recorded(e.format_message(), ref, extension_dir) from e
         raise
 
-    entry = ExtensionEntry.for_ref(ref, name=name, sha=sha, scope=scope)
+    entry = ExtensionEntry.for_ref(recorded_ref, name=name, sha=sha, scope=scope)
     try:
         upsert_extension_entry(manifest, entry)
+        clear_cache()
     except (OSError, ExtensionListError) as e:
         if name in installed_extensions:
             raise click.ClickException(
@@ -322,11 +349,11 @@ def cmd_add(
         raise click.ClickException(
             f"Could not record {name!r} in {manifest}: {e}\nNothing was installed."
         ) from e
-    # Even when no skill changed, a skill folder deleted by hand leaves a dead link.
-    if skills_dir.is_dir():
-        link_skills_for_antigravity_if_global(skills_dir)
 
-    click.secho(f"Added extension {name!r} ({scope} scope) from {ref.raw}.", fg="green")
+    click.secho(
+        f"Added extension {name!r} ({scope} scope) from {recorded_ref.raw}.",
+        fg="green",
+    )
     report_skill_changes(spec, name, skills_dir, removed_skills)
     click.secho(
         "Extensions are experimental; the manifest format may still change.",
@@ -346,6 +373,30 @@ def _materialize_or_fail(
         raise click.ClickException(str(e)) from e
     except ResolverError as e:
         raise click.ClickException(str(e)) from e
+
+
+def _anchor_local_ref(ref: ExtensionRef, scope: str, root: Path) -> ExtensionRef:
+    """Anchor a relative ``local@`` ref to the target scope root.
+
+    Project-scope paths are stored relative to the project root (with POSIX
+    separators) so ``sync`` and ``update`` resolve them identically from any
+    directory; user-scope paths are stored absolute so they work across projects.
+    """
+    if ref.kind != "local" or Path(ref.upstream).is_absolute():
+        return ref
+    src_abs = Path(ref.upstream).resolve()
+    if scope == "user":
+        anchored = str(src_abs)
+    else:
+        try:
+            anchored = Path(os.path.relpath(src_abs, root.resolve())).as_posix()
+        except ValueError:
+            # Windows cross-drive paths have no common relative path.
+            anchored = str(src_abs)
+    raw = f"{LOCAL_PREFIX}{anchored}"
+    if ref.selector:
+        raw = f"{raw}#{ref.selector}"
+    return replace(ref, raw=raw, upstream=anchored)
 
 
 def _still_recorded(
@@ -369,7 +420,7 @@ def _replace_skills_or_fail(
     except SkillExistsError as e:
         raise click.ClickException(e.with_retry("run add again")) from e
     except SkillUndoError as e:
-        # `install` only restores skills of recorded extensions.
+        # `extension sync` only restores skills of recorded extensions.
         message = (
             str(e)
             if extension_name in installed_extensions

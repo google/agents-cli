@@ -26,8 +26,13 @@ ENDPOINT = "/a2a/app"
 HOST = None
 # Agent Runtime has no service URL, so its staging step passes no host: the A2A
 # route sits under the engine's passthrough path.
-if os.path.exists("deployment_metadata.json"):
-    with open("deployment_metadata.json", encoding="utf-8") as f:
+_METADATA_PATH = (
+    ".agents-cli/deployment_metadata.json"
+    if os.path.exists(".agents-cli/deployment_metadata.json")
+    else "deployment_metadata.json"
+)
+if os.path.exists(_METADATA_PATH):
+    with open(_METADATA_PATH, encoding="utf-8") as f:
         _runtime_id = json.load(f).get("remote_agent_runtime_id")
     if _runtime_id:
         HOST = f"https://{_runtime_id.split('/')[3]}-aiplatform.googleapis.com"

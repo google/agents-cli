@@ -20,15 +20,18 @@ with runtime checks via ProjectConfig.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import logging
 import os
 import re
+import tempfile
+import uuid
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import agentplatform
 import backoff
@@ -41,7 +44,9 @@ from google.genai.types import EncryptionSpec
 from google.agents.cli import _sdk_compat
 from google.agents.cli._agent_platform import AgentPlatformClient
 from google.agents.cli._agent_platform_types import types
+from google.agents.cli._defaults import DEFAULT_REGION
 from google.agents.cli._error_details import format_error_details
+from google.agents.cli._gcp_project import get_gcp_project_number
 from google.agents.cli._project import (
     DEFAULT_FRAMEWORK,
     ProjectConfig,
@@ -62,17 +67,26 @@ from google.agents.cli.deploy._agent_identity import (
     grant_roles_to_principal,
     should_use_agent_identity,
 )
+from google.agents.cli.deploy._bare_adk import (
+    is_bare_python_adk_dir,
+    stage_bare_adk_build_context,
+)
 from google.agents.cli.deploy._operation import (
-    METADATA_FILE,
-    METADATA_LOCK_FILE,
+    LEGACY_METADATA_FILE,
     OperationClaim,
     claim_operation,
     clear_operation,
     complete_operation,
+    deployment_target_key,
+    extract_project_and_location_from_resource,
     is_starting_claim_stale,
+    metadata_relpath,
     parse_started_at,
+    read_deployment_metadata_project,
+    read_deployment_metadata_service_name,
     read_operation,
     read_remote_agent_runtime_id,
+    read_remote_agent_runtime_id_for_target,
     write_operation,
 )
 from google.agents.cli.deploy._utils import (
@@ -83,6 +97,7 @@ from google.agents.cli.deploy._utils import (
     DEFAULT_MIN_INSTANCES,
     KeyValueChanges,
     MachineShape,
+    check_dockerfile_lockfile,
     drop_default_env_var_removals,
     parse_kv_flag,
     parse_secret_refs,
@@ -159,7 +174,13 @@ _ADK_ARTIFACT_METHODS = frozenset(
 
 
 # Always ignored, mirroring gcloud's generated .gcloudignore defaults.
-_DEFAULT_IGNORE_LINES = (".git", ".gcloudignore", ".gitignore", METADATA_LOCK_FILE)
+# Basename pattern (no slash) matches both root and `.agents-cli/` lockfiles.
+_DEFAULT_IGNORE_LINES = (
+    ".git",
+    ".gcloudignore",
+    ".gitignore",
+    f"{LEGACY_METADATA_FILE}.lock",
+)
 
 
 _INCLUDE_DIRECTIVE = "#!include:"
@@ -340,7 +361,7 @@ def deploy_agent_runtime(
     cfg: ProjectConfig,
     project: str,
     display_name: str | None = None,
-    location: str = "us-east1",
+    location: str = DEFAULT_REGION,
     description: str | None = None,
     source_packages: list[str] | None = None,
     env_var_changes: KeyValueChanges = _NO_CHANGES,
@@ -363,6 +384,9 @@ def deploy_agent_runtime(
     port: int | None = None,
     framework: str = DEFAULT_FRAMEWORK,
     kms_key: str | None = None,
+    allow_new_service_name: bool = False,
+    on_resource_ready: Callable[[str, str | None], None] | None = None,
+    persist_metadata: bool = True,
 ) -> types.Runtime | None:
     """Deploy the agent to Agent Runtime in Gemini platform.
 
@@ -423,12 +447,28 @@ def deploy_agent_runtime(
 
     display_name = display_name or resolve_service_name(cfg, None)
 
+    auto_packaged = not source_packages
+    use_bare_adk = False
     if not image:
         # Agent Runtime builds from the project's Dockerfile, so upload the tree.
         source_packages = source_packages or _packaged_files(Path.cwd())
-
-        if not os.path.exists("Dockerfile"):
+        if (
+            auto_packaged
+            and not os.path.exists("Dockerfile")
+            and is_bare_python_adk_dir(Path.cwd())
+        ):
+            use_bare_adk = True
+        elif not os.path.exists("Dockerfile"):
             raise click.ClickException(_missing_dockerfile_error(cfg))
+        elif auto_packaged and "./Dockerfile" not in source_packages:
+            raise click.ClickException(
+                "Dockerfile is present but excluded by .gcloudignore/.gitignore.\n"
+                "  Remove the matching ignore pattern so the deploy can package it."
+            )
+        if not use_bare_adk:
+            check_dockerfile_lockfile(
+                Path.cwd(), source_packages if auto_packaged else None
+            )
     # Only binding an egress gateway needs the CA; an empty value unbinds.
     if agent_gateway_egress:
         _require_gateway_ready_project(cfg)
@@ -465,15 +505,47 @@ def deploy_agent_runtime(
     )
     agentplatform.init(project=project, location=location)
 
-    # Atomically claim ownership before target revalidation and mutation
-    claim = claim_operation(
-        project=project,
-        location=location,
-        deployment_target="agent_runtime",
-    )
+    # Atomically claim ownership before target revalidation and mutation.
+    # Bare folders (no manifest, no existing metadata) keep everything in memory
+    # so deploy writes no deployment_metadata.json.
+    if persist_metadata:
+        claim = claim_operation(
+            project=project,
+            location=location,
+            deployment_target="agent_runtime",
+        )
+    else:
+        claim = OperationClaim(
+            owner_id=uuid.uuid4().hex,
+            project=project,
+            location=location,
+            deployment_target="agent_runtime",
+            started_at=datetime.datetime.now(tz=datetime.UTC).isoformat(),
+            prior_bytes=None,
+            persist=False,
+        )
 
-    with claim:
-        matching_agents = _resolve_target_agent(client, display_name)
+    with contextlib.ExitStack() as staging_stack, claim:
+        staging_dir: Path | None = None
+        if use_bare_adk:
+            staging_dir = Path(
+                staging_stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="acc-bare-adk-")
+                )
+            )
+            source_packages = stage_bare_adk_build_context(
+                Path.cwd(), staging_dir, source_packages or []
+            )
+            click.echo(
+                "📦 No Dockerfile found; staging a temporary ADK container build context..."
+            )
+        matching_agents = _resolve_target_agent(
+            client,
+            display_name,
+            project=project,
+            location=location,
+            allow_new_service_name=allow_new_service_name,
+        )
 
         # Pre-existence flag must be computed before setup_agent_identity: that call
         # creates a bare identity agent (no deployment spec), but it's still a
@@ -601,7 +673,7 @@ def deploy_agent_runtime(
             # Likewise for env vars.
             runtime_env_vars = replace(
                 env_var_changes, updates=runtime_env_vars, removals=env_var_removals
-            ).apply(_existing_plain_env_vars(existing))
+            ).apply(existing_plain_env_vars(existing))
             # The labels mask path replaces the whole map, so send it in full.
             if label_changes.updates or label_changes.removals or label_changes.clear:
                 resolved_labels = label_changes.apply(_existing_labels(existing))
@@ -690,13 +762,14 @@ def deploy_agent_runtime(
             config_kwargs["encryption_spec"] = EncryptionSpec(kms_key_name=kms_key)
 
         config = types.AgentRuntimeConfig(**config_kwargs)
-        api_config = _create_api_config(
-            client=client,
-            config=config,
-            action=action_mode,
-            agent_gateway_egress=agent_gateway_egress,
-            agent_gateway_ingress=agent_gateway_ingress,
-        )
+        with contextlib.chdir(staging_dir) if staging_dir else contextlib.nullcontext():
+            api_config = _create_api_config(
+                client=client,
+                config=config,
+                action=action_mode,
+                agent_gateway_egress=agent_gateway_egress,
+                agent_gateway_ingress=agent_gateway_ingress,
+            )
         # The SDK leaves secret_env out of the update mask when it sends no
         # secrets, which keeps the live ones.
         if clears_all_secrets:
@@ -771,6 +844,7 @@ def deploy_agent_runtime(
                 click.echo(f"  {key}: {format_env_value(value)}")
 
         # Setup agent identity on first deployment (remote identity creation pre-step)
+        notified_resource = False
         if agent_identity and not matching_agents:
             claim.mark_mutation_started()
             matching_agents = [
@@ -784,18 +858,29 @@ def deploy_agent_runtime(
                     f"Agent Runtime created the agent identity for {display_name} "
                     "but returned no resource name. Rerun `agents-cli deploy` to retry."
                 )
+            if on_resource_ready is not None:
+                on_resource_ready(resource_name, None)
+                notified_resource = True
             runtime_env_vars["APP_URL"] = build_agent_runtime_passthrough_url(
                 location, resource_name
             )
             config_kwargs["env_vars"] = runtime_env_vars
             config = types.AgentRuntimeConfig(**config_kwargs)
-            api_config = _create_api_config(
-                client=client,
-                config=config,
-                action="update",
-                agent_gateway_egress=agent_gateway_egress,
-                agent_gateway_ingress=agent_gateway_ingress,
-            )
+            with (
+                contextlib.chdir(staging_dir) if staging_dir else contextlib.nullcontext()
+            ):
+                api_config = _create_api_config(
+                    client=client,
+                    config=config,
+                    action="update",
+                    agent_gateway_egress=agent_gateway_egress,
+                    agent_gateway_ingress=agent_gateway_ingress,
+                )
+        elif matching_agents and on_resource_ready is not None:
+            existing_api_resource = matching_agents[0].api_resource
+            if existing_api_resource is not None and existing_api_resource.name:
+                on_resource_ready(existing_api_resource.name, None)
+                notified_resource = True
 
         if container_spec and resource_name and not has_deployment:
             try:
@@ -831,7 +916,13 @@ def deploy_agent_runtime(
             agent_gateway_egress=agent_gateway_egress,
             agent_gateway_ingress=agent_gateway_ingress,
             claim=claim,
+            build_dir=staging_dir,
         )
+        if on_resource_ready is not None and (not notified_resource or no_wait):
+            op_resource = _get_resource_name_from_operation(operation_name)
+            if op_resource:
+                on_resource_ready(op_resource, operation_name)
+                notified_resource = True
         logs_url = build_agent_engine_logs_url(operation_name, project)
 
         click.echo(f"   Operation: {operation_name}\n   Monitor deploy logs: {logs_url}")
@@ -848,7 +939,8 @@ def deploy_agent_runtime(
         )
         if completed_op.error:
             claim.completed = True
-            clear_operation(owner_id=claim.owner_id)
+            if persist_metadata:
+                clear_operation(owner_id=claim.owner_id)
             raise click.ClickException(
                 _deployment_failed_message(
                     completed_op.error,
@@ -866,7 +958,15 @@ def deploy_agent_runtime(
         if migrates_to_agent_identity:
             grant_agent_identity_roles(project, remote_agent)
 
-        write_deployment_metadata(remote_agent, cfg, owner_id=claim.owner_id)
+        if persist_metadata:
+            write_deployment_metadata(
+                remote_agent,
+                cfg,
+                owner_id=claim.owner_id,
+                project=project,
+                location=location,
+                service_name=display_name,
+            )
         claim.completed = True
         if cfg.is_a2a:
             _sync_agent_card(
@@ -880,9 +980,13 @@ def deploy_agent_runtime(
 def check_agent_runtime_operation(
     cfg: ProjectConfig,
     project: str,
-    location: str = "us-east1",
-) -> None:
-    """Check the status of a pending Agent Runtime deploy operation."""
+    location: str | None = None,
+) -> tuple[Literal["ready", "in_progress", "cleared"], str | None]:
+    """Check the status of a pending Agent Runtime deploy operation.
+
+    Returns the deploy's state (`ready`, `in_progress`, or `cleared` for a stale
+    claim) and the engine's resource name once it is ready.
+    """
     op_data = read_operation()
     if not op_data:
         raise click.ClickException(
@@ -901,15 +1005,15 @@ def check_agent_runtime_operation(
                 f"Cleared stale deployment claim '{owner_id}' (state='{state}', started at {started_at}) "
                 "because the deploying process is no longer running."
             )
-            return
+            return "cleared", None
         raise click.ClickException(
             f"Deployment operation is in '{state}' state (owner: {owner_id}, started at {started_at}) "
             "without a confirmed remote operation name.\n"
             "  The deployment process may still be initiating the remote operation, or was interrupted.\n"
-            "  Reconcile deployment_metadata.json or check Google Cloud Console before retrying."
+            f"  Reconcile {metadata_relpath()} or check Google Cloud Console before retrying."
         )
 
-    location = location if location != "us-east1" else op_data.get("location", location)
+    location = location or op_data.get("location") or DEFAULT_REGION
     started_at = op_data.get("started_at", "")
     owner_id = op_data.get("owner_id")
 
@@ -933,28 +1037,35 @@ def check_agent_runtime_operation(
         resource_name = _get_resource_name_from_operation(operation_name)
         remote_agent = client.runtimes.get(name=resource_name)
 
-        write_deployment_metadata(remote_agent, cfg, owner_id=owner_id)
+        write_deployment_metadata(
+            remote_agent,
+            cfg,
+            owner_id=owner_id,
+            project=project,
+            location=location,
+        )
         if cfg.is_a2a:
             _sync_agent_card(
                 client, remote_agent, cfg, resource_name=resource_name, location=location
             )
         print_deployment_success(remote_agent, location, project, cfg)
         clear_operation(owner_id=owner_id)
-    else:
-        elapsed = ""
-        start = parse_started_at(started_at)
-        if start is not None:
-            delta = datetime.datetime.now(tz=datetime.UTC) - start
-            minutes = int(delta.total_seconds() // 60)
-            seconds = int(delta.total_seconds() % 60)
-            elapsed = f" ({minutes}m {seconds}s elapsed)"
+        return "ready", resource_name
+    elapsed = ""
+    start = parse_started_at(started_at)
+    if start is not None:
+        delta = datetime.datetime.now(tz=datetime.UTC) - start
+        minutes = int(delta.total_seconds() // 60)
+        seconds = int(delta.total_seconds() % 60)
+        elapsed = f" ({minutes}m {seconds}s elapsed)"
 
-        click.echo(
-            f"⏳ Deployment still in progress{elapsed}\n"
-            f"   Operation: {operation_name}\n"
-            f"   Monitor deploy logs: {build_agent_engine_logs_url(operation_name, project)}\n"
-            "   Run 'agents-cli deploy --status' again to check."
-        )
+    click.echo(
+        f"⏳ Deployment still in progress{elapsed}\n"
+        f"   Operation: {operation_name}\n"
+        f"   Monitor deploy logs: {build_agent_engine_logs_url(operation_name, project)}\n"
+        "   Run 'agents-cli deploy --status' again to check."
+    )
+    return "in_progress", None
 
 
 def list_agent_runtime_deployments(project: str, location: str) -> None:
@@ -1216,17 +1327,77 @@ def _build_runtime_env_vars(
     return runtime_env_vars
 
 
+def _metadata_id_matches_target(
+    target_id: str,
+    project: str | None,
+    location: str | None,
+) -> bool:
+    """Return False when ``target_id`` belongs to a different GCP project or region.
+
+    Prevents a deploy targeting Project B (or Region B) from silently mutating
+    an existing engine recorded in ``deployment_metadata.json`` for Project A.
+    """
+    res_project, res_location = extract_project_and_location_from_resource(target_id)
+    if location and res_location and res_location.lower() != location.lower():
+        return False
+    if project:
+        recorded_project = read_deployment_metadata_project()
+        if recorded_project and recorded_project != project:
+            return False
+        if res_project and res_project != project:
+            if res_project.isdigit():
+                target_number = get_gcp_project_number(project)
+                if target_number and target_number != res_project:
+                    return False
+            else:
+                return False
+    return True
+
+
 def _resolve_target_agent(
     client: AgentPlatformClient,
     display_name: str,
+    *,
+    project: str | None = None,
+    location: str | None = None,
+    allow_new_service_name: bool = False,
 ) -> list[Any]:
     """Resolve the target Agent Runtime agent by ID or display name.
 
     Target resolution:
-    1. Prefer the ID recorded in metadata.
-    2. If it does not exist, fall back to listing by display_name, but only if unambiguous.
+    1. Prefer the ID recorded in metadata if it belongs to the requested
+       project, location, and service name.
+    2. Otherwise, fall back to listing by display_name in the requested project
+       and location, but only if unambiguous.
     """
-    target_id = read_remote_agent_runtime_id()
+    meta_label = metadata_relpath()
+    mapped_id, has_deployments_map = read_remote_agent_runtime_id_for_target(
+        project, location, display_name
+    )
+    if has_deployments_map:
+        target_id = mapped_id
+    else:
+        target_id = read_remote_agent_runtime_id()
+        if target_id:
+            recorded_service_name = read_deployment_metadata_service_name()
+            if recorded_service_name and recorded_service_name != display_name:
+                logging.info(
+                    "Ignoring recorded Agent Runtime ID '%s' from %s because it was deployed as '%s', not '%s'.",
+                    target_id,
+                    meta_label,
+                    recorded_service_name,
+                    display_name,
+                )
+                target_id = None
+            elif not _metadata_id_matches_target(target_id, project, location):
+                logging.info(
+                    "Ignoring recorded Agent Runtime ID '%s' from %s because it does not match target %s/%s.",
+                    target_id,
+                    meta_label,
+                    project,
+                    location,
+                )
+                target_id = None
 
     matching_agents: list[Any] = []
 
@@ -1237,24 +1408,34 @@ def _resolve_target_agent(
             # If the engine was found but its display name was changed out of band, warn or fail?
             # Issue requests: "Before mutation, validate its project number, location, deployment target, resource name, and actual display name. Reject stale or inconsistent metadata."
             if existing.api_resource.display_name != display_name:
-                raise click.ClickException(
-                    f"Agent Runtime '{target_id}' has display name "
-                    f"'{existing.api_resource.display_name}', but expected '{display_name}'.\n"
-                    "  If this is correct, pass the correct --service-name.\n"
-                    f"  If the metadata in {METADATA_FILE} is stale, delete it and try again."
-                )
-            matching_agents = [existing]
+                if allow_new_service_name and not has_deployments_map:
+                    logging.info(
+                        "Recorded Agent Runtime '%s' has display name '%s', which differs from requested --service-name '%s'; resolving by display name instead.",
+                        target_id,
+                        existing.api_resource.display_name,
+                        display_name,
+                    )
+                    target_id = None
+                else:
+                    raise click.ClickException(
+                        f"Agent Runtime '{target_id}' has display name "
+                        f"'{existing.api_resource.display_name}', but expected '{display_name}'.\n"
+                        "  If this is correct, pass the correct --service-name.\n"
+                        f"  If the metadata in {meta_label} is stale, delete it and try again."
+                    )
+            else:
+                matching_agents = [existing]
         except APIError as e:
             if e.code == 404:
                 raise click.ClickException(
                     f"Agent Runtime '{target_id}' not found.\n"
-                    f"  The resource recorded in {METADATA_FILE} may have been deleted.\n"
+                    f"  The resource recorded in {meta_label} may have been deleted.\n"
                     "  Delete the metadata file to deploy a new engine, or check your permissions."
                 ) from e
             raise click.ClickException(
                 f"Error reading Agent Runtime '{target_id}': {e}"
             ) from e
-    else:
+    if not target_id:
         # Fall back to display_name scan
         existing_agents = list(client.runtimes.list())
         matching_agents = [
@@ -1266,7 +1447,7 @@ def _resolve_target_agent(
             raise click.ClickException(
                 f"Found {len(matching_agents)} Agent Runtime deployments named '{display_name}'.\n"
                 "  A display-name update is ambiguous. Delete the duplicates or "
-                f"ensure the correct resource ID is recorded in {METADATA_FILE}."
+                f"ensure the correct resource ID is recorded in {meta_label}."
             )
 
     return matching_agents
@@ -1335,7 +1516,41 @@ def _is_agent_identity_principal(effective_identity: str | None) -> bool:
     )
 
 
-def _existing_plain_env_vars(agent: types.Runtime) -> dict[str, str]:
+def agent_runtime_writer(
+    agent: types.Runtime | None, service_account: str | None
+) -> str | None:
+    """The identity a deployed agent runs as, as an IAM member, or None when unknown."""
+    api_resource = agent.api_resource if agent else None
+    spec = api_resource.spec if api_resource else None
+    identity = spec.effective_identity if spec else None
+    if _is_agent_identity_principal(identity):
+        return f"principal://{identity}"
+    if identity and "@" in identity:
+        return identity if ":" in identity else f"serviceAccount:{identity}"
+    return f"serviceAccount:{service_account}" if service_account else None
+
+
+def agent_runtime_env(
+    *, project: str, location: str, display_name: str
+) -> dict[str, str]:
+    """Plain env vars of the deployed agent; {} only when no agent matches.
+
+    Raises when the lookup fails, so a deploy never repoints on a guess.
+    """
+    client = AgentPlatformClient(
+        project=project, location=location, api_version="v1beta1"
+    )
+    matching = _resolve_target_agent(
+        client, display_name, project=project, location=location
+    )
+    if not matching:
+        return {}
+    return existing_plain_env_vars(
+        client.runtimes.get(name=matching[0].api_resource.name)
+    )
+
+
+def existing_plain_env_vars(agent: types.Runtime) -> dict[str, str]:
     """Plain env vars on a deployed Agent Runtime, as ``{name: value}``.
 
     An update replaces the whole ``deployment_spec.env`` block, so re-sending
@@ -1619,6 +1834,7 @@ def _start_and_record_operation(
     agent_gateway_egress: str | None = None,
     agent_gateway_ingress: str | None = None,
     claim: OperationClaim | None = None,
+    build_dir: Path | None = None,
 ) -> str:
     """Start the create/update operation and persist it so ``deploy --status``
     can recover it if the command is interrupted."""
@@ -1638,14 +1854,15 @@ def _start_and_record_operation(
         claim.mark_mutation_started()
 
     try:
-        if matching_agents:
-            operation_name = _sdk_compat.start_update(
-                client,
-                name=matching_agents[0].api_resource.name,
-                config=api_config,
-            )
-        else:
-            operation_name = _sdk_compat.start_create(client, config=api_config)
+        with contextlib.chdir(build_dir) if build_dir else contextlib.nullcontext():
+            if matching_agents:
+                operation_name = _sdk_compat.start_update(
+                    client,
+                    name=matching_agents[0].api_resource.name,
+                    config=api_config,
+                )
+            else:
+                operation_name = _sdk_compat.start_create(client, config=api_config)
     except APIError as exc:
         encryption_spec = config.encryption_spec if config else None
         kms_key = encryption_spec.kms_key_name if encryption_spec else None
@@ -1717,11 +1934,16 @@ def write_deployment_metadata(
     remote_agent: types.Runtime,
     cfg: ProjectConfig,
     owner_id: str | None = None,
+    *,
+    project: str | None = None,
+    location: str | None = None,
+    service_name: str | None = None,
 ) -> None:
     """Write deployment metadata to file, merging siblings and clearing owned claim."""
     api_resource = remote_agent.api_resource
     assert api_resource is not None, "deployed agent has no api_resource"
-    metadata = {
+    resolved_service_name = service_name or getattr(api_resource, "display_name", None)
+    metadata: dict[str, Any] = {
         "remote_agent_runtime_id": api_resource.name,
         "deployment_target": "agent_runtime",
         "is_a2a": cfg.is_a2a,
@@ -1730,9 +1952,21 @@ def write_deployment_metadata(
         "app_name": cfg.app_name,
         "deployment_timestamp": datetime.datetime.now(tz=datetime.UTC).isoformat(),
     }
+    if project:
+        metadata["project"] = project
+    if location:
+        metadata["location"] = location
+    if isinstance(resolved_service_name, str) and resolved_service_name.strip():
+        metadata["service_name"] = resolved_service_name.strip()
+        if project and location and api_resource.name:
+            metadata["deployments"] = {
+                deployment_target_key(
+                    project, location, resolved_service_name.strip()
+                ): api_resource.name
+            }
 
     complete_operation(metadata_update=metadata, owner_id=owner_id)
-    logging.info(f"Agent Runtime ID written to {METADATA_FILE}")
+    logging.info("Agent Runtime ID written to %s", metadata_relpath())
 
 
 def _sync_agent_card(
@@ -1864,6 +2098,10 @@ def print_deployment_success(
         print("\n✅ Deployment successful!")
 
     print(f"Agent Runtime ID: {resource_name}")
+    print(
+        f"HTTP Passthrough URL: "
+        f"{build_agent_runtime_passthrough_url(location, resource_name)}"
+    )
 
     spec = api_resource.spec
     identity = spec.effective_identity if spec else None

@@ -22,13 +22,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
-from filelock import FileLock, Timeout
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
@@ -59,6 +59,9 @@ from google.agents.cli.extension._pypi import (
 )
 from google.agents.cli.extension._refs import (
     ExtensionRef,
+    bundled_first_party_extensions,
+    first_party_extension_aliases,
+    is_bundled_first_party_name,
     pypi_source,
     tracks_cli_releases,
 )
@@ -67,7 +70,7 @@ from google.agents.cli.scaffold.utils.fs import source_ignore_patterns
 
 # An extension name becomes a directory component under the vendoring root, so it
 # must not contain path separators or traversal — reject anything else.
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def validate_extension_name(name: str) -> str:
@@ -77,7 +80,7 @@ def validate_extension_name(name: str) -> str:
     ``rmtree``s and recreates) against a malicious ``name:`` (e.g. ``../../x``)
     read from an upstream extension file or a committed manifest.
     """
-    if name in (".", "..") or not _SAFE_NAME_RE.match(name):
+    if name in (".", "..") or not _SAFE_NAME_RE.fullmatch(name):
         raise ResolverError(
             f"unsafe extension name {name!r}: use only letters, digits, '.', '_', '-'."
         )
@@ -93,6 +96,49 @@ STAMP_FILE = ".agents-cli-extension-sha"
 
 # Recorded as the pin of a `local@` extension, which has no commit to point at.
 LOCAL_SHA = "local"
+
+# Recorded as the pin of a bundled first-party extension.
+BUNDLED_SHA = "bundled"
+
+
+def bundled_first_party_dir(selector: str | None) -> Path | None:
+    """Return the bundled directory for a bundled first-party extension, if available.
+
+    Checks the wheel-packaged `_bundled/<name>` directory first, then a repo
+    checkout's `extensions/<name>` when running from an editable install.
+    Legacy aliases (such as `substrate` -> `ax`) resolve to their canonical bundle.
+    """
+    if not selector or not is_bundled_first_party_name(selector):
+        return None
+    canonical = first_party_extension_aliases().get(selector, selector)
+    pkg_bundled = Path(__file__).resolve().parent / "_bundled" / canonical
+    if (pkg_bundled / EXTENSION_FILE).is_file():
+        return pkg_bundled
+    parents = Path(__file__).resolve().parents
+    if len(parents) > 5 and parents[4].name == "src":
+        cli_root = parents[5]
+        if (cli_root / "pyproject.toml").is_file():
+            checkout_ext = cli_root / "extensions" / canonical
+            if (checkout_ext / EXTENSION_FILE).is_file():
+                return checkout_ext
+    return None
+
+
+def available_bundled_first_party_extensions() -> tuple[str, ...]:
+    """Return sorted names of first-party extensions bundled in this installation."""
+    return tuple(
+        name
+        for name in sorted(bundled_first_party_extensions())
+        if bundled_first_party_dir(name) is not None
+    )
+
+
+def skip_symlinks(directory: str, names: list[str]) -> set[str]:
+    """Names in ``directory`` that are symlinks, for ``copytree(ignore=...)``."""
+    skipped = {n for n in names if Path(directory, n).is_symlink()}
+    for name in sorted(skipped):
+        logging.warning("Skipping symlink in extension source: %s", Path(directory, name))
+    return skipped
 
 
 def _git_ignored(root: Path) -> frozenset[str]:
@@ -156,21 +202,31 @@ class _SourceExclusions:
     or ``tmp/ext/key.json -> ../creds.json`` would copy a file git ignores.
     """
 
-    def __init__(self, source: Path, gitignore_root: Path | None):
+    def __init__(
+        self,
+        source: Path,
+        gitignore_root: Path | None,
+        *,
+        skip_top_level_dirs: frozenset[str] = frozenset(),
+    ):
         # None for a git checkout. It holds tracked files and nothing else, so
         # there is nothing ignored in it to find — and asking anyway would drop
         # a force-added file that the commit genuinely contains.
+        self._source_real = os.path.realpath(source)
         self._root = os.path.realpath(gitignore_root) if gitignore_root else ""
         self._ignored = _git_ignored(gitignore_root) if gitignore_root else frozenset()
         self._source_parts: tuple[str, ...] = ()
+        self._skip_top_level_dirs = skip_top_level_dirs
         if gitignore_root:
-            self._source_parts = self._relative_parts(os.path.realpath(source)) or ()
+            self._source_parts = self._relative_parts(self._source_real) or ()
 
     def __call__(self, directory: str, names: list[str]) -> set[str]:
         excluded = source_ignore_patterns(directory, names)
+        real_dir = os.path.realpath(directory)
+        if self._skip_top_level_dirs and real_dir == self._source_real:
+            excluded = excluded | (self._skip_top_level_dirs & set(names))
         if not self._ignored:
             return excluded
-        real_dir = os.path.realpath(directory)
         for name in names:
             if name in excluded:
                 continue
@@ -215,6 +271,10 @@ class _SourceExclusions:
             return None
 
 
+def _bundled_exclusions(root: Path) -> _SourceExclusions:
+    return _SourceExclusions(root, None, skip_top_level_dirs=frozenset({"tests"}))
+
+
 class ResolverError(Exception):
     """Raised when an extension cannot be resolved or vendored."""
 
@@ -236,7 +296,7 @@ def read_stamp(extension_dir: Path) -> str | None:
 
 
 def discard_copy(extension_dir: Path) -> None:
-    """Delete a copy that may be incomplete, so the next `agents-cli install` fetches it.
+    """Delete a copy that may be incomplete, so the next `agents-cli extension sync` fetches it.
 
     Warns when it cannot. The stamp goes first, so a copy only partly deleted
     never passes as current.
@@ -250,10 +310,20 @@ def discard_copy(extension_dir: Path) -> None:
 
 def restore_hint(ref: ExtensionRef, extension_dir: Path) -> str:
     """How to get the recorded copy back after `discard_copy`."""
-    # Install never replaces an existing pinned copy, so a leftover one must go first.
+    # Sync never replaces an existing pinned copy, so a leftover one must go first.
     if ref.kind != "local" and os.path.lexists(extension_dir):
-        return f"delete {extension_dir}, then run agents-cli install"
-    return "run agents-cli install"
+        return f"delete {extension_dir}, then run agents-cli extension sync"
+    return "run agents-cli extension sync"
+
+
+def resolve_local_ref(ref: ExtensionRef, base_dir: Path | None) -> ExtensionRef:
+    """Resolve a relative ``local@`` ref against ``base_dir`` without changing cwd."""
+    if ref.kind != "local" or base_dir is None:
+        return ref
+    src = Path(ref.upstream)
+    if src.is_absolute():
+        return ref
+    return replace(ref, upstream=str(base_dir / src))
 
 
 def expected_stamp(ref: ExtensionRef, sha: str) -> str:
@@ -262,14 +332,23 @@ def expected_stamp(ref: ExtensionRef, sha: str) -> str:
     For a git ref that is the pinned SHA, and for a pypi ref the wheel's sha256.
     A ``local@`` ref has no commit to pin — its recorded pin is the constant
     ``LOCAL_SHA`` — so its copy is stamped with a hash of the source tree instead.
-    Comparing that hash is what lets install notice edits to a local source;
-    comparing the pin would only match the sentinel against itself and never
-    refresh.
+    Comparing that hash is what lets `extension sync` notice edits to a local
+    source; comparing the pin would only match the sentinel against itself and
+    never refresh. Bundled first-party extensions follow the same rule with
+    ``BUNDLED_SHA``.
     """
-    if ref.kind != "local":
-        return sha
-    src, repo_root = _local_source(ref)
-    return fingerprint(src, _SourceExclusions(src, repo_root), repo_root)
+    if ref.kind == "local":
+        src, repo_root = _local_source(ref)
+        return fingerprint(src, _SourceExclusions(src, repo_root), repo_root)
+    if ref.kind == "first_party" and sha == BUNDLED_SHA:
+        bundled = bundled_first_party_dir(ref.selector)
+        if bundled is None:
+            raise ResolverError(
+                f"bundled first-party extension {ref.selector!r} is not available in "
+                "this agents-cli installation."
+            )
+        return fingerprint(bundled, _bundled_exclusions(bundled), bundled)
+    return sha
 
 
 def fingerprint(
@@ -332,7 +411,7 @@ def _local_source(ref: ExtensionRef) -> tuple[Path, Path]:
     """Return the ``local@`` source dir and the root its symlinks must stay inside."""
     src = Path(ref.upstream)
     if not src.exists():
-        raise ResolverError(f"local extension path not found: {src}.")
+        raise ResolverError(f"local extension path not found: {ref.upstream}.")
     sub = _inside(src, ref.selector) if ref.selector else src
     if not (sub / EXTENSION_FILE).exists():
         raise ResolverError(f"{sub} has no {EXTENSION_FILE}.")
@@ -375,11 +454,40 @@ def _clone_url(ref: ExtensionRef) -> str:
 def resolve_sha(ref: ExtensionRef) -> str:
     """Resolve an ExtensionRef to the exact revision to pin.
 
-    That is the sentinel ``LOCAL_SHA`` for a local ref (unpinned), the wheel's
-    sha256 for a pypi ref, and the commit SHA for a git ref.
+    That is the sentinel ``LOCAL_SHA`` for a local ref (unpinned), ``BUNDLED_SHA``
+    for an unpinned alpha-only bundled first-party ref, the wheel's sha256 for a
+    pypi ref, and the commit SHA for a git ref.
     """
     if ref.kind == "local":
         return LOCAL_SHA
+    if ref.kind == "first_party":
+        aliases = first_party_extension_aliases()
+        if ref.selector in aliases:
+            target = aliases[ref.selector]
+            print(
+                f"Note: extension '{ref.selector}' was renamed to '{target}'; run "
+                f"`agents-cli extension remove {ref.selector} && "
+                f"agents-cli extension add {target} --global` to migrate.",
+                file=sys.stderr,
+            )
+    if (
+        ref.kind == "first_party"
+        and ref.ref is None
+        and is_bundled_first_party_name(ref.selector)
+    ):
+        if bundled_first_party_dir(ref.selector) is not None:
+            return BUNDLED_SHA
+        available = available_bundled_first_party_extensions()
+        avail_hint = (
+            f" Available bundled extension(s): {', '.join(available)}."
+            if available
+            else ""
+        )
+        raise ResolverError(
+            f"First-party extension {ref.selector!r} is not included in this "
+            f"agents-cli build.{avail_hint} Pass an explicit git URL, "
+            "`local@<path>`, or `--ref <ref>` to install from another source."
+        )
     if ref.kind == "pypi":
         return _resolve_pypi_sha(ref)
     return _resolve_commit_sha(ref)
@@ -412,9 +520,16 @@ def _resolve_commit_sha(ref: ExtensionRef) -> str:
     except (ToolNotFoundError, ToolNotExecutableError) as e:
         raise ResolverError(str(e)) from e
     if result.returncode != 0 or not result.stdout.strip():
+        local_hint = ""
+        if ref.kind == "github" and ref.upstream:
+            try:
+                if Path(ref.upstream).exists():
+                    local_hint = f" Did you mean 'local@{ref.raw}'?"
+            except OSError:
+                pass
         raise ResolverError(
             f"could not resolve {target!r} in {ref.upstream!r}{_git_reason(result)}; "
-            "check the repo and ref."
+            f"check the repo and ref.{local_hint}"
         )
     # ls-remote matches the end of a ref name, so `1.13` also lists `release/1.13`.
     names = _exact_ref_names(target)
@@ -457,8 +572,15 @@ def pin_ref(ref: ExtensionRef) -> ExtensionRef:
     elif ref.version_range is not None:
         pinned = _pin_newest_in_range(ref, ref.version_range, newest_allowed)
     elif ref.ref == LATEST:
+        include_prereleases = newest_allowed is not None and newest_allowed.is_prerelease
         pinned = replace(
-            ref, ref=_pick_release(_list_release_tags(ref), ref, None, newest_allowed)
+            ref,
+            ref=_pick_release(
+                _list_release_tags(ref, include_prereleases=include_prereleases),
+                ref,
+                None,
+                newest_allowed,
+            ),
         )
     else:
         return ref
@@ -488,8 +610,14 @@ def _pin_newest_in_range(
     ref: ExtensionRef, version_range: str, newest_allowed: Version | None
 ) -> ExtensionRef:
     wanted = SpecifierSet(version_range)
-    tags = _list_release_tags(ref)
-    in_range = [tag for tag in tags if Version(tag) in wanted]
+    include_prereleases = bool(wanted.prereleases)
+    tags = _list_release_tags(ref, include_prereleases=include_prereleases)
+    # Pass `prereleases` explicitly: packaging 26 lets `in` match them by default.
+    in_range = [
+        tag
+        for tag in tags
+        if wanted.contains(Version(tag), prereleases=include_prereleases)
+    ]
     if not in_range:
         raise ResolverError(
             f"{ref.upstream!r} has no release in {version_range}; widen the range, "
@@ -497,16 +625,25 @@ def _pin_newest_in_range(
         )
     tag = _pick_release(in_range, ref, version_range, newest_allowed)
     if ref.ref == LATEST:
+        newest_final = max(
+            (
+                v
+                for t in tags
+                if not (v := Version(t)).is_prerelease
+                and (newest_allowed is None or v <= newest_allowed)
+            ),
+            default=None,
+        )
         _warn_if_newer_outside_range(
             ref.upstream,
             version_range,
             Version(tag),
-            Version(_pick_release(tags, ref, None, newest_allowed)),
+            newest_final,
         )
     return replace(ref, ref=tag)
 
 
-def _list_release_tags(ref: ExtensionRef) -> list[str]:
+def _list_release_tags(ref: ExtensionRef, *, include_prereleases: bool) -> list[str]:
     try:
         result = run_git("ls-remote", "--tags", "--", _clone_url(ref), "v*")
     except (ToolNotFoundError, ToolNotExecutableError) as e:
@@ -516,7 +653,9 @@ def _list_release_tags(ref: ExtensionRef) -> list[str]:
             f"could not list the release tags of {ref.upstream!r}{_git_reason(result)}; "
             "check your network and git access, or pin a branch, tag, or SHA instead."
         )
-    tags = parse_ls_remote_release_tags(result.stdout)
+    tags = parse_ls_remote_release_tags(
+        result.stdout, include_prereleases=include_prereleases
+    )
     if not tags:
         raise ResolverError(
             f"{ref.upstream!r} has no release tags; pin a branch, tag, or SHA instead."
@@ -667,9 +806,30 @@ def materialize(
     dest_root.mkdir(parents=True, exist_ok=True)
     if ref.kind == "local":
         return _materialize_local(ref, dest_root, name=name)
+    if ref.kind == "first_party" and sha == BUNDLED_SHA:
+        return _materialize_bundled(ref, dest_root, name=name)
     if ref.kind == "pypi":
         return _materialize_pypi(ref, sha, dest_root, name=name)
     return _materialize_commit(ref, sha, dest_root, name=name)
+
+
+def _materialize_bundled(
+    ref: ExtensionRef, dest_root: Path, *, name: str | None
+) -> tuple[str, Path]:
+    bundled = bundled_first_party_dir(ref.selector)
+    if bundled is None:
+        raise ResolverError(
+            f"bundled first-party extension {ref.selector!r} is not available in "
+            "this agents-cli installation."
+        )
+    spec_name = _extension_name_from_dir(bundled, ref.selector or bundled.name)
+    resolved_name = validate_extension_name(name if name is not None else spec_name)
+    extension_dir = dest_root / resolved_name
+    exclude = _bundled_exclusions(bundled)
+    stamp = fingerprint(bundled, exclude, bundled)
+    _replace_tree(bundled, extension_dir, exclude, bundled)
+    _write_stamp(extension_dir, stamp)
+    return resolved_name, extension_dir
 
 
 def _materialize_local(
@@ -711,7 +871,17 @@ def _materialize_commit(
     if ref.kind == "first_party":
         # Only an entry recorded before the move to the extensions repo reaches
         # here: add and update rewrite a new one first.
-        sub = _first_party_source(checkout, ref, sha) if ref.selector else checkout
+        canonical = (
+            first_party_extension_aliases().get(ref.selector, ref.selector)
+            if ref.selector
+            else None
+        )
+        resolved_ref = replace(ref, selector=canonical) if canonical else ref
+        sub = (
+            _first_party_source(checkout, resolved_ref, sha)
+            if resolved_ref.selector
+            else checkout
+        )
     else:
         sub = _inside(checkout, ref.selector) if ref.selector else checkout
     if not (sub / EXTENSION_FILE).exists():
@@ -731,13 +901,16 @@ def _checkout(ref: ExtensionRef, sha: str) -> Path:
     if not is_commit_sha(sha):
         raise ResolverError(
             f"invalid commit SHA {sha!r}: expected 40 lowercase hex characters. "
-            "If it is the `sha:` recorded in agents-cli-extensions.yaml, fix it "
-            "or remove and re-add the extension."
+            "If it is the `sha:` recorded in .agents-cli/extensions.yaml (or "
+            "agents-cli-extensions.yaml), fix it or remove and re-add the extension."
         )
     cache = git_cache_root()
     cache.mkdir(parents=True, exist_ok=True)
     repo_dir = cache / git_cache_dir_name(ref.upstream, ref.url)
     url = _clone_url(ref)
+
+    # Lazy: the loader imports this module on every command, and only a checkout locks.
+    from filelock import FileLock, Timeout
 
     # The cache is shared across processes and checkout mutates a single working
     # tree, so serialize all git operations on this repo with a per-repo lock.

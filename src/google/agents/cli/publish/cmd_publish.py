@@ -20,16 +20,29 @@ import logging
 import os
 from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 import click
 import requests
 from rich.table import Table
 
 from google.agents.cli._agent_platform import AgentPlatformClient
+from google.agents.cli._agent_transport import auth_headers, is_agent_runtime_host
+from google.agents.cli._click import (
+    directory_option,
+    preserve_cwd,
+    resolve_caller_path,
+)
 from google.agents.cli._gcp_project import (
     get_gcp_project_number,
     resolve_gcp_project,
+)
+from google.agents.cli._json_output import (
+    OutputMode,
+    emit_result,
+    json_output,
+    output_mode,
+    progress,
 )
 from google.agents.cli._output import (
     INTERACTIVE_FIX,
@@ -37,13 +50,23 @@ from google.agents.cli._output import (
     emit,
     programmatic_mode_error,
 )
-from google.agents.cli._project import agent_package_name, read_project_config
-from google.agents.cli._remote import (
-    build_agent_runtime_card_url,
-    build_remote_headers,
-    fetch_agent_card,
+from google.agents.cli._project import (
+    DEPLOYMENT_METADATA_RELPATH,
+    LEGACY_DEPLOYMENT_METADATA_FILENAME,
+    agent_package_name,
+    find_project_root,
+    read_project_config,
+    resolve_deployment_metadata_path,
 )
+from google.agents.cli._remote import (
+    GoogleCloudCredentials,
+    build_agent_runtime_card_url,
+    fetch_agent_card,
+    is_loopback_url,
+)
+from google.agents.cli._targets import DEPLOYABLE_TARGETS
 from google.agents.cli.auth import GCLOUD_LOGIN, get_access_token
+from google.agents.cli.hub.marker import strip_marker
 from google.agents.cli.scaffold.utils.gcp import (
     get_user_agent,
     get_x_goog_api_client_header,
@@ -63,6 +86,9 @@ def _strip_callback(
     """Click callback to strip whitespace/newlines from option values."""
     return value.strip() if value else value
 
+
+PUBLISH_GEMINI_SCHEMA = "publish-gemini/v1"
+PUBLISH_GEMINI_LIST_SCHEMA = "publish-gemini-list/v1"
 
 # Only intranet Gemini apps can be connected via registration.
 _GEMINI_ENTERPRISE_APP_TYPE = "APP_TYPE_INTRANET"
@@ -173,17 +199,33 @@ def _build_api_headers(
 def fetch_agent_card_from_url(url: str) -> dict | None:
     """Return the card as served, or None if it can't be fetched.
 
-    Gemini needs the 0.3 fields the 1.0 parse drops.
+    Sends credentials only over https://, using `_agent_transport.auth_headers`
+    (an access token for Agent Runtime hosts, an audience-scoped ID token for
+    other remote hosts, and no token for loopback). Gemini needs the 0.3 fields
+    the 1.0 parse drops.
     """
     try:
-        headers = build_remote_headers((), url)
-        scheme = urlparse(url).scheme
-        if "Authorization" in headers and scheme != "https":
-            logging.warning(
-                "URL uses %s:// — credentials may be exposed in transit. "
-                "Use https:// for production endpoints.",
-                scheme,
-            )
+        headers: dict[str, str] = {}
+        parsed = urlsplit(url)
+        if parsed.scheme != "https":
+            if not is_loopback_url(url):
+                logging.warning(
+                    "URL uses %s://; skipping credentials. Use https:// to send auth tokens.",
+                    parsed.scheme or "unknown",
+                )
+        else:
+            try:
+                headers = auth_headers(url, GoogleCloudCredentials())
+            except Exception as auth_err:
+                if is_agent_runtime_host(url):
+                    raise
+                logging.warning(
+                    "Could not obtain ID token: %s. Proceeding without "
+                    "authentication. If the endpoint requires auth, the request "
+                    "will fail.",
+                    auth_err,
+                )
+
         return fetch_agent_card(url, headers, timeout=10).raw
     except requests.HTTPError as e:
         is_auth_error = e.response is not None and e.response.status_code in (401, 403)
@@ -342,7 +384,8 @@ def get_agent_runtime_metadata(agent_runtime_id: str) -> tuple[str | None, str |
         display_name = api_resource.display_name if api_resource else None
         description = api_resource.description if api_resource else None
 
-        return display_name, description
+        # The ACC marker is for agents-cli, not for Gemini users.
+        return display_name, strip_marker(description) or None
     except Exception as e:
         console.print(f"Warning: Could not fetch metadata from Agent Runtime: {e}")
         return None, None
@@ -920,6 +963,7 @@ def _list_gemini_enterprise_apps(project_id: str | None, interactive: bool) -> N
             f"Could not resolve project number for '{resolved_project_id}'."
         )
 
+    progress("list_apps", f"Listing Gemini apps in {resolved_project_id}")
     if interactive:
         console.print(f"[dim]Searching for Gemini apps in {resolved_project_id}...[/]")
 
@@ -931,19 +975,26 @@ def _list_gemini_enterprise_apps(project_id: str | None, interactive: bool) -> N
             for engine in engines:
                 all_engines.append((loc, engine))
 
-    if not interactive:
-        emit(
+    apps_payload = [
+        {
+            "display_name": engine.get("displayName"),
+            "location": loc,
+            "name": engine.get("name"),
+        }
+        for loc, engine in all_engines
+    ]
+    if output_mode() is not OutputMode.HUMAN:
+        emit_result(
             {
-                "apps": [
-                    {
-                        "display_name": engine.get("displayName"),
-                        "location": loc,
-                        "name": engine.get("name"),
-                    }
-                    for loc, engine in all_engines
-                ]
+                "schema": PUBLISH_GEMINI_LIST_SCHEMA,
+                "project": resolved_project_id,
+                "apps": apps_payload,
             }
         )
+        return
+
+    if not interactive:
+        emit({"apps": apps_payload})
         return
 
     if not all_engines:
@@ -1005,17 +1056,20 @@ def _finalize_registration(
                 f"\n🔗 View in Console:\n   [link={console_url}]{console_url}[/link]"
             )
 
+    payload = {
+        "status": "ok",
+        "action": action,
+        "registration_type": registration_type,
+        "agent_name": result.get("name"),
+        "gemini_enterprise_app_id": gemini_enterprise_app_id,
+        "console_url": console_url,
+    }
+    if output_mode() is not OutputMode.HUMAN:
+        emit_result({"schema": PUBLISH_GEMINI_SCHEMA, **payload})
+        return
+
     if not interactive:
-        emit(
-            {
-                "status": "ok",
-                "action": action,
-                "registration_type": registration_type,
-                "agent_name": result.get("name"),
-                "gemini_enterprise_app_id": gemini_enterprise_app_id,
-                "console_url": console_url,
-            }
-        )
+        emit(payload)
 
 
 def _resolve_gemini_app_id(
@@ -1047,6 +1101,8 @@ _GEMINI_APP_ID_REQUIRED = (
 
 
 @click.command("gemini")
+@json_output(events=True)
+@directory_option(help="Agent project directory (defaults to current directory).")
 @click.option(
     "--agent-runtime-id",
     envvar="AGENT_RUNTIME_ID",
@@ -1057,8 +1113,11 @@ _GEMINI_APP_ID_REQUIRED = (
 )
 @click.option(
     "--metadata-file",
-    default="deployment_metadata.json",
-    help="Path to deployment metadata file (default: deployment_metadata.json).",
+    default=None,
+    help=(
+        "Path to deployment metadata file "
+        f"(default: {DEPLOYMENT_METADATA_RELPATH}, or legacy {LEGACY_DEPLOYMENT_METADATA_FILENAME})."
+    ),
 )
 @click.option(
     "--gemini-app-id",
@@ -1117,8 +1176,9 @@ _GEMINI_APP_ID_REQUIRED = (
 )
 @click.option(
     "--deployment-target",
+    "-d",
     envvar="DEPLOYMENT_TARGET",
-    type=click.Choice(["agent_runtime", "cloud_run", "gke"], case_sensitive=False),
+    type=click.Choice(DEPLOYABLE_TARGETS, case_sensitive=False),
     help="Deployment target (agent_runtime, cloud_run, or gke).",
 )
 @click.option(
@@ -1143,6 +1203,15 @@ _GEMINI_APP_ID_REQUIRED = (
     help="Enable interactive prompts for human use.",
 )
 @click.option(
+    "--yes",
+    "-y",
+    "--auto-approve",
+    "yes",
+    is_flag=True,
+    default=False,
+    help="Explicitly run non-interactively (the default; conflicts with -i/--interactive).",
+)
+@click.option(
     "--list",
     "list_apps",
     is_flag=True,
@@ -1151,8 +1220,89 @@ _GEMINI_APP_ID_REQUIRED = (
 )
 def register_gemini(
     *,
+    directory: Path | None,
     agent_runtime_id: str | None,
-    metadata_file: str,
+    metadata_file: str | None,
+    gemini_app_id: str | None,
+    legacy_gemini_app_id: str | None,
+    display_name: str | None,
+    description: str | None,
+    tool_description: str | None,
+    project_id: str | None,
+    authorization_id: str | None,
+    agent_card_url: str | None,
+    deployment_target: str | None,
+    project_number: str | None,
+    registration_type: str | None,
+    interactive: bool,
+    yes: bool,
+    list_apps: bool,
+) -> None:
+    """Register a deployed agent with Gemini.
+
+    All required parameters must be supplied as flags in programmatic mode.
+    Pass --interactive to be guided through missing values interactively.
+
+    \b
+    Use --list to list Gemini apps in the current project:
+      agents-cli publish gemini --list
+    """
+    # Non-interactive mode is the default on publish gemini; -y/--yes/--auto-approve
+    # is accepted for cross-command consistency and only enforces non-interactive mode.
+    if interactive and yes:
+        raise click.UsageError(
+            "-i/--interactive and -y/--yes/--auto-approve cannot be combined."
+        )
+    with preserve_cwd() as caller_cwd:
+        target_dir: Path | None = None
+        if directory is not None:
+            resolved_dir = directory.resolve()
+            target_dir = find_project_root(resolved_dir) or resolved_dir
+        if metadata_file is not None:
+            resolved_metadata_path: Path | None = resolve_caller_path(
+                metadata_file, caller_cwd, fallback_dir=target_dir
+            )
+        else:
+            base_dir = target_dir or Path.cwd()
+            resolved_metadata_path = resolve_deployment_metadata_path(base_dir)
+            if resolved_metadata_path is None:
+                project_root = find_project_root(base_dir)
+                if project_root is not None:
+                    resolved_metadata_path = resolve_deployment_metadata_path(
+                        project_root
+                    )
+        if target_dir is not None:
+            os.chdir(target_dir)
+
+        prev_quiet = console.quiet
+        if output_mode() is not OutputMode.HUMAN:
+            console.quiet = True
+        try:
+            _run_register_gemini(
+                agent_runtime_id=agent_runtime_id,
+                metadata_path=resolved_metadata_path,
+                gemini_app_id=gemini_app_id,
+                legacy_gemini_app_id=legacy_gemini_app_id,
+                display_name=display_name,
+                description=description,
+                tool_description=tool_description,
+                project_id=project_id,
+                authorization_id=authorization_id,
+                agent_card_url=agent_card_url,
+                deployment_target=deployment_target,
+                project_number=project_number,
+                registration_type=registration_type,
+                interactive=interactive,
+                list_apps=list_apps,
+            )
+        finally:
+            console.quiet = prev_quiet
+
+
+def _run_register_gemini(
+    *,
+    agent_runtime_id: str | None,
+    metadata_path: Path | None,
     gemini_app_id: str | None,
     legacy_gemini_app_id: str | None,
     display_name: str | None,
@@ -1167,19 +1317,11 @@ def register_gemini(
     interactive: bool,
     list_apps: bool,
 ) -> None:
-    """Register a deployed agent with Gemini.
-
-    All required parameters must be supplied as flags in programmatic mode.
-    Pass --interactive to be guided through missing values interactively.
-
-    \b
-    Use --list to list Gemini apps in the current project:
-      agents-cli publish gemini --list
-    """
     if list_apps:
         _list_gemini_enterprise_apps(project_id, interactive)
         return
 
+    progress("resolve", "Resolving Gemini registration parameters")
     requested_gemini_app_id = _resolve_gemini_app_id(gemini_app_id, legacy_gemini_app_id)
 
     # The banner is human decoration printed to stdout; in non-interactive mode
@@ -1190,8 +1332,7 @@ def register_gemini(
     # Read metadata file once to determine agent type and deployment target
     metadata = None
     try:
-        metadata_path = Path(metadata_file)
-        if metadata_path.exists():
+        if metadata_path is not None and metadata_path.exists():
             with open(metadata_path, encoding="utf-8") as f:
                 metadata = json.load(f)
     except (json.JSONDecodeError, KeyError, FileNotFoundError):
@@ -1298,6 +1439,7 @@ def register_gemini(
 
     # A2A registration
     if agent_card_url:
+        progress("fetch_card", f"Fetching agent card from {agent_card_url}")
         agent_card = fetch_agent_card_from_url(agent_card_url)
         if not agent_card:
             raise click.ClickException(
@@ -1344,7 +1486,9 @@ def register_gemini(
             resolved_display_name = display_name
 
         if not description:
-            default_description = agent_card.get("description") or "AI Agent"
+            default_description = (
+                strip_marker(agent_card.get("description")) or "AI Agent"
+            )
             if interactive:
                 resolved_description = click.prompt(
                     "Description", default=default_description
@@ -1355,6 +1499,7 @@ def register_gemini(
             resolved_description = description
 
         # Register as A2A agent
+        progress("register", f"Registering A2A agent '{resolved_display_name}'")
         try:
             result, action = register_a2a_agent(
                 agent_card=agent_card,
@@ -1432,6 +1577,7 @@ def register_gemini(
         resolved_tool_description = tool_description or resolved_description
 
         # Step 4: Register as ADK agent
+        progress("register", f"Registering ADK agent '{resolved_display_name}'")
         try:
             result, action = register_agent(
                 agent_runtime_id=resolved_agent_runtime_id,

@@ -35,13 +35,13 @@ public class Agent {
 
   /**
    * The {app_name} in /apps/{app_name}/... and /list-apps. It must match create_params.app_name in
-   * agents-cli-manifest.yaml.
+   * .agents-cli/manifest.yaml.
    */
   public static final String APP_NAME = "{{cookiecutter.app_name}}";
 
   public static final BaseAgent ROOT_AGENT =
       LlmAgent.builder()
-          // Keep in sync with agents-cli-manifest.yaml: agents-cli derives this name
+          // Keep in sync with .agents-cli/manifest.yaml: agents-cli derives this name
           // from the project `name:` recorded there, and telemetry reports it as
           // gen_ai.agent.name. Renaming the agent only here makes the two disagree,
           // and anything selecting traces by name stops finding this agent's.

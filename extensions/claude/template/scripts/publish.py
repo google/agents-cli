@@ -30,14 +30,18 @@ import yaml
 
 def _deployed_to_agent_runtime() -> bool:
     targets = []
-    manifest = pathlib.Path("agents-cli-manifest.yaml")
+    manifest = pathlib.Path(".agents-cli/manifest.yaml")
+    if not manifest.exists():
+        manifest = pathlib.Path("agents-cli-manifest.yaml")
     if manifest.exists():
         data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
         create_params = data.get("create_params") if isinstance(data, dict) else None
         if isinstance(create_params, dict):
             targets.append(create_params.get("deployment_target"))
     # `agents-cli deploy --deployment-target` can differ from the manifest.
-    metadata = pathlib.Path("deployment_metadata.json")
+    metadata = pathlib.Path(".agents-cli/deployment_metadata.json")
+    if not metadata.exists():
+        metadata = pathlib.Path("deployment_metadata.json")
     if metadata.exists():
         data = json.loads(metadata.read_text(encoding="utf-8"))
         if isinstance(data, dict):

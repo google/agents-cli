@@ -57,7 +57,7 @@ skills:                   # coding-agent skills, copied into .agents/skills on a
     - A `path` must not be or go through a folder that vendoring drops (for example, `build`, `dist`, `venv`, or `node_modules`), and must not be a link. Folders with these names inside a skill folder are dropped too.
 - **Skill lifecycle:**
     - `extension add` copies each skill folder without its links (as vendoring does) and adds a `.agents-cli-extension` marker file with the extension name and the skill name.
-    - `agents-cli install` re-copies all of an extension's skills when any of them is missing or differs from the vendored copy. It also deletes the skills of extensions that are no longer recorded. See [Pin and update extensions](using.md#lifecycle-lockfile-style) for when it deletes none.
+    - `agents-cli extension sync` re-copies all of an extension's skills when any of them is missing or differs from the vendored copy. It also deletes the skills of extensions that are no longer recorded. See [Pin and update extensions](using.md#lifecycle-lockfile-style) for when it deletes none.
     - `extension update` replaces them with the new version's skills and removes any it no longer declares. If the new skills can't be installed, it keeps the old pin.
     - `extension remove` deletes the skill folders owned by the extension.
 - **Ship your own agent** as a template built on the `empty_py` base. That base is the shared project scaffolding (infra and dependencies, no `app/`, no ADK). Drop your own `app/` onto it and keep the `app.fast_api_app:app` entrypoint so deploy is unchanged. Put an `agents-cli-extension.yaml` at the template root and users get its overrides by scaffolding from it, with nothing installed. To ship skills with a template, put them under `.agents/skills/` in the template, and scaffolding copies them as-is. A `skills:` map in the template's manifest is ignored, because nothing installs it. The [LangChain template](first-party.md#langchain) is the worked example.
@@ -66,6 +66,34 @@ skills:                   # coding-agent skills, copied into .agents/skills on a
 - **Commit a `uv.lock` in your template.** It is copied into the project as-is, so without one two scaffolds a week apart resolve differently, and so do two Docker builds of the same commit.
 - **List every deployment target you support**, including `none`, in your template's `.template/templateconfig.yaml` under `settings.deployment_targets`. The CLI enforces that list, and `--prototype` resolves to `none`, so a template that omits it cannot be scaffolded in prototype mode.
 - **List the session types you support** under `settings.session_types`, with `settings.requires_session: true`, for example `["in_memory", "cloud_sql"]`. On `cloud_run` and `gke` the CLI offers only these, rejects any other `--session-type`, and defaults to the first entry. Without the list, all of `in_memory`, `cloud_sql` and `agent_platform_sessions` are offered; leave out `agent_platform_sessions` unless your agent stores sessions in Agent Platform Sessions. On `agent_runtime`, `--session-type` is ignored by default unless your template also sets `settings.agent_runtime_session_types` (same syntax, first entry is the default). The CLI refuses to scaffold from a template whose list is empty or has any other entry. `cloud_sql` provisions a Postgres instance on `cloud_run`/`gke` and sets `INSTANCE_CONNECTION_NAME`, `DB_NAME`, `DB_USER` and `DB_PASS` on the service; your agent must read them.
+- **Run Bundle telemetry for `eval.generate` overrides.** When `agents-cli eval run` runs in default Run Bundle mode and dispatches to an `eval.generate` override, it passes `AGENTS_CLI_EVAL_TELEMETRY_PATH` in the child's environment pointing at a temporary JSON path. The override still writes its normal `EvaluationDataset` JSON to `--output`, and may optionally write per-case turn events, token usage, model version, and duration to `AGENTS_CLI_EVAL_TELEMETRY_PATH` so the Run Bundle records `token_usage`, `invocation_duration`, and tool-call trajectories:
+
+    ```json
+    {
+      "cases": [
+        {
+          "eval_case_id": "weather_sf",
+          "turns": [
+            {
+              "turn_index": 0,
+              "duration_seconds": 0.42,
+              "events": [
+                {"author": "user", "content": {"role": "user", "parts": [{"text": "..."}]}},
+                {
+                  "author": "my_agent",
+                  "modelVersion": "gemini-3.8-flash",
+                  "content": {"role": "model", "parts": [{"text": "..."}]},
+                  "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 30}
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+    ```
+
+    Overrides that ignore `AGENTS_CLI_EVAL_TELEMETRY_PATH` still work (cases are converted from `--output` traces with wall-clock fallback duration). Keep `eval_case_id` aligned with the input dataset; omitted cases are recorded as `AGENT_ERROR`.
 
 ---
 

@@ -57,7 +57,7 @@ Who gets the secret grant:
 - Agent Runtime, `agent_identity`, with Terraform: `infra single-project --apply` creates the principal. Add the IAM member before `--apply`, or grant afterwards.
 - Agent Runtime, `agent_identity`, without Terraform: deploy without `--secrets`, grant the `principal://...` it prints, then redeploy with `--secrets`.
 - Agent Runtime, `service_account`: grant to `app_sa`, or to `service-PROJECT_NUMBER@gcp-sa-aiplatform-re.iam.gserviceaccount.com` if deployed without `--service-account`.
-- Cloud Run and GKE: grant to `app_sa`.
+- Cloud Run: grant to `app_sa`.
 
 Adding a role to `agent_identity_roles` or `app_sa_roles` grants it on the whole project: for `roles/secretmanager.secretAccessor` that opens every secret in it.
 
@@ -106,7 +106,7 @@ If dev state already sits in another bucket, run `terraform init -migrate-state`
 
 ## Importing existing resources
 
-A 409 or "already exists" means the resource exists outside Terraform state. Import it:
+A 409 or "already exists" means the resource exists outside Terraform state. Import it (except the BigQuery Agent Analytics telemetry dataset, `agent_events` and `trajectory_summaries`: Terraform creates them with idempotent DDL jobs, so an existing one is kept and nothing needs importing. If a job fails, apply fails with the cause, often a dataset location that differs from `var.region`; fix it, then `terraform apply -replace=random_id.telemetry_job`):
 
 ```bash
 cd deployment/terraform/single-project

@@ -21,8 +21,8 @@
 resource "google_bigquery_dataset" "telemetry_dataset" {
   for_each      = local.deploy_project_ids
   project       = each.value
-  dataset_id    = replace("${var.project_name}_telemetry", "-", "_")
-  friendly_name = "${var.project_name} Telemetry"
+  dataset_id    = replace("${local.env_service_names[each.key]}_telemetry", "-", "_")
+  friendly_name = "${local.env_service_names[each.key]} Telemetry"
   location      = var.region
   description   = "Dataset for GenAI telemetry data from Cloud Logging"
   depends_on    = [resource.google_project_service.cicd_services, resource.google_project_service.deploy_project_services]
@@ -37,7 +37,7 @@ resource "google_bigquery_dataset" "telemetry_dataset" {
 # under "gen_ai.choice". Route both to BigQuery.
 resource "google_logging_project_sink" "genai_logs_to_bq" {
   for_each    = local.deploy_project_ids
-  name        = "${var.project_name}-genai-logs"
+  name        = "${var.project_name}-genai-logs${local.env_suffix[each.key]}"
   project     = each.value
   destination = "bigquery.googleapis.com/projects/${each.value}/datasets/${google_bigquery_dataset.telemetry_dataset[each.key].dataset_id}"
   filter      = "log_id(\"gen_ai.user.message\") OR log_id(\"gen_ai.choice\")"

@@ -32,6 +32,7 @@ import click
 
 from google.agents.cli._experiments import resolve_experiment
 from google.agents.cli._fs import stays_inside
+from google.agents.cli._tools import is_windows
 
 
 def _read_python_version(root: pathlib.Path) -> str:
@@ -58,6 +59,9 @@ LANGUAGE_CONFIGS: dict[str, dict[str, Any]] = {
         "lock_file": "uv.lock",
         "lock_command": ["uv", "lock"],
         "lock_command_name": "uv lock",
+        "install_command_name": "uv sync",
+        "install_commands": [["uv", "sync"]],
+        "locked_install_commands": [["uv", "sync", "--locked"]],
         "display_name": "Python",
         # Header icon in the `create` agent picker.
         "picker_icon": "🐍",
@@ -97,6 +101,12 @@ LANGUAGE_CONFIGS: dict[str, dict[str, Any]] = {
         "lock_file": "go.sum",
         "lock_command": ["go", "mod", "tidy"],
         "lock_command_name": "go mod tidy",
+        "install_command_name": "go mod tidy",
+        "install_commands": [["go", "mod", "tidy"]],
+        "locked_install_commands": [
+            ["go", "mod", "tidy", "-diff"],
+            ["go", "mod", "download"],
+        ],
         "display_name": "Go",
         "picker_icon": "🐹",
         "agent_file": "agent.go",
@@ -123,6 +133,9 @@ LANGUAGE_CONFIGS: dict[str, dict[str, Any]] = {
         "lock_file": None,  # Gradle doesn't lock dependencies by default
         "lock_command": ["./gradlew", "dependencies"],
         "lock_command_name": "./gradlew dependencies",
+        "install_command_name": "./gradlew testClasses",
+        "install_commands": [["./gradlew", "testClasses"]],
+        "locked_install_commands": [["./gradlew", "testClasses"]],
         "display_name": "Java",
         "picker_icon": "☕",
         "agent_file": "Agent.java",
@@ -153,6 +166,9 @@ LANGUAGE_CONFIGS: dict[str, dict[str, Any]] = {
         "lock_file": "package-lock.json",
         "lock_command": ["npm", "install", "--package-lock-only"],
         "lock_command_name": "npm install --package-lock-only",
+        "install_command_name": "npm install",
+        "install_commands": [["npm", "install"]],
+        "locked_install_commands": [["npm", "ci"]],
         "display_name": "TypeScript",
         "picker_icon": "🔷",
         "agent_file": "agent.ts",
@@ -183,6 +199,9 @@ LANGUAGE_CONFIGS: dict[str, dict[str, Any]] = {
         "lock_file": None,  # Gradle doesn't lock dependencies by default
         "lock_command": ["./gradlew", "dependencies"],
         "lock_command_name": "./gradlew dependencies",
+        "install_command_name": "./gradlew testClasses",
+        "install_commands": [["./gradlew", "testClasses"]],
+        "locked_install_commands": [["./gradlew", "testClasses"]],
         "display_name": "Kotlin",
         "picker_icon": "🟣",
         "agent_file": "Agent.kt",
@@ -209,6 +228,13 @@ LANGUAGE_CONFIGS: dict[str, dict[str, Any]] = {
         "jvm_package_layout": True,
     },
 }
+
+
+def format_command_for_platform(command: str) -> str:
+    """Adapt POSIX command hints (e.g. ``./gradlew``) for Windows shells."""
+    if is_windows() and command.startswith("./gradlew"):
+        return r".\gradlew.bat" + command[len("./gradlew") :]
+    return command
 
 
 class UnsupportedLanguageError(click.ClickException):

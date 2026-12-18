@@ -1,0 +1,32 @@
+name: {{cookiecutter.project_name | tojson}}
+acli_version: {{cookiecutter.package_version | tojson}}
+agent_directory: {{cookiecutter.agent_directory | tojson}}
+region: {{cookiecutter.default_region | tojson}}
+base_template: {{cookiecutter.recorded_base_template | tojson}}
+{% if cookiecutter.get("base_template_sha") -%}
+base_template_sha: {{cookiecutter.base_template_sha | tojson}}
+{% endif -%}
+generated_at: {{cookiecutter.generated_at | tojson}}
+language: {{(cookiecutter.language or "python") | tojson}}
+framework: {{cookiecutter.framework | tojson}}
+create_params:
+  # The ADK name of the root agent, as rendered into the agent source. Rename
+  # the agent and you must change it in both places: telemetry reports this as
+  # gen_ai.agent.name, and it is what agents-cli reports for the project.
+  root_agent_name: {{cookiecutter.root_agent_name | tojson}}
+  # The {app_name} the server serves the agent under (/apps/{app_name}/...),
+  # as rendered into the server source. Change it in both places. ADK Python
+  # serves /apps/ under the agent directory name, so keep the two equal there.
+  app_name: {{cookiecutter.app_name | tojson}}
+  deployment_target: {{cookiecutter.deployment_target | tojson}}
+  session_type: {{(cookiecutter.session_type or "none") | tojson}}
+  cicd_runner: {{cookiecutter.cicd_runner | tojson}}
+  {% if cookiecutter.is_a2a -%}
+  is_a2a: true
+  {%- endif %}
+  agent_gateway: {{cookiecutter.agent_gateway | tojson}}
+  agent_guidance_filename: {{cookiecutter.agent_guidance_filename | tojson}}
+  agent_runtime:
+    identity_default: {{cookiecutter.agent_runtime_identity_default | tojson}}
+  cloud_run:
+    identity_default: {{cookiecutter.cloud_run_identity_default | tojson}}

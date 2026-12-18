@@ -87,7 +87,7 @@ Leave room for thinking tokens, or a thinking model can return an empty response
 
 ## How do I scale to zero?
 
-On create, `agents-cli deploy` defaults to `--min-instances 0` on Agent Runtime and Cloud Run. On an existing service it keeps the current value. A Terraform-provisioned service stays at `min_instances = 1` until you change it in Terraform or pass `--min-instances 0`. The Agent Runtime Terraform also sets 4 vCPU and 8Gi, against CLI defaults of 1 and 4Gi, so edit `deployment/terraform/` to size down. Use `--min-instances 1` when a cold start is not acceptable, for example for live and voice agents.
+On create, `agents-cli deploy` defaults to `--min-instances 0` on Agent Runtime and Cloud Run. On an existing service it keeps the current value. A Terraform-provisioned service stays at `min_instances = 1` until you change it in Terraform or pass `--min-instances 0`. Use `--min-instances 1` when a cold start is not acceptable, for example for live and voice agents.
 
 | Target | Cost model | Pricing |
 |---|---|---|
@@ -104,11 +104,11 @@ A run spends agent tokens on every case as well as judge tokens.
 - Run a small dataset with `--dataset` while you iterate, and the full set before you merge. Use `--metrics a,b` to run a subset of metrics.
 - On custom LLM-judge metrics (`prompt_template`), set `judge_model` to a cheaper model and lower `judge_model_sampling_count` (1 to 32). Use 3 to 5 only for noisy judges, such as multimodal ones. For the scaffolded judge, change the `model=` line in `tests/eval/response_quality.py`.
 - A rule-based `custom_function` (counts, regex, schema checks) runs in the CLI process and makes no model call. The scaffolded `custom_response_quality` is an LLM judge, so it does.
-- Run `agents-cli eval optimize` only when you need prompt optimization. It's ADK Python only, makes many LLM calls and can take a long time.
+- Run prompt optimization (`adk optimize`; `agents-cli eval optimize` is deprecated) only when you need it. It's ADK Python only, makes many LLM calls and can take a long time.
 
 ## How do I cut telemetry cost?
 
 - Keep message content out of trace spans and log events. `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` does that when it's `NO_CONTENT` (the Python default) or, in Go, unset or `false`.
 - Terraform-provisioned deployments upload full prompts and responses to GCS and BigQuery. To stop that, remove the `OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK`, `OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH` and `LOGS_BUCKET_NAME` env blocks. Removing `LOGS_BUCKET_NAME` moves ADK artifacts to in-memory storage. On Agent Runtime, do this before the first `infra ... --apply`. See [Cloud Trace](observability/cloud-trace.md#how-do-i-disable-prompt-response-logging-in-deployments) and [Security and trust](security.md).
-- Reduce BigQuery retention, and leave out the BigQuery Agent Analytics plugin (`create --bq-analytics`) if you don't need it.
+- Reduce BigQuery retention, or leave BigQuery Agent Analytics off for environments that do not need it (it is off by default; turn it off on an enabled environment with `agents-cli observability disable --environment <env>`).
 - New ADK Python projects for Cloud Run and GKE record a trace for every request. To record fewer traces on a high-traffic agent, set your own `OTEL_TRACES_SAMPLER`. See [Cloud Trace](observability/cloud-trace.md#how-do-i-change-which-requests-are-traced).

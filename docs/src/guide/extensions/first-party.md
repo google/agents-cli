@@ -27,9 +27,9 @@ The LangChain template runs a [LangChain](https://python.langchain.com) agent th
 
 ```bash
 agents-cli create my-agent \
-    --agent google/agents-cli-extensions/core/langchain/template \
+    --template google/agents-cli-extensions/core/langchain/template \
     -d cloud_run
-cd my-agent && agents-cli install
+cd my-agent && uv sync
 ```
 
 The scaffolded project contains `agents-cli-extension.yaml` at its root. That file is auto-loaded at project scope, so the overrides below are active in this project and nowhere else. Commit it.
@@ -42,7 +42,7 @@ The scaffolded project contains `agents-cli-extension.yaml` at its root. That fi
 | `publish gemini` | Runs the built-in, except on Agent Runtime, where it refuses with the reason. |
 | `run` | Invokes the compiled graph in-process. |
 | `eval generate` | Produces the standard `EvaluationDataset` shape, so `eval grade` is unchanged. |
-| `eval dataset` (including `synthesize`), `eval optimize` | Refused with an explanation, because both introspect an ADK agent object to build their dataset. |
+| `eval dataset` (including `synthesize`), `eval optimize` (deprecated) | Refused with an explanation, because both introspect an ADK agent object to build their dataset. |
 
 Everything else stays native: `deploy` (the target-appropriate native deploy, for example `gcloud run deploy --source .` on Cloud Run), `eval grade` / `compare` / `analyze` (framework-agnostic), and `infra`.
 
@@ -73,8 +73,8 @@ AGENTS_CLI_DISABLE_OVERRIDES=1 agents-cli run --url https://<service-url> --mode
 ### Full journey
 
 ```bash
-agents-cli create my-agent --agent google/agents-cli-extensions/core/langchain/template -d cloud_run
-cd my-agent && agents-cli install
+agents-cli create my-agent --template google/agents-cli-extensions/core/langchain/template -d cloud_run
+cd my-agent && uv sync
 agents-cli run "what's the weather in San Francisco?"       # in-process graph
 agents-cli eval generate --dataset tests/eval/datasets/basic-dataset.json -o tests/eval/output/
 agents-cli eval grade --traces tests/eval/output/ --config tests/eval/eval_config.yaml
@@ -121,7 +121,7 @@ agents-cli scaffold enhance google/agents-cli-extensions/core/claude/template -d
 The `enhance` command writes the template as `create` would: the server, a sample `app/agent.py`, `pyproject.toml`, Dockerfile, deployment files, tests and `agents-cli-extension.yaml`. Each of your files it replaces moves to `.agents-cli-original/` at the same path; your other files stay where they are. Then port your agent into `app/agent.py`, add your dependencies with `uv add`, carry over what you need from `.agents-cli-original/` and delete it. To start from scratch instead:
 
 ```bash
-agents-cli create my-agent --agent google/agents-cli-extensions/core/claude/template -d cloud_run
+agents-cli create my-agent --template google/agents-cli-extensions/core/claude/template -d cloud_run
 ```
 
 ### What it overrides
@@ -131,7 +131,7 @@ agents-cli create my-agent --agent google/agents-cli-extensions/core/claude/temp
 | `run` | Runs `root_agent` in process through the SDK. |
 | `eval generate` | Produces the standard `EvaluationDataset` shape, with tool calls as `function_call` / `function_response` parts, so `eval grade` is unchanged. |
 | `playground` | Refused with an explanation: the SDK has no local dev UI. |
-| `eval dataset synthesize`, `eval optimize` | Refused with an explanation: both drive the agent through ADK. |
+| `eval dataset synthesize`, `eval optimize` (deprecated) | Refused with an explanation: both drive the agent through ADK. |
 | `publish gemini` | Runs the built-in, which registers over A2A, except on Agent Runtime, where it refuses with the reason. |
 
 The `deploy` and `infra` commands and the `eval grade`, `eval compare` and `eval analyze` subcommands stay native.
@@ -152,7 +152,7 @@ The agent is named after the project (`my-agent` becomes `my_agent`), or after `
 1. Run `agents-cli scaffold enhance <template> -d cloud_run`. The files the template replaces, such as `pyproject.toml`, `README.md` and `.env`, move to `.agents-cli-original/`.
 2. Expose the agent as `root_agent = ClaudeAgentOptions(...)` in `app/agent.py`, typically by moving the options a script builds in `main()` there and importing its tools. Add your dependencies with `uv add`, keeping the template's `claude-agent-sdk` range, carry over what you need from `.agents-cli-original/`, and delete it.
 3. Pin the model, and map subagent aliases (`model: sonnet`) to models enabled in your project with `env={"ANTHROPIC_DEFAULT_SONNET_MODEL": "..."}`.
-4. `agents-cli install`, `agents-cli run`, write eval cases, `agents-cli deploy`.
+4. `uv sync`, `agents-cli run`, write eval cases, `agents-cli deploy`.
 
 ### Serve the agent over A2A
 
@@ -169,7 +169,7 @@ agents-cli run --url https://<location>-aiplatform.googleapis.com/v1/projects/<p
 ```bash
 cd my-claude-agent
 agents-cli scaffold enhance google/agents-cli-extensions/core/claude/template -d cloud_run
-agents-cli install
+uv sync
 agents-cli run "what's the weather in San Francisco?"       # in-process
 agents-cli eval generate --dataset tests/eval/datasets/basic-dataset.json -o tests/eval/output/
 agents-cli eval grade --traces tests/eval/output/<dataset>.json --config tests/eval/eval_config.yaml

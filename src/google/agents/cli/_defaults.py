@@ -25,3 +25,7 @@ DEFAULT_MODEL = "gemini-4-hydrogen"
 
 # Written to the generated .env when no GCP project could be resolved.
 GCP_PROJECT_PLACEHOLDER = "your-gcp-project-id"
+
+# Single default GCP region across scaffold, project config, deploy, deployments,
+# infra and hub. Served to ACC on ``GET /api/v1/info`` as ``default_region``.
+DEFAULT_REGION = "us-east1"

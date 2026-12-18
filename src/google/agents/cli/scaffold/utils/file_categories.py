@@ -51,6 +51,7 @@ FILE_CATEGORIES = {
         "tests/integration/**",
         # Java and Kotlin tests
         "src/test/**",
+        ".agents-cli/deployment_metadata.json",
         "deployment_metadata.json",
         ".gitignore",
         ".gitattributes",
@@ -61,7 +62,9 @@ FILE_CATEGORIES = {
     ],
     "dependencies": [  # Special merge handling
         # ACLI config
+        ".agents-cli/manifest.yaml",
         "agents-cli-manifest.yaml",
+        ".agents-cli/extensions.yaml",
         "agents-cli-extensions.yaml",
         # Python dependencies
         "pyproject.toml",

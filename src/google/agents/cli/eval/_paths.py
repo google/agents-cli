@@ -50,6 +50,9 @@ import datetime
 import os
 from pathlib import Path
 
+from google.agents.cli._click import resolve_caller_path
+from google.agents.cli.eval._config import DEFAULT_EVAL_CONFIGS as _CONFIG_CANDIDATES
+
 # ---------------------------------------------------------------------------
 # Top-level output directory (under the user's project root).
 # ---------------------------------------------------------------------------
@@ -65,6 +68,17 @@ TRACES_SUBDIR = "traces"
 
 # Stage 3 — graded results.
 GRADE_RESULTS_SUBDIR = "grade_results"
+
+# Run bundles.
+RUNS_SUBDIR = "runs"
+
+# Saved experiments.
+EXPERIMENTS_SUBDIR = "experiments"
+
+# Append-only trajectory labels (outside run bundles, #921).
+LABELS_SUBDIR = "labels"
+HUMAN_LABELS_SUBDIR = "human"
+EXTERNAL_LABELS_SUBDIR = "external"
 
 # ---------------------------------------------------------------------------
 # Canonical file-name prefixes (a timestamp + ".json" gets appended).
@@ -92,10 +106,7 @@ DEFAULT_INPUT_DATASETS = [
 # keeps tests next to the code, so it uses a top-level ``eval`` instead. Mirrors
 # ``DEFAULT_INPUT_DATASETS`` so ``eval grade`` resolves its default the same,
 # language-agnostic way ``eval generate`` resolves its dataset.
-DEFAULT_EVAL_CONFIGS = [
-    "tests/eval/eval_config.yaml",
-    "eval/eval_config.yaml",
-]
+DEFAULT_EVAL_CONFIGS = list(_CONFIG_CANDIDATES)
 
 
 def timestamp() -> str:
@@ -114,6 +125,34 @@ def timestamped_artifact_path(directory: Path, prefix: str, ext: str = "json") -
     """
     directory.mkdir(parents=True, exist_ok=True)
     return directory / f"{prefix}_{timestamp()}.{ext}"
+
+
+def resolve_relative_dataset_path(
+    raw_path: str | Path,
+    *,
+    directory: Path | None = None,
+    project_root: Path | None = None,
+) -> Path:
+    """Resolve a relative dataset path against ``-C/--directory``, ``project_root``, and cwd.
+
+    When ``directory`` is given, checks ``directory`` and ``project_root`` before
+    caller cwd so ``-C ../other-agent -d tests/eval/datasets/basic-dataset.json``
+    targets ``other-agent`` rather than a same-named file in the caller's repo.
+    """
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        return candidate
+    if directory is not None:
+        for base in (directory, project_root):
+            if base is not None and (base / candidate).exists():
+                return (base / candidate).resolve()
+        return resolve_caller_path(candidate, Path.cwd(), fallback_dir=directory)
+    fallback = (
+        project_root
+        if project_root is not None and (project_root / candidate).exists()
+        else None
+    )
+    return resolve_caller_path(candidate, Path.cwd(), fallback_dir=fallback)
 
 
 def resolve_input_dataset(project_root: Path, dataset: str | None) -> str | None:
@@ -226,3 +265,72 @@ def default_eval_config(project_root: Path) -> Path:
         if path.exists():
             return path
     return project_root / DEFAULT_EVAL_CONFIGS[0]
+
+
+_EVALSET_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "artifacts",
+        ".adk",
+        ".pytest_cache",
+        "dist",
+        "build",
+        "target",
+    }
+)
+
+
+def discover_evalset_files(workspace_root: Path) -> list[Path]:
+    """Discover `*.evalset.json` files under `workspace_root` in deterministic order."""
+    seen: set[Path] = set()
+    found: list[Path] = []
+
+    def _add(candidate: Path) -> None:
+        resolved = candidate.resolve()
+        if resolved not in seen and resolved.is_file():
+            seen.add(resolved)
+            found.append(resolved)
+
+    if not workspace_root.is_dir():
+        return found
+
+    for top_file in sorted(workspace_root.glob("*.evalset.json")):
+        _add(top_file)
+
+    for candidate in sorted(workspace_root.rglob("*.evalset.json")):
+        rel_parts = candidate.relative_to(workspace_root).parts
+        skip = any(p.startswith(".") or p in _EVALSET_SKIP_DIRS for p in rel_parts)
+        if skip:
+            continue
+        _add(candidate)
+
+    return found
+
+
+def resolve_default_bundle_dataset(workspace_root: Path) -> str | None:
+    """Resolve default dataset (`basic-dataset.json` or sole `*.evalset.json`).
+
+    Raises `click.UsageError` when no scaffolded dataset exists and multiple
+    `*.evalset.json` files are present so callers never pick an arbitrary file.
+    """
+    import click
+
+    scaffolded = resolve_input_dataset(workspace_root, None)
+    if scaffolded is not None:
+        return scaffolded
+
+    evalsets = discover_evalset_files(workspace_root)
+    if len(evalsets) == 1:
+        return str(evalsets[0])
+    if len(evalsets) > 1:
+        rels = ", ".join(p.relative_to(workspace_root).as_posix() for p in evalsets[:5])
+        more = f" (and {len(evalsets) - 5} more)" if len(evalsets) > 5 else ""
+        raise click.UsageError(
+            f"Multiple *.evalset.json files found in {workspace_root} ({rels}{more}). "
+            "Specify -d/--dataset PATH."
+        )
+    return None

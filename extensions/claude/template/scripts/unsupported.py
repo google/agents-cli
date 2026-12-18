@@ -19,11 +19,6 @@ from __future__ import annotations
 import sys
 
 _REASONS = {
-    "eval dataset": (
-        "it runs the agent through ADK's user simulator, which needs google-adk "
-        "in this project's venv."
-    ),
-    "eval optimize": "it shells out to the `adk` binary, which this project does not use.",
     "playground": (
         'the Claude Agent SDK has no local dev UI. Use `agents-cli run "<prompt>"`, '
         "or serve the agent locally with `uv run uvicorn app.fast_api_app:app "

@@ -36,7 +36,7 @@ variable "cicd_runner_project_id" {
 variable "region" {
   type        = string
   description = "Google Cloud region for resource deployment."
-  default     = "us-east1"
+  default     = "{{cookiecutter.default_region}}"
 }
 
 variable "host_connection_name" {
@@ -68,7 +68,6 @@ variable "app_sa_roles" {
     "roles/secretmanager.secretAccessor",
 {%- endif %}
 {%- if cookiecutter.bq_analytics %}
-    "roles/bigquery.dataOwner",
     "roles/bigquery.jobUser",
 {%- endif %}
   ]
@@ -91,7 +90,8 @@ variable "cicd_roles" {
     "roles/logging.logWriter",
     "roles/cloudtrace.agent",
     "roles/artifactregistry.writer",
-    "roles/cloudbuild.builds.builder"
+    "roles/cloudbuild.builds.builder",
+    "roles/serviceusage.serviceUsageConsumer"
   ]
 }
 
@@ -111,6 +111,7 @@ variable "cicd_sa_deployment_required_roles" {
 {%- if cookiecutter.deployment_target == 'cloud_run' %}
     "roles/run.developer",
     "roles/artifactregistry.writer",
+    "roles/agentregistry.editor",
 {%- endif %}
 {%- if cookiecutter.deployment_target == 'gke' %}
     "roles/container.developer",
@@ -118,9 +119,13 @@ variable "cicd_sa_deployment_required_roles" {
 {%- if cookiecutter.session_type == "cloud_sql" %}
     "roles/secretmanager.secretAccessor",
 {%- endif %}
+{%- if cookiecutter.bq_analytics %}
+    "roles/bigquery.jobUser",
+{%- endif %}
     "roles/iam.serviceAccountUser",
     "roles/aiplatform.user",
-    "roles/storage.admin"
+    "roles/storage.admin",
+    "roles/serviceusage.serviceUsageConsumer"
   ]
 }
 
@@ -193,7 +198,6 @@ variable "agent_identity_roles" {
     "roles/secretmanager.secretAccessor",
 {%- endif %}
 {%- if cookiecutter.bq_analytics %}
-    "roles/bigquery.dataOwner",
     "roles/bigquery.jobUser",
 {%- endif %}
   ]

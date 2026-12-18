@@ -41,7 +41,7 @@ Broken down step by step, the loop has eight phases. Each phase has a [skill](..
 | 1 | **Scaffold** | Turn the spec into a production-shaped project (about 60 files). | `create` | `google-agents-cli-scaffold` | [Development guide](development.md#scaffold-a-project) |
 | 2 | **Build** | Write the agent body: model, instruction, and tools. | None | `google-agents-cli-adk-code` (ADK templates; other templates ship their own skill) | [Project structure](project-structure.md) |
 | 3 | **Orchestrate** | Compose specialists when one agent grows into a team. | None | `google-agents-cli-adk-code` | [Project structure](project-structure.md) |
-| 4 | **Evaluate** | Score the agent against a dataset before every deploy. | `eval run` (or `eval generate` + `eval grade`), plus `eval compare`, `eval analyze`, `eval metric list`, and, in ADK Python projects, `eval dataset synthesize` and `eval optimize` | `google-agents-cli-eval` | [Evaluation](evaluation.md) |
+| 4 | **Evaluate** | Score the agent against a dataset before every deploy. | `eval run` (or `eval generate` + `eval grade`), plus `eval runs`, `eval dataset list`/`show`, `eval compare`, `eval analyze`, `eval metric list`, `eval dataset synthesize` (deprecated), and [`adk optimize`](https://adk.dev/optimize/) for ADK Python (`eval optimize` is deprecated) | `google-agents-cli-eval` | [Evaluation](evaluation.md) |
 | 5 | **Deploy** | Ship to Agent Runtime in Gemini platform, Cloud Run, or GKE. | `deploy` | `google-agents-cli-deploy` | [Deployment](deployment.md) |
 | 6 | **Publish** | Register with the Gemini app so its users can use this agent. | `publish` | `google-agents-cli-publish` | [Development guide](development.md#publish-to-gemini-optional) |
 | 7 | **Observe** | Cloud Trace + BigQuery analytics; add production cases to your dataset and re-run evals. | None | `google-agents-cli-observability` | [Observability](observability/index.md) |
@@ -109,7 +109,7 @@ root_agent = Agent(
 app = App(root_agent=root_agent, name="app")
 ```
 
-An ADK Go agent (`--agent adk_go`) has the same model, instruction, and tools, built with `llmagent.New` in `app/agent.go`.
+An ADK Go agent (`--template adk_go`) has the same model, instruction, and tools, built with `llmagent.New` in `app/agent.go`.
 
 LangChain and Claude Agent SDK agents use their own APIs; see [First-party frameworks](extensions/first-party.md).
 
@@ -138,7 +138,7 @@ The single-agent body works while the problem is small. Real production agents g
 
 Splitting helps for three reasons that show up in eval, deploy, and observe: smaller prompts make each agent more reliable, separate tool sets let you apply per-agent guardrails, and the trace tells you exactly which sub-agent went wrong.
 
-When the team needs to span processes, or call agents your team doesn't own, use the [A2A protocol](https://a2a-protocol.org/) as the wire format. A2A is built into every scaffolded agent, so scaffold normally (`--agent adk_python` for Python, `--agent adk_go` for Go). Any A2A-compatible agent, built with Agents CLI or not, can call yours, and yours can call theirs.
+When the team needs to span processes, or call agents your team doesn't own, use the [A2A protocol](https://a2a-protocol.org/) as the wire format. A2A is built into every scaffolded agent, so scaffold normally (`--template adk_python` for Python, `--template adk_go` for Go). Any A2A-compatible agent, built with Agents CLI or not, can call yours, and yours can call theirs.
 
 <a id="4-evaluate"></a>
 
@@ -194,7 +194,7 @@ Once the agent is live, every invocation emits a Cloud Trace span. Every tool ca
 
 <div id="lifecycle-anim-trace" class="lifecycle-anim" aria-label="Trace waterfall. Bars draw in left to right, showing the orchestrator and its sub-agents. Hover to inspect"></div>
 
-In production, this telemetry shows you regressions your evaluation missed, cost spikes from chatty tools, and cases where users bypass safety prompts. If you run `agents-cli infra single-project --apply` before deploying, ADK Python and Claude agents also log full prompts and responses to Cloud Storage and BigQuery. With `--bq-analytics` turned on at scaffold time (ADK Python and Claude Agent SDK templates), structured agent events such as model calls, tool use, and outcomes also land in BigQuery for offline analysis.
+In production, this telemetry shows you regressions your evaluation missed, cost spikes from chatty tools, and cases where users bypass safety prompts. If you run `agents-cli infra single-project --apply` before deploying, ADK Python and Claude agents also log full prompts and responses to Cloud Storage and BigQuery. For structured agent events such as model calls, tool use, and outcomes in BigQuery, opt an environment in with `agents-cli observability enable --environment <env>`.
 
 To close the loop, add the production cases that went wrong to your dataset and re-run `agents-cli eval run`. Adding them is a manual step: nothing adds production traffic to your dataset for you. Compare the score across eval runs to see whether a change caused a regression.
 
@@ -219,7 +219,7 @@ See [Observability](observability/index.md) for the full setup.
     Your coding agent will:
 
     1. Write a `.agents-cli-spec.md` describing the tools and constraints
-    2. Run `agents-cli create outage-recovery-bot --agent adk_python --deployment-target agent_runtime` (for RAG, your coding agent clones a RAG recipe and adapts it; see [Extend the starter agent](development.md#extend-the-starter-agent))
+    2. Run `agents-cli create outage-recovery-bot --template adk_python --deployment-target agent_runtime` (for RAG, your coding agent clones a RAG recipe and adapts it; see [Extend the starter agent](development.md#extend-the-starter-agent))
     3. Author the agent body and tools
     4. Write dataset cases
     5. Run `agents-cli eval run` and iterate until the score crosses threshold
@@ -233,23 +233,21 @@ See [Observability](observability/index.md) for the full setup.
     ```bash
     # Phase 1: scaffold
     agents-cli create outage-recovery-bot \
-      --agent adk_python \
+      --template adk_python \
       --deployment-target agent_runtime \
-      --cicd-runner github_actions \
-      --bq-analytics
-    cd outage-recovery-bot && agents-cli install
+      --cicd-runner github_actions
+    cd outage-recovery-bot && uv sync
 
     # Phase 2-3: build & orchestrate (edit app/agent.py)
-    agents-cli playground       # local web playground at :8080
+    agents-cli ui               # Agent Command Center at :8090 (`playground` is a deprecated alias)
 
     # Phase 4: evaluate
-    agents-cli eval dataset synthesize --count 10  # optional: cold-start a dataset
+    agents-cli eval dataset list                   # inspect available eval datasets
     agents-cli eval run                            # repeat until eval score crosses threshold
     agents-cli eval compare prev.json latest.json  # confirm fixes actually helped
     agents-cli eval analyze --eval-result latest.json  # cluster remaining failures
-    agents-cli eval optimize \
-      --dataset tests/eval/datasets/basic-dataset.json \
-      --target-metric final_response_quality       # optional, ADK Python only: auto-tune prompts using eval data
+    # Optional: `agents-cli eval dataset synthesize` (deprecated) for simulated-user traces;
+    # `adk optimize` (https://adk.dev/optimize/) to auto-tune ADK Python prompts (`eval optimize` is deprecated).
 
     # Phase 5: deploy
     agents-cli infra single-project --apply --project PROJECT_ID  # provision BigQuery Agent Analytics infra before the first deploy, never after

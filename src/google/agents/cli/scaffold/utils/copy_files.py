@@ -20,6 +20,11 @@ import shutil
 import sys
 from dataclasses import dataclass, replace
 
+from google.agents.cli._project import (
+    LEGACY_EXTENSIONS_FILENAME,
+    LEGACY_MANIFEST_FILENAME,
+    PROJECT_CONFIG_DIR,
+)
 from google.agents.cli._symlinks import (
     MAX_COPY_DEPTH,
     ScaffoldSymlinkSecurityError,
@@ -256,7 +261,16 @@ def _should_skip(path: pathlib.Path, options: CopyOptions) -> bool:
         return True
     if path.is_dir() and path.name == ".template" and not options.keep_template_dir:
         return True
-    if options.skip_manifest and path.name == "agents-cli-manifest.yaml":
+    if options.skip_manifest and (
+        path.name == LEGACY_MANIFEST_FILENAME
+        or (path.name == "manifest.yaml" and path.parent.name == PROJECT_CONFIG_DIR)
+    ):
+        return True
+    if (
+        LEGACY_EXTENSIONS_FILENAME in options.skip_root_files
+        and path.name == "extensions.yaml"
+        and path.parent.name == PROJECT_CONFIG_DIR
+    ):
         return True
     return False
 
@@ -449,7 +463,12 @@ def _place_flat_entry(
             source,
             dest_dir,
             clone_root=clone_root,
-            options=CopyOptions(overwrite=True, skip_secret_files=item.is_symlink()),
+            options=CopyOptions(
+                overwrite=True,
+                skip_manifest=options.skip_manifest,
+                skip_root_files=options.skip_root_files,
+                skip_secret_files=item.is_symlink(),
+            ),
         )
         return
 

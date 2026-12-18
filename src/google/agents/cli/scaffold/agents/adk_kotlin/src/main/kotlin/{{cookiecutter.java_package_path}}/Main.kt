@@ -26,7 +26,7 @@ import io.ktor.server.netty.Netty
 
 /**
  * The {app_name} in /apps/{app_name}/... and /list-apps. It must match
- * create_params.app_name in agents-cli-manifest.yaml.
+ * create_params.app_name in .agents-cli/manifest.yaml.
  */
 private const val APP_NAME = "{{cookiecutter.app_name}}"
 

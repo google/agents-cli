@@ -17,7 +17,13 @@
 | Tokens per day | Cost and runaway loops | BigQuery token query (`verify-and-debug.md`), the model token metric |
 | Quality scores | Bad answers that return 200 | Online monitors (`quality-loop.md`) |
 
-Watch error rate, p95 latency, request volume and tokens per day first, then quality scores. The templates ship no alert policies: add them as Terraform under `deployment/terraform/` or with `gcloud monitoring policies create --policy-from-file`. Ask the user who gets notified.
+Read current request, error, latency and resource metrics with the CLI (`agents-cli deployments metrics --help` for `--range` and `--revision`):
+
+```bash
+agents-cli deployments metrics --agent <name> --environment <env> --range 1d
+```
+
+Watch error rate, p95 latency, request volume and tokens per day first, then quality scores. The templates ship no alert policies: create managed preset alerts with `agents-cli deployments alerts create` (`list`, `sync` also available; see `--help`) or add custom Terraform under `deployment/terraform/` or `gcloud monitoring policies create --policy-from-file`. Ask the user who gets notified.
 
 Every alert gets an owner and an action written in its documentation field: what to check first and who decides. An alert without an action is a notification; drop it or make it a dashboard chart.
 
@@ -29,7 +35,6 @@ Done when `gcloud monitoring policies list` shows each policy with a notificatio
 |---|---|---|
 | Agent Runtime | `aiplatform.googleapis.com/reasoning_engine/request_count` and `.../request_latencies` (ms), labels `response_code`, `response_code_class`; resource `aiplatform.googleapis.com/ReasoningEngine` | The Agent Runtime Overview dashboard; the agent's Observability tab (sessions, tokens, latency percentiles, errors, tools, models) |
 | Cloud Run | `run.googleapis.com/request_count` and `.../request_latencies`, label `response_code_class`; resource `cloud_run_revision` | Application Monitoring for App Hub workloads |
-| GKE | None from the template: alert on a log-based metric over the container's logs (*Log-based metrics*), or on load balancer or service mesh metrics if the service has them | Container CPU and memory |
 
 Framework metrics sent over OTLP (agent and tool durations, token histograms) land in Cloud Monitoring as `prometheus.googleapis.com/<name>/<kind>`; find them in Metrics Explorer. They need `roles/monitoring.metricWriter` on the runtime identity (`setup.md`, *IAM and APIs*).
 
@@ -126,29 +131,6 @@ gcloud logging metrics create agent_errors \
 ```
 
 It shows up as `logging.googleapis.com/user/agent_errors`. Terraform: `google_logging_metric`.
-
-On GKE, where the template exposes no request metric, count the container's errors and alert on the count. The namespace is the project name:
-
-```bash
-gcloud logging metrics create agent_errors \
-  --description="Agent ERROR log entries on GKE" \
-  --log-filter='resource.type="k8s_container" AND resource.labels.namespace_name="PROJECT_NAME" AND severity>=ERROR'
-```
-
-Then a policy condition on it, in the YAML format above:
-
-```yaml
-- displayName: agent errors
-  conditionThreshold:
-    filter: metric.type="logging.googleapis.com/user/agent_errors" AND resource.type="k8s_container"
-    aggregations:
-    - alignmentPeriod: 300s
-      perSeriesAligner: ALIGN_DELTA
-      crossSeriesReducer: REDUCE_SUM
-    comparison: COMPARISON_GT
-    thresholdValue: 5
-    duration: 0s
-```
 
 ## Dashboards
 

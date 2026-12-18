@@ -19,7 +19,7 @@ my-agent/
 ├── package.json             // build, test, lint scripts
 ├── tsconfig.json / eslint.config.mjs / .prettierrc / vitest.config.ts
 ├── Dockerfile / Makefile / .env
-└── agents-cli-manifest.yaml
+└── .agents-cli/manifest.yaml
 ```
 
 Edit `app/agent.ts` and keep the `rootAgent` export: the server loads it from the compiled
@@ -124,10 +124,10 @@ beforeToolCallback: ({ tool, args }) =>
 Needs Node.js and npm; the Dockerfile builds on Node.js 22.
 
 ```bash
-agents-cli install                        # npm install
-agents-cli build                          # tsc into dist/
+npm install                               # install dependencies
+npm run build                             # tsc into dist/
 agents-cli run "Split 120 dollars between 4 people with an 18% tip"
-agents-cli lint                           # eslint, prettier, tsc
+npm run lint                              # eslint (also npm run format:check, npm run typecheck)
 npm test                                  # tsc, then vitest; integration tests call Gemini
 ```
 

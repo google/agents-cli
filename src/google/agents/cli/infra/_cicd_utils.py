@@ -21,15 +21,15 @@ import re
 import shlex
 import subprocess
 import time
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
 
 import backoff
 import click
-from rich.prompt import IntPrompt, Prompt
 
+from google.agents.cli._defaults import DEFAULT_REGION
 from google.agents.cli._gcp_project import get_gcp_project_number
 from google.agents.cli._runner import popen_resolved, run_resolved
 
@@ -45,63 +45,73 @@ class RetryConfig:
 
 DEFAULT_RETRY = RetryConfig()
 
-
-def setup_git_provider(non_interactive: bool = False) -> str:
-    """Interactive selection of git provider."""
-    if non_interactive:
-        return "github"  # Default to GitHub in non-interactive mode
-
-    click.secho("\n> Git Provider Configuration", bold=True, fg="blue")
-    providers = [
-        ("github", "GitHub"),
-        # Add more providers here in the future
-        # ("gitlab", "GitLab (Coming soon)"),
-        # ("bitbucket", "Bitbucket (Coming soon)"),
-    ]
-
-    click.echo("Available Git providers:")
-    for i, (id, name) in enumerate(providers, 1):
-        if id == "github":
-            click.echo(f"{i}. {name}")
-        else:
-            click.secho(f"{i}. {name}", dim=True)
-
-    choice = IntPrompt.ask("Select your Git provider", default=1)
-
-    git_provider = providers[choice - 1][0]
-    if git_provider != "github":
-        logging.warning("Only GitHub is currently supported.")
-        raise ValueError("Unsupported git provider")
-
-    return git_provider
+_GLOBAL_SECRET_VERSION_RE = re.compile(
+    r"^projects/[^/]+/secrets/([^/]+)(?:/versions/[^/]+)?$"
+)
+_REGIONAL_SECRET_VERSION_RE = re.compile(
+    r"^(projects/[^/]+/locations/[^/]+/secrets/[^/]+)(?:/versions/[^/]+)?$"
+)
 
 
-def setup_repository_name(
-    default_prefix: str = "genai-app", non_interactive: bool = False
-) -> tuple[str, str]:
-    """Interactive setup of repository name and owner."""
-    if non_interactive:
-        timestamp = int(time.time())
-        # Return empty string instead of None to match return type
-        return f"{default_prefix}-{timestamp}", ""
+def parse_oauth_token_secret(secret_version: str) -> str | None:
+    """Parse an ``oauthTokenSecretVersion`` path into a secret reference.
 
-    click.secho("\n> Repository Configuration", bold=True, fg="blue")
+    Returns the bare secret ID for global secrets
+    (``projects/{p}/secrets/{id}/versions/{v}``) and the full regional secret
+    name (``projects/{p}/locations/{region}/secrets/{id}``) for regional
+    secrets, or ``None`` if unrecognized.
+    """
+    regional = _REGIONAL_SECRET_VERSION_RE.match(secret_version)
+    if regional:
+        return regional.group(1)
+    global_match = _GLOBAL_SECRET_VERSION_RE.match(secret_version)
+    if global_match:
+        return global_match.group(1)
+    return None
 
-    # Get current GitHub username
-    result = run_command(["gh", "api", "user", "--jq", ".login"], capture_output=True)
-    github_username = result.stdout.strip()
 
-    # Get repository name
-    repo_name = Prompt.ask(
-        "Enter repository name", default=f"{default_prefix}-{int(time.time())}"
+def describe_github_connection(
+    project_id: str, region: str, connection_name: str
+) -> tuple[str, str] | None:
+    """Read-only lookup of an existing COMPLETE Cloud Build GitHub connection.
+
+    Returns ``(secret_id, app_installation_id)`` when the connection exists and
+    is ``COMPLETE``, else ``None``.
+    """
+    result = run_command(
+        [
+            "gcloud",
+            "builds",
+            "connections",
+            "describe",
+            connection_name,
+            f"--region={region}",
+            f"--project={project_id}",
+            "--format=json",
+        ],
+        capture_output=True,
+        check=False,
+        retry=None,
     )
-
-    # Get repository owner (default to current user)
-    repo_owner = Prompt.ask(
-        "Enter repository owner (organization or username)", default=github_username
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    try:
+        connection_data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    if connection_data.get("installationState", {}).get("stage") != "COMPLETE":
+        return None
+    github_config = connection_data.get("githubConfig", {})
+    oauth_token_secret_version = github_config.get("authorizerCredential", {}).get(
+        "oauthTokenSecretVersion"
     )
-
-    return repo_name, repo_owner
+    app_installation_id = github_config.get("appInstallationId")
+    if not oauth_token_secret_version or not app_installation_id:
+        return None
+    secret_id = parse_oauth_token_secret(oauth_token_secret_version)
+    if not secret_id:
+        return None
+    return secret_id, str(app_installation_id)
 
 
 def create_github_connection(
@@ -215,16 +225,16 @@ def create_github_connection(
                         "Could not find OAuth token secret version or app installation ID in connection details"
                     )
 
-                # Extract just the secret ID from the full path
-                # Format: "projects/PROJECT_ID/secrets/SECRET_ID/versions/VERSION"
-                secret_id = oauth_token_secret_version.split("/secrets/")[1].split(
-                    "/versions/"
-                )[0]
+                secret_id = parse_oauth_token_secret(oauth_token_secret_version)
+                if not secret_id:
+                    raise ValueError(
+                        f"Unrecognized OAuth token secret version format: {oauth_token_secret_version}"
+                    )
 
                 click.echo(f"✅ Retrieved OAuth token secret ID: {secret_id}")
                 click.echo(f"✅ Retrieved app installation ID: {app_installation_id}")
 
-                return secret_id, app_installation_id
+                return secret_id, str(app_installation_id)
             elif status == "PENDING_USER_OAUTH" or status == "PENDING_INSTALL_APP":
                 if attempt < max_retries - 1:  # Don't print waiting on last attempt
                     click.echo("⏳ Waiting for authorization...")
@@ -274,7 +284,7 @@ class ProjectConfig:
     deployment_target: str
     repository_name: str
     repository_owner: str
-    region: str = "us-east1"
+    region: str = DEFAULT_REGION
     dev_project_id: str | None = None
     project_name: str | None = None
     create_repository: bool | None = None
@@ -282,36 +292,6 @@ class ProjectConfig:
     github_pat: str | None = None
     github_app_installation_id: str | None = None
     git_provider: str = "github"
-
-
-def print_cicd_summary(
-    config: ProjectConfig, github_username: str, repo_url: str, cloud_build_url: str
-) -> None:
-    """Print a summary of the CI/CD setup."""
-    click.secho("\n🎉 CI/CD Infrastructure Setup Complete!", bold=True, fg="green")
-    click.echo("====================================")
-    click.echo("\n📊 Resource Summary:")
-    click.echo(f"   • Development Project: {config.dev_project_id}")
-    click.echo(f"   • Staging Project: {config.staging_project_id}")
-    click.echo(f"   • Production Project: {config.prod_project_id}")
-    click.echo(f"   • CICD Project: {config.cicd_project_id}")
-    click.echo(f"   • Repository: {config.repository_name}")
-    click.echo(f"   • Region: {config.region}")
-
-    click.echo("\n🔗 Important Links:")
-    click.echo(f"   • GitHub Repository: {repo_url}")
-    click.echo(f"   • Cloud Build Console: {cloud_build_url}")
-
-    click.secho("\n📝 Next Steps:", bold=True, fg="blue")
-    click.echo("1. Push your code to the repository")
-    click.echo("2. Create and merge a pull request to trigger CI/CD pipelines")
-    click.echo("3. Monitor builds in the Cloud Build console")
-    click.echo(
-        "4. After successful staging deployment, approve production deployment in Cloud Build"
-    )
-    click.secho(
-        "\n🌟 Enjoy building your new Agent! Happy coding! 🚀", bold=True, fg="green"
-    )
 
 
 def require_apis_enabled(project_id: str, apis: list[str]) -> None:
@@ -425,6 +405,7 @@ def run_terraform(
     tf_dir: Path | str,
     apply: bool,
     local_state: bool = False,
+    lock: bool = True,
     var_file: str | None = None,
     extra_vars: dict[str, str] | None = None,
     env_vars: dict[str, str] | None = None,
@@ -459,6 +440,8 @@ def run_terraform(
         ]
     else:
         action_args = [terraform_path, "plan", "-input=false"]
+        if not lock:
+            action_args.append("-lock=false")
 
     if var_file:
         action_args.extend(["--var-file", var_file])
@@ -489,6 +472,97 @@ def _run_terraform_step(
         if args[1] == "apply":
             message += " Resources already created stay in the Terraform state."
         raise click.ClickException(message) from e
+
+
+def validate_cloud_build_github_pat(token: str, installation_id: str) -> None:
+    """Verify a GitHub token can create a Cloud Build connection.
+
+    Rejects known unsupported token prefixes (``gho_`` OAuth tokens from
+    ``gh auth token``, and ``github_pat_`` fine-grained PATs which Cloud Build
+    does not support) and probes ``GET /user/installations/{id}/repositories``
+    before any cloud write.
+    """
+    pat_guidance = (
+        "Use a classic GitHub Personal Access Token (ghp_) with `repo` and "
+        "`read:user` scopes (plus `read:org` for an organization installation), "
+        "or re-run with --interactive (-i) to authorize Cloud Build via OAuth."
+    )
+    if token.startswith("gho_"):
+        raise click.ClickException(
+            "The token in --github-pat / $GH_TOKEN / $GITHUB_TOKEN is a GitHub "
+            "OAuth token (gho_, such as from `gh auth token`), which Cloud Build "
+            f"cannot use to access GitHub App installations. {pat_guidance}"
+        )
+    if token.startswith("github_pat_"):
+        raise click.ClickException(
+            "The token in --github-pat / $GH_TOKEN / $GITHUB_TOKEN is a "
+            "fine-grained GitHub Personal Access Token (github_pat_), which "
+            f"Cloud Build does not support for GitHub connections. {pat_guidance}"
+        )
+
+    import requests
+
+    encoded_id = urllib.parse.quote(str(installation_id), safe="")
+    url = f"https://api.github.com/user/installations/{encoded_id}/repositories"
+    try:
+        response = requests.get(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+            },
+            params={"per_page": 1},
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        logging.warning(
+            "Could not preflight GitHub installation %s access: %s",
+            installation_id,
+            e,
+        )
+        return
+
+    if response.status_code == 200:
+        raw_scopes = response.headers.get("X-OAuth-Scopes")
+        if isinstance(raw_scopes, str):
+            scopes = {s.strip() for s in raw_scopes.split(",") if s.strip()}
+            if "repo" not in scopes:
+                raise click.ClickException(
+                    "GitHub classic PAT is missing the required `repo` scope "
+                    f"(token scopes: {raw_scopes or 'none'}). {pat_guidance}"
+                )
+        return
+
+    api_message = ""
+    try:
+        body = response.json()
+        if isinstance(body, dict) and isinstance(body.get("message"), str):
+            api_message = body["message"]
+    except ValueError:
+        pass
+    suffix = f" (GitHub API: {api_message})" if api_message else ""
+
+    if response.status_code == 401:
+        raise click.ClickException(
+            f"GitHub rejected the token with HTTP 401{suffix}. {pat_guidance}"
+        )
+    if response.status_code == 403:
+        raise click.ClickException(
+            f"GitHub token does not have access to GitHub App installation "
+            f"{installation_id} (HTTP 403){suffix}. {pat_guidance}"
+        )
+    if response.status_code == 404:
+        raise click.ClickException(
+            f"GitHub App installation {installation_id} was not found (HTTP 404)"
+            f"{suffix}. Check --github-app-installation-id (the installation ID "
+            f"is likely wrong or inaccessible to this token). {pat_guidance}"
+        )
+    logging.warning(
+        "Unexpected HTTP %s when checking GitHub installation %s access%s",
+        response.status_code,
+        installation_id,
+        suffix,
+    )
 
 
 def is_github_authenticated() -> bool:
@@ -559,51 +633,6 @@ def handle_github_authentication(interactive: bool = True) -> None:
         raise
     except Exception as e:
         raise click.ClickException(f"Authentication failed: {e}") from e
-
-
-def create_github_repository(repository_owner: str, repository_name: str) -> None:
-    """Create GitHub repository if it doesn't exist.
-
-    Args:
-        repository_owner: Owner of the repository
-        repository_name: Name of the repository to create
-    """
-    try:
-        # Check if repo exists
-        result = run_command(
-            [
-                "gh",
-                "repo",
-                "view",
-                f"{repository_owner}/{repository_name}",
-                "--json",
-                "name",
-            ],
-            capture_output=True,
-            check=False,
-        )
-
-        if result.returncode != 0:
-            # Repository doesn't exist, create it
-            click.echo(
-                f"\n📦 Creating GitHub repository: {repository_owner}/{repository_name}"
-            )
-            run_command(
-                [
-                    "gh",
-                    "repo",
-                    "create",
-                    f"{repository_owner}/{repository_name}",
-                    "--private",
-                    "--description",
-                    "Repository created with Agents CLI",
-                ]
-            )
-            click.echo("✅ GitHub repository created")
-        else:
-            click.echo("✅ Using existing GitHub repository")
-    except Exception as e:
-        raise click.ClickException(f"Failed to create/check repository: {e!s}") from e
 
 
 def _create_state_bucket(bucket_name: str, project_id: str, region: str) -> None:
@@ -690,179 +719,3 @@ def ensure_bucket_exists(
             "To override and proceed anyway, re-run with --force-bucket."
         )
     click.echo("Proceeding anyway since --force-bucket flag was provided.")
-
-
-class Environment(Enum):
-    DEV = "dev"
-    STAGING = "staging"
-    PROD = "prod"
-    CICD = "cicd"
-
-
-class E2EDeployment:
-    def __init__(self, config: ProjectConfig) -> None:
-        self.config = config
-        self.projects: dict[Environment, Path] = {}
-
-        # Generate project name if not provided
-        if not self.config.project_name:
-            # Create a meaningful default project name based on agent and deployment target
-            prefix = f"{self.config.agent}-{self.config.deployment_target}"
-            # Clean up prefix to be filesystem compatible
-            prefix = re.sub(r"[^a-zA-Z0-9-]", "-", prefix.lower())
-            timestamp = int(time.time())
-            self.config.project_name = f"{prefix}-{timestamp}"
-
-    def update_terraform_vars(self, project_dir: Path, is_dev: bool = False) -> None:
-        """Update terraform variables with project configuration"""
-        if is_dev:
-            # Single-project environment only needs one project ID
-            tf_vars_path = (
-                project_dir
-                / "deployment"
-                / "terraform"
-                / "single-project"
-                / "vars"
-                / "env.tfvars"
-            )
-
-            with open(tf_vars_path, encoding="utf-8") as f:
-                content = f.read()
-
-            # Replace project ID
-            content = re.sub(
-                r'project_id\s*=\s*"[^"]*"',
-                f'project_id = "{self.config.dev_project_id}"',
-                content,
-            )
-        else:
-            # Path to production needs staging, prod, and CICD project IDs
-            tf_vars_path = (
-                project_dir / "deployment" / "terraform" / "vars" / "env.tfvars"
-            )
-
-            with open(tf_vars_path, encoding="utf-8") as f:
-                content = f.read()
-
-            # Replace all project IDs
-            content = re.sub(
-                r'staging_project_id\s*=\s*"[^"]*"',
-                f'staging_project_id = "{self.config.staging_project_id}"',
-                content,
-            )
-            content = re.sub(
-                r'prod_project_id\s*=\s*"[^"]*"',
-                f'prod_project_id = "{self.config.prod_project_id}"',
-                content,
-            )
-            content = re.sub(
-                r'cicd_runner_project_id\s*=\s*"[^"]*"',
-                f'cicd_runner_project_id = "{self.config.cicd_project_id}"',
-                content,
-            )
-
-            # Add host connection and repository name
-            content = re.sub(
-                r'host_connection_name\s*=\s*"[^"]*"',
-                f'host_connection_name = "{self.config.host_connection_name}"',
-                content,
-            )
-            content = re.sub(
-                r'repository_name\s*=\s*"[^"]*"',
-                f'repository_name = "{self.config.repository_name}"',
-                content,
-            )
-
-        # Write updated content
-        with open(tf_vars_path, "w", encoding="utf-8") as f:
-            f.write(content)
-
-    def setup_terraform_state(
-        self, project_dir: Path, env: Environment, force_bucket: bool = False
-    ) -> None:
-        """Setup terraform state configuration for dev or prod environment"""
-        # Determine terraform directories - we need both for full setup
-        tf_dirs = []
-        if env == Environment.DEV:
-            tf_dirs = [project_dir / "deployment" / "terraform" / "single-project"]
-        else:
-            # For prod/staging, set up both root and single-project terraform
-            tf_dirs = [
-                project_dir / "deployment" / "terraform",
-                project_dir / "deployment" / "terraform" / "single-project",
-            ]
-
-        bucket_name = f"{self.config.cicd_project_id}-terraform-state"
-
-        # Ensure bucket exists and is owned by cicd_project_id
-        ensure_bucket_exists(
-            bucket_name=bucket_name,
-            project_id=self.config.cicd_project_id,
-            region=self.config.region,
-            force_bucket=force_bucket,
-        )
-
-        # Create backend.tf in each required directory
-        for tf_dir in tf_dirs:
-            # Use different state prefixes for single-project and prod/staging to keep states separate
-            is_single_project_dir = str(tf_dir).endswith("/single-project")
-            state_prefix = "single-project" if is_single_project_dir else "prod"
-
-            backend_file = tf_dir / "backend.tf"
-            with open(backend_file, "w", encoding="utf-8") as f:
-                f.write(f'''terraform {{
-  backend "gcs" {{
-    bucket = "{bucket_name}"
-    prefix = "{state_prefix}"
-  }}
-}}
-''')
-            click.echo(
-                f"\n✅ Terraform state configured in {tf_dir} to use bucket: {bucket_name} with prefix: {state_prefix}"
-            )
-
-    def setup_terraform(
-        self,
-        project_dir: Path,
-        env: Environment,
-        local_state: bool = False,
-        force_bucket: bool = False,
-    ) -> None:
-        """Initialize and apply Terraform for the given environment"""
-        click.echo(f"\n🏗️ Setting up Terraform for {env.value} environment")
-
-        # Setup state configuration for all required directories if using remote state
-        if not local_state:
-            self.setup_terraform_state(project_dir, env, force_bucket=force_bucket)
-
-        # Determine which directories to process and their corresponding var files
-        tf_configs = []
-        if env == Environment.DEV:
-            tf_configs = [
-                (
-                    project_dir / "deployment" / "terraform" / "single-project",
-                    "vars/env.tfvars",
-                )
-            ]
-        else:
-            # For prod/staging, we need both directories but with their own var files
-            tf_configs = [
-                (
-                    project_dir / "deployment" / "terraform",
-                    "vars/env.tfvars",
-                ),  # Prod vars
-                (
-                    project_dir / "deployment" / "terraform" / "single-project",
-                    "vars/env.tfvars",
-                ),  # Single-project vars
-            ]
-
-        # Initialize and apply Terraform for each directory
-        for tf_dir, var_file in tf_configs:
-            click.echo(f"\n🔧 Running Terraform in {tf_dir}...")
-            run_terraform(
-                tf_dir=tf_dir,
-                apply=True,
-                local_state=local_state,
-                var_file=var_file,
-            )

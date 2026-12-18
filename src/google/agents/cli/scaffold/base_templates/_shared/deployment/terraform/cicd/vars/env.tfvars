@@ -22,4 +22,4 @@ repository_owner = "Your GitHub organization or username."
 repository_name = "{{cookiecutter.project_name}}"
 
 # The Google Cloud region you will use to deploy the infrastructure
-region = "us-east1"
+region = "{{cookiecutter.default_region}}"

@@ -29,7 +29,7 @@ ADK `reasoning_engine` routes this project does not serve. Say so before recomme
 | `LlmAgent`, `Agent`, `google.adk.tools` | `langchain.agents.create_agent`, plain Python functions as tools, or any compiled `StateGraph` |
 | `adk web`, `adk run` | `agents-cli playground` (runs `langgraph dev`) |
 | ADK runner behind `agents-cli run` | `agents-cli run` invokes the graph in-process and prints tool calls and responses the same way |
-| `agents-cli eval dataset synthesize`, `eval optimize` | Unavailable: both drive the agent through ADK. The command says so and exits |
+| `eval dataset generate-cases` / `synthesize` / `eval optimize` | Unavailable without an ADK server (ADK-only); use `eval dataset list/show/create/add-case` or write cases in `tests/eval/datasets/` by hand |
 | Add an `LlmAgent` in `app/agent.py` | Change the graph in `app/agent.py`; keep the name `root_agent` |
 
 ## The contract
@@ -50,10 +50,11 @@ LangChain (LCEL chains, `AgentExecutor`) is not supported: not compiled graphs.
 ## Commands
 
 ```bash
-agents-cli install                  # uv sync
+uv sync                             # install dependencies
+agents-cli ui                       # open Agent Command Center
 agents-cli playground               # langgraph dev, port 8080
 agents-cli run "hello"              # invoke the graph in-process
-agents-cli eval run                 # generate traces, then grade them
+agents-cli eval run                 # run inference and grade into a Run Bundle
 agents-cli deploy                   # unchanged
 agents-cli scaffold enhance -d cloud_run --cicd-runner <runner>   # add infra later
 ```

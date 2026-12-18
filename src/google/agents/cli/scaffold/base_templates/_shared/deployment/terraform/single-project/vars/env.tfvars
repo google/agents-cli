@@ -5,4 +5,4 @@ project_name = "{{ cookiecutter.project_name | replace('_', '-') }}"
 project_id = "{{ cookiecutter.google_cloud_project }}"
 
 # The Google Cloud region you will use to deploy the infrastructure
-region = "us-east1"
+region = "{{cookiecutter.default_region}}"

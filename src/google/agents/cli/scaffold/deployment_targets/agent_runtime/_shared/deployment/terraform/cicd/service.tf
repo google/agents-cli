@@ -39,11 +39,11 @@ resource "google_vertex_ai_reasoning_engine" "app" {
     deployment_spec {
       min_instances         = 1
       max_instances         = 10
-      container_concurrency = 9
+      container_concurrency = 8
 
       resource_limits = {
-        cpu    = "4"
-        memory = "8Gi"
+        cpu    = "1"
+        memory = "4Gi"
       }
 
       env {

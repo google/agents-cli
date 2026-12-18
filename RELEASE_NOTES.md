@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.18.1] - 2026-12-18
+
+- Agent Runtime Terraform templates now match `agents-cli deploy` resource sizing.
+- Updated `README.md` and the docs site with the Agents CLI 2.0 alpha announcement, Agent Command Center guide, extensions walkthrough and demo video, and benchmark methodology.
 
 ## [1.18.0] - 2026-12-09
 

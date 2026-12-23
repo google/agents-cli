@@ -1,6 +1,6 @@
 [project]
 name = "google-agents-cli"
-version = "1.18.1"
+version = "1.19.0"
 description = "Agents CLI — Agent Development Lifecycle toolchain for ADK"
 readme = "README.md"
 license = "Apache-2.0"
@@ -134,6 +134,12 @@ exclude = [
     # The project the production cases hand the coding agent, kept as a user's project would be.
     "evals/harbor/production/start_project",
     "evals/tasks/production_*/environment/files",
+    # The start project's own unit tests, copied as it ships them for the no-regression gate.
+    "evals/tasks/production_*/tests/start_project_tests",
+    # The recorded known-good projects (evals/harbor/production/record_oracle.py): agents-cli's output, kept as
+    # it wrote it.
+    "evals/tasks/production_*/solution/reference",
+    "evals/tasks/production_*/solution/cloud-logs",
 ]
 
 [tool.ruff.lint]

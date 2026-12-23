@@ -10,7 +10,7 @@ description: >
 metadata:
   author: Google
   license: Apache-2.0
-  version: 1.18.1
+  version: 1.19.0
   requires:
     bins:
       - agents-cli

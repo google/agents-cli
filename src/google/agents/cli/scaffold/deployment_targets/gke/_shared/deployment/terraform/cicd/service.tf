@@ -339,8 +339,19 @@ resource "kubernetes_deployment_v1" "app_staging" {
     name      = var.project_name
     namespace = kubernetes_namespace_v1.app_staging.metadata[0].name
     labels = {
-      app = var.project_name
+      app                               = var.project_name
+      "registry.gke.io/functional-type" = "AGENT"
     }
+{%- if cookiecutter.is_a2a %}
+    annotations = {
+      "a2a-protocol.org/agent-card" = <<-EOT
+        card:
+          endpoint: "{{cookiecutter.a2a_agent_card_path}}"
+          protocol: "HTTP"
+          port: "8080"
+      EOT
+    }
+{%- endif %}
   }
 
   spec {
@@ -353,7 +364,8 @@ resource "kubernetes_deployment_v1" "app_staging" {
     template {
       metadata {
         labels = {
-          app = var.project_name
+          app                               = var.project_name
+          "registry.gke.io/functional-type" = "AGENT"
         }
       }
 
@@ -683,8 +695,19 @@ resource "kubernetes_deployment_v1" "app_prod" {
     name      = var.project_name
     namespace = kubernetes_namespace_v1.app_prod.metadata[0].name
     labels = {
-      app = var.project_name
+      app                               = var.project_name
+      "registry.gke.io/functional-type" = "AGENT"
     }
+{%- if cookiecutter.is_a2a %}
+    annotations = {
+      "a2a-protocol.org/agent-card" = <<-EOT
+        card:
+          endpoint: "{{cookiecutter.a2a_agent_card_path}}"
+          protocol: "HTTP"
+          port: "8080"
+      EOT
+    }
+{%- endif %}
   }
 
   spec {
@@ -697,7 +720,8 @@ resource "kubernetes_deployment_v1" "app_prod" {
     template {
       metadata {
         labels = {
-          app = var.project_name
+          app                               = var.project_name
+          "registry.gke.io/functional-type" = "AGENT"
         }
       }
 

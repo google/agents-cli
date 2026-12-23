@@ -27,6 +27,7 @@ from typing import Any
 
 import tomlkit
 import yaml
+from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 from cookiecutter.environment import StrictEnvironment
 from cookiecutter.main import cookiecutter
 from jinja2 import TemplateError
@@ -52,7 +53,12 @@ from .copy_files import (
     copy_flat_structure_agent_files,
     copy_frontend_files,
 )
-from .language import LANGUAGE_CONFIGS, get_language_config, is_language_enabled
+from .language import (
+    LANGUAGE_CONFIGS,
+    a2a_base_path,
+    get_language_config,
+    is_language_enabled,
+)
 from .lock_utils import get_lock_filename, is_empty_agent
 from .remote_template import (
     FLAT_AGENT_DIRECTORY,
@@ -1621,6 +1627,15 @@ def process_template(
                 else None
             )
 
+            # A JVM agent directory is a source root, not a package, so its
+            # basename is no app name.
+            resolved_app_name = app_name or (
+                "app"
+                if lang_config["jvm_package_layout"]
+                else agent_package_name(agent_directory)
+            )
+            a2a_prefix = a2a_base_path(language, resolved_app_name) or ""
+
             cookiecutter_config = {
                 "project_name": project_name,
                 "agent_name": agent_name,
@@ -1663,14 +1678,8 @@ def process_template(
                 ),
                 "agent_directory": agent_directory,
                 "agent_package": agent_package_name(agent_directory),
-                # A JVM agent directory is a source root, not a package, so its
-                # basename is no app name.
-                "app_name": app_name
-                or (
-                    "app"
-                    if lang_config["jvm_package_layout"]
-                    else agent_package_name(agent_directory)
-                ),
+                "app_name": resolved_app_name,
+                "a2a_agent_card_path": f"{a2a_prefix}{AGENT_CARD_WELL_KNOWN_PATH}",
                 "agent_garden": agent_garden,
                 "agent_sample_id": agent_sample_id or "",
                 "agent_sample_publisher": agent_sample_publisher or "",

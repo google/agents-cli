@@ -297,9 +297,21 @@ resource "kubernetes_deployment_v1" "app" {
   metadata {
     name      = var.project_name
     namespace = kubernetes_namespace_v1.app.metadata[0].name
+    # Agent Registry: https://docs.cloud.google.com/agent-registry/automatic-registration#gke
     labels = {
-      app = var.project_name
+      app                               = var.project_name
+      "registry.gke.io/functional-type" = "AGENT"
     }
+{%- if cookiecutter.is_a2a %}
+    annotations = {
+      "a2a-protocol.org/agent-card" = <<-EOT
+        card:
+          endpoint: "{{cookiecutter.a2a_agent_card_path}}"
+          protocol: "HTTP"
+          port: "8080"
+      EOT
+    }
+{%- endif %}
   }
 
   spec {
@@ -312,7 +324,8 @@ resource "kubernetes_deployment_v1" "app" {
     template {
       metadata {
         labels = {
-          app = var.project_name
+          app                               = var.project_name
+          "registry.gke.io/functional-type" = "AGENT"
         }
       }
 

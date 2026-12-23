@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.19.0] - 2026-12-22
+
+- GKE deployments in new projects now label their Deployments and Pods with `registry.gke.io/functional-type: "AGENT"`,
+  so Agent Registry discovers them and GKE observability adds the Agent URN to their logs and traces. A2A templates
+  also add the `a2a-protocol.org/agent-card` annotation.
+
 ## [1.18.1] - 2026-12-18
 
 - Agent Runtime Terraform templates now match `agents-cli deploy` resource sizing.
